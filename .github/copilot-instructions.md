@@ -12,8 +12,9 @@
   on request or pre-merge.
 - **No git operations** unless explicitly requested.
 - **Git flow** — `{feature} → dev → main`. All work happens on feature branches cut from `dev`
-  (the default/integration branch). `main`/`master` is prod: never branch from, checkout, or merge
-  to it unless explicitly requested. Adjust to your repo's actual branch model.
+  (the default/integration branch) and landed by PR. `main` holds public releases and is created
+  only at the first release: never create, branch from, checkout, or merge to it unless explicitly
+  requested.
 
 ## Documentation Tiers
 
