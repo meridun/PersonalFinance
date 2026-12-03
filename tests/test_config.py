@@ -103,3 +103,37 @@ def test_backup_section_must_be_table(tmp_path):
     cfg = _write_backup_config(tmp_path / "c.toml", "backup = 3\n")
     with pytest.raises(config.ConfigError, match=r"\[backup\]"):
         config.resolve_keep_last(str(cfg))
+
+
+# --- inbox directory ------------------------------------------------------------------
+
+def test_inbox_dir_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\ninbox_dir = '{tmp_path / 'cfgin'}'\n")
+    assert config.resolve_inbox_dir(None, str(cfg)) == tmp_path / "cfgin"
+    monkeypatch.setenv("PF_INBOX_DIR", str(tmp_path / "envin"))
+    assert config.resolve_inbox_dir(None, str(cfg)) == tmp_path / "envin"
+    assert config.resolve_inbox_dir(str(tmp_path / "flagin"), str(cfg)) == tmp_path / "flagin"
+
+
+def test_relative_inbox_dir_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\ninbox_dir = 'drop'\n")
+    assert config.resolve_inbox_dir(None, str(cfg)) == cfgdir / "drop"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\ninbox_dir = ''\n"])
+def test_no_inbox_dir_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoInboxDir, match="inbox_dir"):
+        config.resolve_inbox_dir(None, str(cfg))
+    assert issubclass(config.NoInboxDir, config.ConfigError)
+
+
+@pytest.mark.parametrize("body", ["[paths]\ninbox_dir = 5\n", "paths = 'x'\n"])
+def test_inbox_dir_wrong_type_rejected(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.ConfigError) as info:
+        config.resolve_inbox_dir(None, str(cfg))
+    assert not isinstance(info.value, config.NoInboxDir)

@@ -14,6 +14,10 @@ migration. Lookups from the other side use the `(system, ref_kind, ref_value)` i
 
 PersonalFinance stores **references only**, never another app's bytes or records.
 
+The OFX importer also uses the seam internally: an account's statement-account fingerprint is
+an `external_ref` with `system='ofx'`, `ref_kind='acct_fingerprint'` (see
+[Architecture.md](Architecture.md#ingest)).
+
 ## FilingCabinet (document storage)
 
 Verified facts:

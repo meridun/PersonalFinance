@@ -22,6 +22,9 @@ config.toml
 *-wal
 *-shm
 
+# Account-fingerprint key that lives beside the database (a secret; any name, anywhere)
+*.key
+
 # Statement / export formats (backstop against dropping a download in the tree)
 *.csv
 *.ofx
@@ -46,5 +49,6 @@ tests/fixtures/**/*.db
 tests/fixtures/**/*.sqlite*
 tests/fixtures/**/*-wal
 tests/fixtures/**/*-shm
+tests/fixtures/**/*.key
 tests/fixtures/**/config.toml
 tests/fixtures/**/__pycache__/

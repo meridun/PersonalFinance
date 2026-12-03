@@ -14,12 +14,13 @@ records), and later others whose costs or income it tracks.
 
 - **Engine** (`personalfinance/` Python package) — `cli.py` entry point, `config.py` (config and
   database path resolution), `db.py` (connection, pragmas, forward-only migrations),
-  `accounts.py`, and `mcp_server.py` (read-only tools so far).
+  `accounts.py`, `ofx.py` / `importer.py` (statement import), `ledger.py`, and `mcp_server.py`
+  (read tools plus one inbox-confined import tool; see [AGENTS.md](../AGENTS.md)).
 - **Schema** (`migrations/*.sql`) — `institution`, `account`, `category`, `import_batch`, `txn`,
   and the `external_ref` integration seam. See [Architecture.md](Architecture.md#data-model).
-- **Import seam** — statements the owner downloads (CSV, OFX/QFX; PDFs via FilingCabinet) are
-  recorded per file in `import_batch` and deduplicated per transaction by `dedup_key`. No
-  importer is built yet.
+- **Ingest** — statements the owner downloads are recorded per file in `import_batch` and
+  deduplicated per transaction by `dedup_key`. OFX/QFX import is built (see
+  [Architecture.md](Architecture.md#ingest)); CSV and PDFs (via FilingCabinet) are not yet.
 - **Integrations** — `external_ref` rows point at records in other apps; see
   [Architecture_Integrations.md](Architecture_Integrations.md).
 

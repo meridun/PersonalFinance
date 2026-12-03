@@ -7,6 +7,7 @@ import sqlite3
 from datetime import date
 
 from . import db
+from .text import sanitize_text
 
 ACCOUNT_TYPES = (
     "checking", "savings", "credit_card", "investment", "retirement", "loan", "cash", "other",
@@ -16,10 +17,17 @@ _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 
 
 def clean_name(value: str, what: str) -> str:
-    """``value`` trimmed; ``ValueError`` when nothing is left."""
+    """``value`` trimmed; ``ValueError`` when nothing is left or it holds unsafe characters.
+
+    Unsafe means control, format (bidi, zero-width), surrogate, private-use or unassigned
+    characters (:func:`text.sanitize_text`), which could disguise a name in a terminal.
+    """
     cleaned = (value or "").strip()
     if not cleaned:
         raise ValueError(f"{what} must not be blank")
+    if sanitize_text(cleaned) != cleaned:
+        raise ValueError(f"{what} must not contain control, format (e.g. bidi or zero-width) "
+                         "or unassigned characters")
     return cleaned
 
 

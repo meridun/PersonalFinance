@@ -1,30 +1,42 @@
 """`pf` / `personalfinance` command-line entry point.
 
-Commands: migrate, status, account add|list, backup, restore. DB path resolution: --db flag >
-PF_DB env var > config.toml [paths].data_dir + /personalfinance.db. Backup directory: --backup-dir
-flag > PF_BACKUP_DIR env var > config.toml [paths].backup_dir. Config path: --config flag >
-PF_CONFIG env var > ./config.toml (see :mod:`personalfinance.config`).
+Commands: migrate, status, account add|list, backup, restore, import, txn list, batch list.
+DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
+/personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
+[paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
+config.toml [paths].inbox_dir. Config path: --config flag > PF_CONFIG env var > ./config.toml
+(see :mod:`personalfinance.config`).
 
 Expected failures (bad config, missing or foreign database, schema rejections) print one
 ``error: ...`` line to stderr and exit 1. Only `migrate` may create a database or change its
 schema, and it snapshots an existing database before applying pending migrations; `restore`
 replaces a database file wholesale (moving the old one aside) and never migrates; `backup`
-only reads the database (see :mod:`personalfinance.backup`).
+only reads the database (see :mod:`personalfinance.backup`). `import` adds ledger rows from one
+statement file in a single transaction (see :mod:`personalfinance.importer`) and, when it
+inserted any, snapshots the database; a missing backup directory or a failed snapshot is a
+``warning:`` line, not an error, because the import is already committed.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, accounts, backup, config, db
+from . import __version__, accounts, backup, config, db, importer, ledger, money
+from .text import sanitize_text
 
 
 class CliError(RuntimeError):
     """A failure to report as ``error: <message>`` with exit code 1."""
+
+
+def _warn(message: str) -> None:
+    """One ``warning:`` line on stderr, with unsafe characters neutralised."""
+    print(f"warning: {sanitize_text(message)}", file=sys.stderr)
 
 
 def _db_path(args: argparse.Namespace) -> Path:
@@ -84,7 +96,7 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
         try:
             pruned = backup.prune(backup_dir, keep_last, protect=snapshot)
         except OSError as exc:
-            print(f"warning: pruning old snapshots failed: {exc}", file=sys.stderr)
+            _warn(f"pruning old snapshots failed: {exc}")
         else:
             print(f"pruned {len(pruned)} old snapshot(s)")
     conn = db.connect(db_path)
@@ -191,6 +203,136 @@ def _snapshot_path(args: argparse.Namespace) -> Path:
         ) from exc
 
 
+_INBOX_DIR_HINT = (
+    "pass --inbox-dir, set PF_INBOX_DIR, or set [paths].inbox_dir in config.toml "
+    "(--config / PF_CONFIG; see config.example.toml)"
+)
+
+
+def _import_path(args: argparse.Namespace) -> Path:
+    """The file argument; a bare file name not found in cwd is looked up in the inbox dir."""
+    path = Path(args.file)
+    if path.name != args.file or path.exists():
+        return path
+    try:
+        return config.resolve_inbox_dir(args.inbox_dir, args.config) / path
+    except config.NoInboxDir as exc:
+        raise CliError(
+            f"file not found: {path} (not in the current directory, and {exc} - "
+            f"{_INBOX_DIR_HINT})"
+        ) from exc
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    db_path = _db_path(args)
+    file_path = _import_path(args)
+    conn = db.open_existing(db_path, readonly=False)
+    try:
+        result = importer.import_ofx(
+            conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
+            dry_run=args.dry_run, rebind_account=args.rebind_account,
+        )
+    finally:
+        conn.close()
+    result["snapshot"] = None
+    if result["status"] == "imported" and result["counts"]["new"] > 0:
+        result["snapshot"], warnings = importer.snapshot_after_import(
+            db_path, backup_arg=args.backup_dir, config_arg=args.config
+        )
+        for warning in warnings:
+            _warn(warning)
+    if result["account_matches"] is False:
+        where = ", ".join(repr(name) for name in result["batch_accounts"])
+        _warn(f"you asked for account {result['account']!r}, but this file was already "
+              f"imported and its rows are in {where}")
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    _print_import(result)
+    return 0
+
+
+def _print_import(result: dict) -> None:
+    status = result["status"]
+    where = f"{result['original_filename']} into {result['account']!r}"
+    if status == "already_imported":
+        names = ", ".join(repr(name) for name in result["batch_accounts"])
+        into = (f" into {names}" if names else
+                " (all its rows were duplicates then, so no account is recorded)")
+        print(f"already imported: {result['original_filename']} is batch "
+              f"#{result['import_batch_id']} ({result['imported_at']}){into} - nothing written")
+        if result["account_matches"] is False:
+            print(f"  note: not into {result['account']!r}, the account you asked for")
+        return
+    if status == "dry_run":
+        print(f"dry run: {where} - nothing written")
+    else:
+        print(f"imported {where} as batch #{result['import_batch_id']}")
+    counts = result["counts"]
+    print(f"  new {counts['new']}, duplicate {counts['duplicate']}, "
+          f"conflict {counts['conflict']}")
+    currency = result["currency"]
+    for c in result["conflicts"]:
+        old, new = c["existing"], c["incoming"]
+        print(f"  conflict: transaction {c['ordinal']} in the file vs txn #{c['txn_id']}: "
+              f"ledger {old['posted_on']} {money.format_minor(old['amount_minor'], currency)}, "
+              f"file {new['posted_on']} {money.format_minor(new['amount_minor'], currency)} "
+              "- not changed")
+    if result["date_range"]:
+        span = result["date_range"]
+        print(f"  statement {span['start'] or '?'} to {span['end'] or '?'}")
+    if result["ledger_balance"]:
+        bal = result["ledger_balance"]
+        as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
+        print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
+              f"{currency}{as_of}")
+    if result.get("snapshot"):
+        print(f"snapshot {result['snapshot']}")
+
+
+def _cmd_txn_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = ledger.list_transactions(
+            conn, account=args.account, since=args.since, until=args.until,
+            limit=args.limit, offset=args.offset,
+        )
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no transactions")
+        return 0
+    for t in rows:
+        amount = money.format_minor(t["amount_minor"], t["currency"])
+        text = " - ".join(x for x in (t["payee"], t["description"]) if x)
+        category = f"  [{t['category']}]" if t["category"] else ""
+        print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
+              f"{t['account']}  {text}{category}")
+    return 0
+
+
+def _cmd_batch_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = ledger.list_import_batches(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no import batches")
+        return 0
+    for b in rows:
+        where = f"  -> {', '.join(b['accounts'])}" if b["accounts"] else ""
+        print(f"#{b['import_batch_id']}  {b['imported_at']}  {b['format']}  "
+              f"{b['original_filename']}  {b['txn_count']} txn(s){where}")
+    return 0
+
+
 def _cmd_restore(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
     result = backup.restore(_snapshot_path(args), db_path, force=args.force)
@@ -213,6 +355,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="path to config.toml (default ./config.toml)")
     parser.add_argument(
         "--backup-dir", help="snapshot directory (overrides PF_BACKUP_DIR/config)"
+    )
+    parser.add_argument(
+        "--inbox-dir", help="downloaded-statement folder (overrides PF_INBOX_DIR/config)"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -257,17 +402,116 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move an existing database aside (*.replaced-<timestamp>) and restore")
     p.set_defaults(func=_cmd_restore)
 
+    p = sub.add_parser("import", help="import one OFX/QFX statement file into an account")
+    p.add_argument("file", help="statement path; a bare file name not in the current "
+                   "directory is looked up in the inbox directory")
+    p.add_argument("--account", required=True, help="name of the account to import into")
+    p.add_argument("--dry-run", action="store_true",
+                   help="check everything and report the counts, but write nothing")
+    p.add_argument("--rebind-account", action="store_true",
+                   help="accept a statement whose account number differs from the one this "
+                   "account is bound to (e.g. a reissued card)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_import)
+
+    p_txn = sub.add_parser("txn", help="ledger transactions")
+    txn_sub = p_txn.add_subparsers(dest="txn_command", required=True)
+    p = txn_sub.add_parser("list", help="list transactions, newest first")
+    p.add_argument("--account", help="only this account (name)")
+    p.add_argument("--since", help="ISO date, inclusive")
+    p.add_argument("--until", help="ISO date, inclusive")
+    p.add_argument("--limit", type=int, default=100, help="1..1000 (default 100)")
+    p.add_argument("--offset", type=int, default=0, help="rows to skip (default 0)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_list)
+
+    p_batch = sub.add_parser("batch", help="import batches")
+    batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)
+    p = batch_sub.add_parser("list", help="list import batches, newest first")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_list)
+
     return parser
 
 
+def _never_fail_on_output() -> None:
+    """Make stdout/stderr unable to raise on characters their encoding lacks.
+
+    Keeps each stream's encoding (cp1252 when piped on Windows) and writes backslash escapes
+    instead, so text from imported files can never turn a committed write into a reported
+    failure. Streams without ``reconfigure`` (replaced or captured streams) are left alone.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+class _OutputGuard:
+    """Stand-in for stdout that never raises on writing or flushing.
+
+    After the first failure (a closed pipe, a full disk, ...) it discards all further output
+    and points the stream's file descriptor at the null device, so neither a later print nor
+    the interpreter's exit-time flush can fail (the documented BrokenPipe pattern). A committed
+    write (import, account add, migrate, backup, restore) is therefore never reported as a
+    failure because its report could not be printed; read commands just stop quietly.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.failed = False
+
+    def write(self, text: str) -> int:
+        if not self.failed:
+            try:
+                return self._stream.write(text)
+            except (OSError, ValueError):
+                self._fail()
+        return len(text)
+
+    def flush(self) -> None:
+        if not self.failed:
+            try:
+                self._stream.flush()
+            except (OSError, ValueError):
+                self._fail()
+
+    def _fail(self) -> None:
+        self.failed = True
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, self._stream.fileno())
+            finally:
+                os.close(null)
+        except (OSError, ValueError, AttributeError):
+            pass  # no real descriptor (e.g. a captured stream): discarding is enough
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    _never_fail_on_output()
+    original = sys.stdout
+    guard = sys.stdout = _OutputGuard(original)
     try:
-        return args.func(args)
-    except (CliError, config.ConfigError, db.DbError, ValueError, sqlite3.Error,
-            OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        args = build_parser().parse_args(argv)
+        try:
+            rc = args.func(args)
+        except (CliError, config.ConfigError, db.DbError, ValueError, sqlite3.Error,
+                OSError) as exc:
+            print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)
+            rc = 1
+        guard.flush()
+        return rc
+    finally:
+        if not guard.failed:  # after a failure the guard stays, so exit-time flushes are safe
+            sys.stdout = original
 
 
 if __name__ == "__main__":
