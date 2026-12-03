@@ -41,20 +41,31 @@ Full design — data model, conventions, data posture, import seam — in
 ## Status
 
 **Initial scaffold.** Package layout, `migrations/001_init.sql`, config resolution, CLI
-`pf migrate`, `pf status`, `pf account add|list`, read-only MCP tools `status` and
-`account_list`, pytest suite, CI. Not built yet: importers, categorisation, budgeting, reports,
-backup, and all sibling-app integration code.
+`pf migrate`, `pf status`, `pf account add|list`, `pf backup`, `pf restore`, read-only MCP
+tools `status` and `account_list`, pytest suite, CI. Not built yet: importers, categorisation,
+budgeting, reports, and all sibling-app integration code.
 
 ```
 python -m venv .venv
 .venv\Scripts\python -m pip install -e . pytest      # add [mcp] for the MCP server
 .venv\Scripts\python -m pytest
-set PF_DB=C:\personalfinance-data\personalfinance.db  # or copy config.example.toml to config.toml
+# or copy config.example.toml to config.toml instead of setting PF_DB
+set PF_DB=C:\personalfinance-data\personalfinance.db
 pf migrate
 pf account add --name "Everyday checking" --type checking --institution "Example Bank"
 pf account list
 pf status
+# or set [paths].backup_dir in config.toml
+set PF_BACKUP_DIR=D:\SyncedFolder\personalfinance-backups
+# verified snapshot, then prune (keep 14 + newest per month)
+pf backup
+# old DB renamed *.replaced-<ts>
+pf restore personalfinance-20260101T000000Z.db --force
 ```
+
+`pf migrate` snapshots an existing database before applying pending migrations (and refuses
+without a backup directory unless `--no-backup`). Details in
+[docs/Architecture.md](docs/Architecture.md#storage-and-backups).
 
 ## Data / privacy posture
 
@@ -62,7 +73,8 @@ Local-first and public-repo-safe. The live `personalfinance.db` sits on a **non-
 path (WAL sidecars corrupt under cloud sync), configured via `config.toml` / `PF_DB` and never
 inside this tree. Only fabricated fixtures under `tests/fixtures/` may be committed. No bank
 credentials are stored and no aggregator API is used: data enters only from files the owner
-downloads. Not encrypted at rest by default; backups are not built yet.
+downloads. Not encrypted at rest by default. Backups are timestamped, verified, unencrypted
+snapshot files that `pf backup` writes to a separate (typically cloud-synced) folder.
 
 ---
 

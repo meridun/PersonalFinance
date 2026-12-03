@@ -3,13 +3,26 @@
 # Resolution (docs/Architecture.md, "Configuration"):
 #   * config file: --config flag > PF_CONFIG env var > ./config.toml
 #   * database:    --db flag > PF_DB env var > [paths].data_dir + /personalfinance.db
+#   * backups:     --backup-dir flag > PF_BACKUP_DIR env var > [paths].backup_dir
 #
 # Path policy:
 #   * data_dir is LOCAL-ONLY and OUTSIDE this repository - never inside OneDrive/Google
 #     Drive/Dropbox. The live SQLite DB runs in WAL mode; cloud sync corrupts the -wal/-shm
 #     sidecars mid-write.
 #   * Statement files you download (CSV, OFX/QFX, PDF) also live outside the repo.
+#   * backup_dir receives `pf backup` snapshots (and the automatic snapshot `pf migrate` takes
+#     before applying pending migrations). It is typically a cloud-synced folder: snapshots are
+#     single, finished, verified files, so syncing them is safe. It must not be data_dir, and
+#     the LIVE database must never live in a synced folder. Snapshots are not encrypted.
 
 [paths]
 # Local-only data root: holds personalfinance.db (+ -wal/-shm).
 data_dir = 'C:\personalfinance-data'
+# Snapshot folder, e.g. inside your cloud-sync client's folder. A relative path resolves
+# against this file's directory.
+# backup_dir = 'D:\SyncedFolder\personalfinance-backups'
+
+[backup]
+# Pruning after each backup keeps the newest keep_last snapshots, plus the newest snapshot of
+# every calendar month forever. Integer, at least 1; default 14.
+# keep_last = 14
