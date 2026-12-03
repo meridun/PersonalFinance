@@ -1,6 +1,7 @@
 """Shared test fixtures.
 
-Every test runs with ``PF_DB`` / ``PF_CONFIG`` unset and the working directory set to a
+Every test runs with ``PF_DB`` / ``PF_CONFIG`` / ``PF_BACKUP_DIR`` unset and the working
+directory set to a
 fresh temp dir, so neither the developer's environment nor a real ``./config.toml`` can
 leak into resolution - and no test can touch a real database.
 """
@@ -16,6 +17,7 @@ from personalfinance import db
 def isolated_env(monkeypatch, tmp_path):
     monkeypatch.delenv("PF_DB", raising=False)
     monkeypatch.delenv("PF_CONFIG", raising=False)
+    monkeypatch.delenv("PF_BACKUP_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
 
 

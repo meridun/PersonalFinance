@@ -44,3 +44,62 @@ def test_config_path_flag_beats_env_beats_cwd(tmp_path, monkeypatch):
 def test_nothing_configured_raises(tmp_path):
     with pytest.raises(config.NoDatabasePath, match="data_dir"):
         config.resolve_db_path()
+
+
+# --- backup directory and retention ---------------------------------------------------
+
+def _write_backup_config(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_backup_dir_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\nbackup_dir = '{tmp_path / 'cfgbk'}'\n")
+    assert config.resolve_backup_dir(None, str(cfg)) == tmp_path / "cfgbk"
+    monkeypatch.setenv("PF_BACKUP_DIR", str(tmp_path / "envbk"))
+    assert config.resolve_backup_dir(None, str(cfg)) == tmp_path / "envbk"
+    assert config.resolve_backup_dir(str(tmp_path / "flagbk"), str(cfg)) == tmp_path / "flagbk"
+
+
+def test_relative_backup_dir_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\nbackup_dir = 'snaps'\n")
+    assert config.resolve_backup_dir(None, str(cfg)) == cfgdir / "snaps"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\nbackup_dir = ''\n"])
+def test_no_backup_dir_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoBackupDir, match="backup_dir"):
+        config.resolve_backup_dir(None, str(cfg))
+    assert issubclass(config.NoBackupDir, config.ConfigError)
+
+
+@pytest.mark.parametrize("body", ["[paths]\nbackup_dir = 5\n", "paths = 'x'\n",
+                                  "[paths]\nbackup_dir = ['a']\n"])
+def test_backup_dir_wrong_type_rejected(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.ConfigError) as info:
+        config.resolve_backup_dir(None, str(cfg))
+    assert not isinstance(info.value, config.NoBackupDir)
+
+
+def test_keep_last_default_and_configured(tmp_path):
+    assert config.resolve_keep_last() == 14
+    cfg = _write_backup_config(tmp_path / "c.toml", "[backup]\nkeep_last = 3\n")
+    assert config.resolve_keep_last(str(cfg)) == 3
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "'5'", "2.5"])
+def test_keep_last_validated(tmp_path, value):
+    cfg = _write_backup_config(tmp_path / "c.toml", f"[backup]\nkeep_last = {value}\n")
+    with pytest.raises(config.ConfigError, match="keep_last"):
+        config.resolve_keep_last(str(cfg))
+
+
+def test_backup_section_must_be_table(tmp_path):
+    cfg = _write_backup_config(tmp_path / "c.toml", "backup = 3\n")
+    with pytest.raises(config.ConfigError, match=r"\[backup\]"):
+        config.resolve_keep_last(str(cfg))
