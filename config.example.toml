@@ -1,0 +1,15 @@
+# PersonalFinance configuration - copy to config.toml (gitignored) and edit for your machine.
+#
+# Resolution (docs/Architecture.md, "Configuration"):
+#   * config file: --config flag > PF_CONFIG env var > ./config.toml
+#   * database:    --db flag > PF_DB env var > [paths].data_dir + /personalfinance.db
+#
+# Path policy:
+#   * data_dir is LOCAL-ONLY and OUTSIDE this repository - never inside OneDrive/Google
+#     Drive/Dropbox. The live SQLite DB runs in WAL mode; cloud sync corrupts the -wal/-shm
+#     sidecars mid-write.
+#   * Statement files you download (CSV, OFX/QFX, PDF) also live outside the repo.
+
+[paths]
+# Local-only data root: holds personalfinance.db (+ -wal/-shm).
+data_dir = 'C:\personalfinance-data'

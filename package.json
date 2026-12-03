@@ -1,8 +1,8 @@
 {
-  "name": "model-repo",
+  "name": "personalfinance",
   "version": "0.1.0",
   "private": true,
-  "description": "Upstream hub for shared repo config (doc tiers, token tools, model routing, agentic SDLC); also a template",
+  "description": "PersonalFinance - SDLC tooling wrapper around the Python engine (SQLite is truth)",
   "type": "module",
   "scripts": {
     "sync:claude-config": "node scripts/sync-claude-config.mjs",

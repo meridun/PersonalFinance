@@ -40,8 +40,8 @@ Two Claude Code notes:
   green on another for the same commit. On an existing repo, run `git add --renormalize .` once
   and re-checkout any worktree created before the file landed.
 
-- *(optional)* `.github/skills/proj-doc-tiers/` → your harness's skill dir (Claude Code:
-  `.claude/skills/proj-doc-tiers/`). Copy it if the ship stage's docs fan-out should follow the
+- *(optional)* `.github/skills/pf-doc-tiers/` → your harness's skill dir (Claude Code:
+  `.claude/skills/pf-doc-tiers/`). Copy it if the ship stage's docs fan-out should follow the
   hub-and-spoke tier discipline, and bind `DOCS_SKILL` to its name; skip it (and leave
   `DOCS_SKILL` unbound) if your docs are a flat README.
 
@@ -50,7 +50,7 @@ Two Claude Code notes:
 | You have | Bind | Then |
 |---|---|---|
 | GitHub issues, one repo | [`gh-issue`](../sdlc/bindings/gh-issue/BINDING.md) | create the labels: run the `gh` script in [`labels.md`](../sdlc/bindings/gh-issue/labels.md) |
-| Azure DevOps | [`ado-feature`](../sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](../sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) | no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
+| Azure DevOps | [`ado-feature`](https://github.com/meridun/model-repo/blob/f1410c2/sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](https://github.com/meridun/model-repo/blob/f1410c2/sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) — **model-repo only**, not carried in this repo | copy the binding directory from model-repo into `sdlc/bindings/` first; no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
 
 The binding is read at runtime, not edited: every abstract operation the core names (`claim`,
 `emit`, `dep-edge`, …) is a row in its table. If your substrate needs something different, that
@@ -113,9 +113,9 @@ Then fill the profile's variation-point lines and **known deviations** (skeleton
 [Development_SdlcComposability.md](Development_SdlcComposability.md#the-conformance-profile)).
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](Development_SdlcProfileExample_AdoFeature.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoFeature.md)
 (multi-repo Azure DevOps Features) and
-[Development_SdlcProfileExample_AdoPbi.md](Development_SdlcProfileExample_AdoPbi.md) (single-repo
+[Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoPbi.md) (single-repo
 Azure DevOps PBIs).
 
 ## 4. The gh-issue deterministic core (recommended)

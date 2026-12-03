@@ -1,0 +1,99 @@
+"""Migrations runner + connection pragmas."""
+
+import sqlite3
+
+import pytest
+
+from personalfinance import db
+
+ALL_MIGRATIONS = ["001_init.sql"]
+
+
+def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
+    conn = db.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal"  # connect sets no WAL
+        db.migrate(conn)
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
+
+
+def test_migrate_creates_core_tables(db_path):
+    conn = db.connect(db_path)
+    try:
+        assert db.migrate(conn) == ALL_MIGRATIONS
+        tables = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert set(db.CORE_TABLES) | {"schema_migrations"} <= tables
+    finally:
+        conn.close()
+
+
+def test_migrate_records_versions_and_is_idempotent(conn):
+    assert db.applied_versions(conn) == ALL_MIGRATIONS
+    row = conn.execute("SELECT applied_at FROM schema_migrations").fetchone()
+    assert row["applied_at"]
+    assert db.migrate(conn) == []
+    assert db.applied_versions(conn) == ALL_MIGRATIONS
+
+
+def test_migrations_apply_in_lexicographic_order(tmp_path, db_path):
+    mig = tmp_path / "migs"
+    mig.mkdir()
+    (mig / "002_b.sql").write_text("INSERT INTO t (v) VALUES ('b');", encoding="utf-8")
+    (mig / "001_a.sql").write_text("CREATE TABLE t (v TEXT);", encoding="utf-8")
+    conn = db.connect(db_path)
+    try:
+        assert db.migrate(conn, mig) == ["001_a.sql", "002_b.sql"]
+        assert conn.execute("SELECT v FROM t").fetchone()[0] == "b"
+    finally:
+        conn.close()
+
+
+def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
+    mig = tmp_path / "migs"
+    mig.mkdir()
+    (mig / "001_ok.sql").write_text("CREATE TABLE ok (v TEXT);", encoding="utf-8")
+    (mig / "002_bad.sql").write_text(
+        "CREATE TABLE half (v TEXT);\nTHIS IS NOT SQL;", encoding="utf-8"
+    )
+    conn = db.connect(db_path)
+    try:
+        with pytest.raises(RuntimeError, match="002_bad.sql"):
+            db.migrate(conn, mig)
+        assert db.applied_versions(conn) == ["001_ok.sql"]
+        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master")}
+        assert "ok" in names and "half" not in names
+    finally:
+        conn.close()
+
+
+def test_status_reports_version_and_counts(conn):
+    result = db.status(conn)
+    assert result["schema_version"] == "001_init.sql"
+    assert result["migrations_applied"] == 1
+    assert result["counts"] == {t: 0 for t in db.CORE_TABLES}
+
+
+def test_status_refuses_unmigrated(db_path):
+    conn = db.connect(db_path)
+    try:
+        with pytest.raises(db.NotMigratedError):
+            db.status(conn)
+    finally:
+        conn.close()
+
+
+def test_database_exists_ignores_zero_byte_file(tmp_path):
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    assert not db.database_exists(empty)
+    assert not db.database_exists(tmp_path / "missing.db")
+    raw = sqlite3.connect(tmp_path / "real.db")
+    raw.execute("CREATE TABLE x (y)")
+    raw.commit()
+    raw.close()
+    assert db.database_exists(tmp_path / "real.db")
