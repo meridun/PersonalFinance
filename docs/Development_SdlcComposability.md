@@ -252,8 +252,8 @@ Spec version: <framework tag>
 
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](Development_SdlcProfileExample_AdoFeature.md) (multi-repo
-Azure DevOps Features); [Development_SdlcProfileExample_AdoPbi.md](Development_SdlcProfileExample_AdoPbi.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
+Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoPbi.md)
 (single-repo Azure DevOps PBIs).
 
 The "known deviations" line is load-bearing: fork-per-project means divergence is legitimate, but

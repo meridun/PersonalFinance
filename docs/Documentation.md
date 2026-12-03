@@ -34,16 +34,16 @@ deep reference, decisions with lasting rationale.
 
 New knowledge goes here (L3) when it's: broadly useful, verified (not a hunch), and either too
 detailed for a skill (L2) or not needed often enough to justify auto-loading. See
-[proj-doc-tiers](../.github/skills/proj-doc-tiers/SKILL.md) for the full four-lens placement
+[pf-doc-tiers](../.github/skills/pf-doc-tiers/SKILL.md) for the full four-lens placement
 process.
 
-## Suggested starting entry points
+## Entry points
 
 - `Overview.md` — what the system is, for a newcomer
-- `Architecture.md` — hub linking to subsystem docs
-- `Development.md` — local setup, test commands, branch model
+- `Architecture.md` — hub: data model, money/date conventions, data posture, import seam;
+  links to `Architecture_Integrations.md` (sibling apps)
 - `Development_AgenticSDLC.md` — the Agentic SDLC model and invariants (ported from upstream);
-  `Development_SdlcAdoption.md` (copy the tree, pick the binding, fill the profile), `Development_SdlcComposability.md`
-  (9-stage canonical spine), `Development_SdlcProfileExample.md` (worked `gh-issue` profile), `Development_SdlcProfileExample_AdoFeature.md` / `_AdoPbi.md` (worked Azure DevOps profiles);
-  the label taxonomy lives in `sdlc/bindings/gh-issue/labels.md`
+  `Development_SdlcAdoption.md` (copy the tree, pick the binding, fill the profile),
+  `Development_SdlcComposability.md` (9-stage canonical spine), `Development_SdlcProfileExample.md`
+  (worked `gh-issue` profile); the label taxonomy lives in `sdlc/bindings/gh-issue/labels.md`
 - `Development_TokenTools.md` — vtk/graphify setup notes, if adopted

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personalfinance"
+version = "0.1.0"
+description = "Local-first personal accounting and budgeting engine - SQLite is the source of truth"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+# The MCP wrapper (personalfinance/mcp_server.py). The engine, CLI, and the wrapper's own
+# tool functions/tests need none of it; only the stdio server does. Imported lazily.
+# Capped below 2: mcp 2.x renamed FastMCP (mcp.server.fastmcp) to MCPServer.
+mcp = ["mcp>=1.0,<2"]
+
+[project.scripts]
+personalfinance = "personalfinance.cli:main"
+pf = "personalfinance.cli:main"
+# MCP wrapper (stdio). Needs the optional `mcp` extra; imported lazily.
+personalfinance-mcp = "personalfinance.mcp_server:main"
+
+[tool.setuptools]
+packages = ["personalfinance"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

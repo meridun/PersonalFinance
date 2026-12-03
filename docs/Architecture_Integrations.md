@@ -1,0 +1,50 @@
+# Architecture — Integrations
+
+How PersonalFinance relates to sibling local-first apps. **No integration code is built yet**;
+this page records the seam and the facts it was designed against (verified against the sibling
+repos on 2026-12-03).
+
+## The seam: `external_ref`
+
+One table, `external_ref (entity_type, entity_id, system, ref_kind, ref_value)`, unique across
+all five columns. `entity_type` / `entity_id` name a local row (`txn`, `account`,
+`import_batch`, …); `system` names the other app; `ref_kind` / `ref_value` say how that app
+identifies its record. A new app integrates by choosing its `system` name and `ref_kind`s — no
+migration. Lookups from the other side use the `(system, ref_kind, ref_value)` index.
+
+PersonalFinance stores **references only**, never another app's bytes or records.
+
+## FilingCabinet (document storage)
+
+Verified facts:
+
+- FilingCabinet identifies a document by **`sha256`** (`TEXT UNIQUE NOT NULL`), with an integer
+  `document_id` primary key.
+- It exposes CLI `fc find` / `fc status` and MCP tools `find` / `status` / `dupes`.
+
+Design: PersonalFinance stores the document's sha256 in `external_ref`
+(`system='filingcabinet'`, `ref_kind='sha256'`) — on an `import_batch` for a PDF statement, or on
+a `txn` for a receipt — and never copies document bytes. sha256 is preferred over `document_id`
+because it is content identity and survives a FilingCabinet re-index; `ref_kind='document_id'`
+remains available as a secondary pointer. Status: **not built**.
+
+## pemr (medical records)
+
+Verified facts:
+
+- pemr currently has **no cost, charge, claim, EOB, or payment surface**. The closest things are
+  a `billing` document category and a `procedure` table (`procedure_id`, `performed_on`,
+  `provider`, …, no amount).
+- pemr also identifies documents by sha256.
+
+Design: medical-cost linkage is an **open design question**. The likely shape is that
+PersonalFinance owns the amounts (a medical payment is a `txn`, categorised like any other) and
+references pemr records through `external_ref` — `system='pemr'`, `ref_kind='procedure_id'` or
+`'sha256'` for a billing document. Whether claims/EOBs (billed vs. allowed vs. paid) need their
+own tables here, and which side owns them, is undecided. Status: **not built**.
+
+## Other specialized apps
+
+Later apps whose costs or income PersonalFinance tracks integrate through the same
+`external_ref` seam: pick a `system` name, document its `ref_kind`s on this page, and reference
+its records by a stable id or content hash.

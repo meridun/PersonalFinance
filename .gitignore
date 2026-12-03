@@ -1,4 +1,50 @@
+# --- Node / template tooling ---
 node_modules/
 graphify-out/
 .sdlc-cache/
 *.log
+
+# --- PERSONALFINANCE: NO PERSONAL / FINANCIAL DATA IN THIS REPO ---
+# This repository is FRAMEWORK + DOCUMENTATION ONLY. The live database, downloaded
+# statements, generated exports, and backups all live OUTSIDE the repo (local-only data
+# dir). The patterns below are a hard backstop so data can never be committed even by
+# accident.
+data/
+inbox/
+exports/
+backups/
+config.toml
+
+# SQLite database + WAL sidecars (any name, anywhere)
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+
+# Statement / export formats (backstop against dropping a download in the tree)
+*.csv
+*.ofx
+*.qfx
+*.qif
+*.pdf
+*.xlsx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Allow-list: synthetic test fixtures ARE framework, not data. Never put a real
+# statement here - fixtures must be fabricated.
+!tests/fixtures/**
+# ...but databases, local config, and bytecode stay ignored even there.
+tests/fixtures/**/*.db
+tests/fixtures/**/*.sqlite*
+tests/fixtures/**/*-wal
+tests/fixtures/**/*-shm
+tests/fixtures/**/config.toml
+tests/fixtures/**/__pycache__/

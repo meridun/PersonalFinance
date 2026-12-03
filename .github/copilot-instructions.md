@@ -22,7 +22,7 @@
   Detailed patterns. Keep ≤400 lines.
 - **L3** (`docs/`) — read explicitly when needed. Architecture, deep reference. Unlimited.
 - **Memory** — fresh or uncertain lessons go to harness memory (Claude Code `~/.claude`, Copilot
-  `/memories/`), not docs; promotion rules are in `proj-doc-tiers`.
+  `/memories/`), not docs; promotion rules are in `pf-doc-tiers`.
 
 The skill list and agent list are auto-injected into every request — do not duplicate them here.
 Match task to skill description and load it before implementing.
@@ -36,7 +36,7 @@ Add rows here as your project grows multi-skill build sequences, e.g.:
 
 | Task | Skill sequence |
 |---|---|
-| Session-end knowledge harvest / doc-tier audit | `proj-doc-tiers` → `proj-agent-skill` |
+| Session-end knowledge harvest / doc-tier audit | `pf-doc-tiers` → `pf-agent-skill` |
 
 ## Orchestration (role delegation)
 

@@ -1,125 +1,91 @@
-# model-repo
+# PersonalFinance
 
-Canonical **upstream hub for shared repo configuration** across my project repos — primarily the
-parts a repo uses to configure its AI agents (Claude Code / GitHub Copilot): instructions, skills,
-agents, hooks, worker prompts, and the scripts that keep them in sync. It is also a GitHub template
-(`is_template: true` — "Use this template", or `gh repo create my-new-project --template
-meridun/model-repo`) for bootstrapping a new repo with that config.
+**Personal accounting and budgeting**, local-first. Aggregates income and expenditures — bank
+accounts, credit cards, investment and retirement accounts, and expense records — into one
+**SQLite database that is the source of truth**. Deterministic work lives in a **Python CLI
+engine** (`pf`) wrapped by a **thin MCP server**, so AI agents call typed tools instead of
+re-inventing the logic on every request.
 
-## Role and sync workflow
+> ⚠️ **This repository is framework + documentation only. No personal or financial data lives
+> here.** The live database, downloaded statements, exports, and backups reside outside the repo
+> in a local data directory. `.gitignore` hard-blocks databases, statement formats (CSV, OFX,
+> QFX, QIF, PDF, XLSX), and the `data/ inbox/ exports/ backups/` dirs as a backstop.
 
-Hub-and-spoke, both directions, one **component** at a time:
+## What it does
 
-```
-project A ──(port in: improved component)──▶ model-repo ──(migrate out)──▶ project B, C, …
-```
+- **One ledger for every account** — checking, savings, credit card, investment, retirement,
+  loan, cash — with institutions and hierarchical income/expense/transfer categories.
+- **Import without double-counting** (seam only, importers not built) — each downloaded
+  statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
+  account, so overlapping downloads collapse.
+- **Link to sibling apps** — an `external_ref` table lets any row point at a record in
+  FilingCabinet (documents), pemr (medical records), or later apps, without a schema change per
+  app.
 
-1. A project repo makes a significant improvement to a shareable component.
-2. The improvement is ported **into** model-repo, generalised on the way (project specifics →
-   `<PLACEHOLDERS>`, project skill prefix → `proj-`).
-3. Other project repos migrate the new or updated component **from** model-repo when convenient.
+Full design — data model, conventions, data posture, import seam — in
+[docs/Architecture.md](docs/Architecture.md); integrations in
+[docs/Architecture_Integrations.md](docs/Architecture_Integrations.md).
 
-**Nothing is forced downstream.** The inventory is a menu, not a manifest: a project repo adopts
-the components it wants, at the granularity it wants (a component's sub-units are listed where
-it splits cleanly), and skips the rest. A partial or absent component in a project is a choice,
-not drift. The only obligation is the **Depends on** column — take a component's dependencies
-with it, or substitute your own and say so in the pin. Projects keep an **adoption record** (a
-`## Shared config` table in their README: component → adopted / partial / declined → pin →
-reason) so decisions, including opt-outs, are explicit and revisitable.
+## Design decisions
 
-Sync is manual and ad hoc — no version negotiation. Four things keep it cheap for an agent:
+| Area | Choice |
+|---|---|
+| Structured store | SQLite (source of truth), outside the repo |
+| Money | INTEGER minor units (cents), never REAL; positive = into the account, negative = out |
+| Dates | ISO-8601 TEXT |
+| Schema evolution | Forward-only numbered migrations (`migrations/NNN_*.sql`) |
+| Ingest | Files the owner downloads (CSV, OFX/QFX; PDFs via FilingCabinet); no credentials, no aggregator API |
+| Interface | Python CLI engine (`pf` / `personalfinance`) + thin MCP wrapper (`personalfinance-mcp`) |
+| Integrations | Generic `external_ref` (system, ref_kind, ref_value); references only, never copies |
 
-- **Releases.** model-repo is tagged `vX.Y.Z`, and [`CHANGELOG.md`](CHANGELOG.md) carries
-  Porting notes per release; forks pin a tag and re-sync tag to tag
-  ([Adoption §10](docs/Development_SdlcAdoption.md#10-staying-current)).
-- **Component inventory** (next section). The unit of comparison is a component, never the whole
-  repo.
-- **Provenance pins.** Each component's L3 doc carries a `> **Upstream pin:**` line. Here it names
-  the external upstream, or the project repo and commit the component was last ported from; in a
-  project repo it names the model-repo commit last migrated from. Diff from the pin, port, bump the
-  pin. Components without an L3 doc pin in the inventory row instead.
-- **[`proj-upstream-sync`](.github/skills/proj-upstream-sync/SKILL.md) skill.** The compare/port
-  procedure, shipped to project repos so both sides run the same steps. For a downstream pull it
-  opens with a short interview (which components, how much of each, adopt/adapt/decline per
-  change) so the requester steers the cherry-pick instead of receiving a wholesale migration.
-  Every pull also pitches components new since the last one and re-surfaces previously declined
-  or partial ones with their recorded reason, so opt-outs stay revisitable as needs change.
+## Status
 
-For comparison agents: model-repo holds the *generalised* form. A difference that is a project's
-placeholder fill-in, prefix rename, or documented local adaptation is **not drift**; only a
-substantive improvement (or a bug fix) is a port candidate.
-
-## Component inventory
-
-| Component | Paths here | Depends on | Sub-units (cherry-pickable) | Provenance / pin |
-|---|---|---|---|---|
-| Doc-tier system (L1/L2/L3) | `.github/copilot-instructions.md`, `CLAUDE.md`, `docs/Documentation.md`, `.github/skills/proj-doc-tiers/`, `.github/skills/proj-agent-skill/`, `scripts/check-doc-issue-refs.mjs`, `test/check-doc-issue-refs.test.mjs` | — (doc-issue-refs guard: Node + `gh`) | L1 file alone; either skill alone; doc-issue-refs guard alone (needs gh) | originated here; doc-issue-refs guard ported from meridun/IsekaiOnline 122df3187 (2026-09-29) |
-| Config sync + meta-drift guard | `scripts/sync-claude-config.mjs`, `scripts/check-meta-drift.mjs`, `test/sync-claude-config.test.mjs`, `.gitattributes` | Node; the `.github/skills` + `.github/agents` layout | sync script alone (drift guard is optional CI) | ported from a project repo (script header cites its issues #454/#490); **unpinned** |
-| Caveman mode hook | `## Caveman mode` in L1 (canonical), `.claude/settings.json` (`UserPromptSubmit`), rule 4 of `scripts/check-meta-drift.mjs`, `test/meta-drift.test.mjs` | Claude Code (hook); L1 alone for Copilot | L1 section alone (no hook) | originated here; no external dependency — see `docs/Development_TokenTools.md` |
-| graphify nudge hook | `.claude/hooks/graphify-nudge.py`, `.claude/settings.json` (`PreToolUse`), `docs/Development_TokenTools.md` | Claude Code; graphify installed | doc alone (vtk notes) | originated here; graphify itself is external; vtk notes pinned to [meridun/vtk](https://github.com/meridun/vtk) **fc4b1a5** in `docs/Development_TokenTools.md` |
-| Role-based model routing | `.github/agents/*.agent.md` (except `sdlc-worker`), `## Orchestration` in L1, `docs/Development_ModelRouting.md` | config sync (or hand-copy agents to `.claude/agents/`) | any subset of roles; policy section without agents | pilotfish **v1.1.2** — pin in `docs/Development_ModelRouting.md` |
-| Agentic SDLC pipeline | `sdlc/` (core `README.md` + `lanes/` + `dispatch.md` + `focus.md` + `attended.md`; `bindings/gh-issue/` with the reference CLI `sdlc.mjs` and `labels.md`; `bindings/ado-feature/`, `bindings/ado-pbi/`; `PROFILE.md`; `tools/` lint ratchet), `test/sdlc.test.mjs`, `test/check-lint-baseline.test.mjs`, `.github/agents/sdlc-worker.agent.md`, `.github/workflows/ci.yml`, `docs/Development_AgenticSDLC.md`, `docs/Development_Sdlc*.md` | `gh` ≥ 2.86 + GitHub Issues (native dependency edges); Node for the CLI and ratchet only | three layers per `Development_SdlcComposability.md`: normative spec docs only → + core prompts and binding → + reference CLI; individual lanes; the lint ratchet (`sdlc/tools/`) alone. Azure DevOps bindings (`bindings/ado-feature`, `bindings/ado-pbi`) with worked profiles in `docs/Development_SdlcProfileExample_Ado*.md` | **canonical here** — seeded from meridun/agentic-sdlc 34b769e (2026-09-05, retired); prompt refinements ported from meridun/IsekaiOnline 122df3187 (2026-09-29) |
-| Upstream sync procedure | `.github/skills/proj-upstream-sync/` | — | — | originated here |
-
-## Known downstreams
-
-Forks that pin model-repo, so a port-back shows where an improvement came from. A fork adds or
-updates its line in its port-back PR.
-
-- meridun/IsekaiOnline — `72ceda9` (pre-tag sha pin)
-- meridun/vtk — `d97e6b6` (pre-tag sha pin)
-
-## Bootstrapping a new repo (template use)
-
-Generating a repo from this template gives you every component above:
-
-1. **Documentation tier system (L1/L2/L3)** — cheap-first context loading so agents don't
-   re-derive the same architecture facts every session. See
-   [docs/Documentation.md](docs/Documentation.md).
-2. **Token optimizer tools**:
-   - **Caveman mode** — a `UserPromptSubmit` hook that keeps agent replies terse by default
-     (`.claude/settings.json`; canonical text in L1, drift-checked, no external dependency).
-   - **vtk** — a git/gh/npm output-filtering wrapper (bring your own binary; wiring notes in
-     [docs/Development_TokenTools.md](docs/Development_TokenTools.md)).
-   - **graphify** — codebase-to-knowledge-graph tool with a `PreToolUse` nudge hook
-     (`.claude/hooks/graphify-nudge.py`) that steers agents to `graphify query` before raw
-     grep/read once a graph exists.
-3. **Role-based model routing** — six repo-committed role agents (`scout`, `Explore`,
-   `mech-executor`, `executor`, `verifier`, `security-executor`) pinned to cost tiers via
-   frontmatter, plus a role-only orchestration policy in L1. Adapted from
-   [pilotfish](https://github.com/Nanako0129/pilotfish) (MIT), moved from global to project
-   level so it ships with the repo. See
-   [docs/Development_ModelRouting.md](docs/Development_ModelRouting.md).
-4. **Agentic SDLC setup** — an issue-driven pipeline (`intake → design → queued → build →
-   verify → audit → ship`) shipped as one copyable `sdlc/` tree: core prompts (`README.md`,
-   `lanes/`, `dispatch.md`) that are never edited, a `gh-issue` binding carrying the deterministic
-   `sdlc` CLI (`sdlc/bindings/gh-issue/sdlc.mjs`) and label taxonomy, a `PROFILE.md` that holds
-   every `<KEY>`, and an isolated `sdlc-worker` agent. Fill `sdlc/PROFILE.md` per
-   `docs/Development_SdlcAdoption.md` before scheduling it.
-
-### Quick start
-
-1. Generate a repo from this template.
-2. Rename the `proj-` skill/agent prefix to your project's own (find/replace across
-   `.github/skills/`, `.github/agents/`, `sdlc/`, `.github/copilot-instructions.md`,
-   `scripts/check-meta-drift.mjs`).
-3. Fill in `docs/Overview.md` and `docs/Architecture.md` with your actual system.
-4. `npm install` then `npm run sync:claude-config` to mirror `.github/` into `.claude/`.
-5. Delete anything you don't need (the SDLC pipeline in particular is opt-in — it assumes a
-   GitHub Issues-driven workflow with `gh` available).
-
-### Layout
+**Initial scaffold.** Package layout, `migrations/001_init.sql`, config resolution, CLI
+`pf migrate`, `pf status`, `pf account add|list`, read-only MCP tools `status` and
+`account_list`, pytest suite, CI. Not built yet: importers, categorisation, budgeting, reports,
+backup, and all sibling-app integration code.
 
 ```
-.github/copilot-instructions.md   L1 — loaded every request (principles + routing)
-.github/skills/*/SKILL.md         L2 — loaded on demand (detailed patterns)
-docs/*.md                         L3 — loaded explicitly (deep reference)
-.github/agents/*.agent.md         Subagent shims (canonical source)
-.claude/                          Claude Code mirror, generated — do not hand-edit
-sdlc/                             Agentic SDLC tree: core prompts, gh-issue binding + CLI, profile, lint ratchet
-scripts/                          sync-claude-config, check-meta-drift, check-doc-issue-refs
-.github/workflows/ci.yml          Tests + config-sync, meta-drift, and doc-issue-refs checks on PRs
+python -m venv .venv
+.venv\Scripts\python -m pip install -e . pytest      # add [mcp] for the MCP server
+.venv\Scripts\python -m pytest
+set PF_DB=C:\personalfinance-data\personalfinance.db  # or copy config.example.toml to config.toml
+pf migrate
+pf account add --name "Everyday checking" --type checking --institution "Example Bank"
+pf account list
+pf status
 ```
 
-`.claude/skills/` and `.claude/agents/` are generated by `npm run sync:claude-config` from the
-`.github/` sources — never hand-edit them.
+## Data / privacy posture
+
+Local-first and public-repo-safe. The live `personalfinance.db` sits on a **non-synced** local
+path (WAL sidecars corrupt under cloud sync), configured via `config.toml` / `PF_DB` and never
+inside this tree. Only fabricated fixtures under `tests/fixtures/` may be committed. No bank
+credentials are stored and no aggregator API is used: data enters only from files the owner
+downloads. Not encrypted at rest by default; backups are not built yet.
+
+---
+
+## Framework scaffolding (from the template)
+
+This repo was generated from [meridun/model-repo](https://github.com/meridun/model-repo) and
+carries its documentation-tier system, token-optimizer hooks, role-based model routing, and the
+agentic SDLC pipeline. See [docs/Documentation.md](docs/Documentation.md) and
+[docs/Development_AgenticSDLC.md](docs/Development_AgenticSDLC.md). The skill/agent prefix has
+been renamed from the template default to `pf-`.
+
+## Shared config
+
+Adoption record for [meridun/model-repo](https://github.com/meridun/model-repo) components (see
+`.github/skills/pf-upstream-sync/SKILL.md`). Last pull: model-repo **f1410c2** (2026-12-03;
+generated from the template, no release tag yet). Declined rows are deliberate and revisitable.
+
+| Component | Status | Pin | Notes |
+|---|---|---|---|
+| Doc-tier system (L1/L2/L3) | adopted | f1410c2 | prefix `pf-`; doc-issue-refs guard in CI (needs the `superseded` label) |
+| Config sync + meta-drift guard | adopted | f1410c2 | `pf-*` reference regex in `check-meta-drift.mjs` |
+| Caveman mode hook | adopted | f1410c2 | L1 canonical; hook drift-checked |
+| graphify nudge hook + vtk notes | adopted | f1410c2 (vtk fc4b1a5) | vtk in transparent-wrapper mode |
+| Role-based model routing | adopted | pilotfish v1.1.2 via f1410c2 | pin in `docs/Development_ModelRouting.md` |
+| Agentic SDLC pipeline | partial | f1410c2 | core + `gh-issue` binding + CLI adopted; `sdlc/tools/` lint ratchet **declined** (ESLint-only; no lint command bound); ADO bindings + ADO profile examples **declined** (no Azure DevOps); deviations in `sdlc/PROFILE.md` |
+| Upstream sync procedure | adopted | f1410c2 | `pf-upstream-sync` |

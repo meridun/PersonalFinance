@@ -8,11 +8,11 @@
  *   1. Agent shims growing back into content-copies. `.github/agents/*.agent.md`
  *      are shims — the real content lives in skills. If a body balloons past the
  *      cap it is almost certainly a restated skill table (finding #1).
- *   2. Dangling `proj-*` references. Any `proj-<name>` mentioned in the lane
+ *   2. Dangling `pf-*` references. Any `pf-<name>` mentioned in the lane
  *      prompts, agent shims, or copilot-instructions must resolve to a real
  *      `.github/skills/<name>/SKILL.md` OR a `.github/agents/<name>.agent.md`
  *      (finding #2/#3 — a prompt hard-depending on a skill that isn't there).
- *   3. SKILL.md files exceeding the L2 length cap from `proj-agent-skill`.
+ *   3. SKILL.md files exceeding the L2 length cap from `pf-agent-skill`.
  *   4. The Caveman-mode hook drifting from its canonical L1 text. The
  *      `## Caveman mode` section of copilot-instructions.md is the source of
  *      truth; the `UserPromptSubmit` hook in `.claude/settings.json` must carry
@@ -22,7 +22,7 @@
  *      committed CRLF file would make every checkout's bytes machine-dependent.
  *      Skipped (with a note) outside a git checkout.
  *   6. copilot-instructions.md (L1) exceeding the L1 length cap stated in L1
- *      itself and in `proj-doc-tiers`. Same line count as rule 3.
+ *      itself and in `pf-doc-tiers`. Same line count as rule 3.
  *   7. The clarification-marker anchor (`[NEEDS CLARIFICATION:`) missing from
  *      sdlc/README.md (which defines it) or the intake/design lane prompts
  *      (which enforce it), or the mention-rule anchor (`mention, not a marker`)
@@ -53,14 +53,14 @@ const COPILOT_INSTRUCTIONS = path.join(ROOT, '.github', 'copilot-instructions.md
 const CLAUDE_SETTINGS = path.join(ROOT, '.claude', 'settings.json');
 
 // Agent files are shims; the largest legitimate shim body today is ~54 lines
-// (proj-researcher). A content-copy drift blows well past this. Headroom
+// (pf-researcher). A content-copy drift blows well past this. Headroom
 // keeps the check green on current files while still catching the drift class.
 export const AGENT_BODY_LINE_CAP = 70;
 
-// L2 length cap declared by the proj-agent-skill skill.
+// L2 length cap declared by the pf-agent-skill skill.
 export const SKILL_LINE_CAP = 400;
 
-// L1 length cap declared in copilot-instructions.md and proj-doc-tiers.
+// L1 length cap declared in copilot-instructions.md and pf-doc-tiers.
 export const L1_LINE_CAP = 100;
 
 // Literal anchor of the clarification marker defined in sdlc/README.md (issue #29).
@@ -163,9 +163,9 @@ export function filesMissingMarker(entries, marker) {
     .map((e) => e.path);
 }
 
-// Matches an proj-* reference token. Trailing punctuation (backticks, commas,
-// slashes for possessive `proj-x/y`) is excluded by the char class.
-const REF_RE = /proj-[a-z0-9]+(?:-[a-z0-9]+)*/g;
+// Matches a pf-* reference token. Trailing punctuation (backticks, commas,
+// slashes for possessive `pf-x/y`) is excluded by the char class.
+const REF_RE = /pf-[a-z0-9]+(?:-[a-z0-9]+)*/g;
 
 /** Count body lines of an agent file (everything after the closing frontmatter `---`). */
 export function agentBodyLineCount(raw) {
@@ -189,7 +189,7 @@ export function exceedsLineCap(raw, cap) {
   return fileLineCount(raw) > cap;
 }
 
-/** Extract the unique set of proj-* reference tokens from text. */
+/** Extract the unique set of pf-* reference tokens from text. */
 export function extractRefs(text) {
   return new Set(text.match(REF_RE) ?? []);
 }
@@ -266,12 +266,12 @@ async function readDirEntries(dir) {
   }
 }
 
-/** Set of valid proj-* names: skill directory names + agent file basenames. */
+/** Set of valid pf-* names: skill directory names + agent file basenames. */
 async function collectKnownNames() {
   const known = new Set();
 
   for (const entry of await readDirEntries(SKILLS_DIR)) {
-    if (entry.isDirectory() && entry.name.startsWith('proj-')) {
+    if (entry.isDirectory() && entry.name.startsWith('pf-')) {
       known.add(entry.name);
     }
   }
@@ -289,7 +289,7 @@ async function listFiles(dir, filter) {
     .map((e) => path.join(dir, e.name));
 }
 
-/** Files whose proj-* references must all resolve. */
+/** Files whose pf-* references must all resolve. */
 async function referenceSources() {
   const files = [
     ...(await listFiles(SDLC_DIR, (n) => n.endsWith('.md'))),
@@ -320,7 +320,7 @@ async function main() {
     }
   }
 
-  // Rule 2: dangling proj-* references.
+  // Rule 2: dangling pf-* references.
   const known = await collectKnownNames();
   for (const file of await referenceSources()) {
     const text = await fs.readFile(file, 'utf8');
@@ -397,7 +397,7 @@ async function main() {
   if (l1Raw !== null && exceedsLineCap(l1Raw, L1_LINE_CAP)) {
     errors.push(
       `${path.relative(ROOT, COPILOT_INSTRUCTIONS)}: ${fileLineCount(l1Raw)} lines exceeds the L1 cap of ` +
-        `${L1_LINE_CAP}. Move detail to an L2 skill or L3 doc and leave a pointer (see proj-doc-tiers).`,
+        `${L1_LINE_CAP}. Move detail to an L2 skill or L3 doc and leave a pointer (see pf-doc-tiers).`,
     );
   }
 
