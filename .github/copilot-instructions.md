@@ -29,7 +29,7 @@ The skill list and agent list are auto-injected into every request — do not du
 Match task to skill description and load it before implementing.
 
 L3 entry points: [Overview.md](../docs/Overview.md), [Architecture.md](../docs/Architecture.md),
-[Documentation.md](../docs/Documentation.md).
+[Documentation.md](../docs/Documentation.md). Operating the app: [AGENTS.md](../AGENTS.md).
 
 ## Compound Tasks (load skills sequentially, not all at once)
 

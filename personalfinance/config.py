@@ -6,6 +6,8 @@ Database path: ``--db`` flag > ``PF_DB`` env var > ``[paths].data_dir`` + ``/per
 a relative ``data_dir`` is resolved against the config file's directory.
 Backup directory: ``--backup-dir`` flag > ``PF_BACKUP_DIR`` env var > ``[paths].backup_dir``,
 resolved the same way. Snapshot retention: ``[backup].keep_last`` (default 14).
+Inbox (where downloaded statement files are dropped): ``--inbox-dir`` flag > ``PF_INBOX_DIR``
+env var > ``[paths].inbox_dir``, resolved the same way.
 """
 
 from __future__ import annotations
@@ -28,6 +30,10 @@ class NoDatabasePath(ConfigError):
 
 class NoBackupDir(ConfigError):
     """Nothing configured a backup directory. Each front door words its own hint."""
+
+
+class NoInboxDir(ConfigError):
+    """Nothing configured an inbox directory. Each front door words its own hint."""
 
 
 def resolve_config_path(config_arg: str | None = None) -> tuple[Path, bool]:
@@ -93,6 +99,28 @@ def resolve_backup_dir(backup_arg: str | None = None, config_arg: str | None = N
     if not backup_dir.is_absolute():
         backup_dir = path.resolve().parent / backup_dir
     return backup_dir
+
+
+def resolve_inbox_dir(inbox_arg: str | None = None, config_arg: str | None = None) -> Path:
+    """The statement inbox: flag > ``PF_INBOX_DIR`` > ``[paths].inbox_dir``."""
+    if inbox_arg:
+        return Path(inbox_arg)
+    env_dir = os.environ.get("PF_INBOX_DIR")
+    if env_dir:
+        return Path(env_dir)
+    path, _ = resolve_config_path(config_arg)
+    paths = load_config(config_arg).get("paths", {})
+    if not isinstance(paths, dict):
+        raise ConfigError(f"[paths] in {path} must be a table")
+    inbox_dir = paths.get("inbox_dir")
+    if inbox_dir is None or inbox_dir == "":
+        raise NoInboxDir(f"no inbox directory configured ([paths].inbox_dir in {path})")
+    if not isinstance(inbox_dir, str):
+        raise ConfigError(f"[paths].inbox_dir in {path} must be a string")
+    inbox_dir = Path(inbox_dir)
+    if not inbox_dir.is_absolute():
+        inbox_dir = path.resolve().parent / inbox_dir
+    return inbox_dir
 
 
 def resolve_keep_last(config_arg: str | None = None) -> int:

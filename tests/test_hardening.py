@@ -299,6 +299,8 @@ def test_cli_error_text_mentions_db_flag(capsys):
     ("tests/fixtures/sub/scratch.sqlite3", True),
     ("tests/fixtures/scratch.db-wal", True),
     ("tests/fixtures/config.toml", True),
+    ("personalfinance.key", True),
+    ("tests/fixtures/personalfinance.key", True),
     ("tests/fixtures/__pycache__/x.pyc", True),
 ])
 def test_fixture_allow_list(path, ignored):
@@ -307,11 +309,16 @@ def test_fixture_allow_list(path, ignored):
     assert (res.returncode == 0) == ignored
 
 
-def test_build_server_registers_exactly_the_read_only_tools():
+def test_build_server_registers_exactly_the_declared_tools():
     pytest.importorskip("mcp.server.fastmcp")
     import asyncio
 
     server = mcp_server.build_server()
-    tools = asyncio.run(server.list_tools())
-    assert sorted(t.name for t in tools) == ["account_list", "status"]
-    assert all(t.annotations.readOnlyHint for t in tools)
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert sorted(tools) == sorted(mcp_server.TOOL_NAMES)
+    assert all(tools[name].annotations.readOnlyHint is True
+               for name in mcp_server.READ_ONLY_TOOLS)
+    assert mcp_server.WRITE_TOOLS == ("import_file",)
+    assert tools["import_file"].annotations.readOnlyHint is False
+    # --rebind-account is a human-only CLI decision: never exposed to an agent.
+    assert set(tools["import_file"].inputSchema["properties"]) == {"file", "account", "dry_run"}

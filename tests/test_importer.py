@@ -1,0 +1,611 @@
+"""The import engine (personalfinance.importer) and ledger queries, on synthetic statements."""
+
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import stat
+from pathlib import Path
+
+import pytest
+
+from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+from personalfinance import accounts, db, importer, ledger, ofx
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+TABLES = ("account", "import_batch", "txn", "external_ref")
+
+
+@pytest.fixture()
+def fx(tmp_path):
+    """Copy a fixture into tmp_path (so names and paths are the test's own)."""
+    def copy(name, as_name=None):
+        dst = tmp_path / (as_name or name)
+        shutil.copyfile(FIXTURES / name, dst)
+        return dst
+    return copy
+
+
+@pytest.fixture()
+def books(conn):
+    accounts.add_account(conn, name="Checking", type="checking")
+    accounts.add_account(conn, name="Savings", type="savings")
+    accounts.add_account(conn, name="Card", type="credit_card")
+    accounts.add_account(conn, name="Euro", type="checking", currency="EUR")
+    return conn
+
+
+def key_path(conn):
+    """The key file beside the connection's database file."""
+    return importer.key_path_for(conn.execute("PRAGMA database_list").fetchone()["file"])
+
+
+def imp(conn, path, **kwargs):
+    """import_ofx with the key file beside the database, as the CLI and MCP pass it."""
+    return importer.import_ofx(conn, path, key_path=key_path(conn), **kwargs)
+
+
+def counts(conn):
+    return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in TABLES}
+
+
+def all_text(conn):
+    """Every value in every core table, as one string (for leak checks)."""
+    parts = []
+    for table in db.CORE_TABLES:
+        for row in conn.execute(f"SELECT * FROM {table}"):
+            parts.extend(str(v) for v in tuple(row))
+    return "\n".join(parts)
+
+
+def txns(conn, account="Checking"):
+    return conn.execute(
+        "SELECT t.posted_on, t.amount_minor, t.currency, t.payee, t.description, t.dedup_key "
+        "FROM txn t JOIN account a USING (account_id) WHERE a.name = ? ORDER BY t.txn_id",
+        (account,),
+    ).fetchall()
+
+
+def fingerprints(conn, account):
+    return [r[0] for r in conn.execute(
+        "SELECT r.ref_value FROM external_ref r JOIN account a ON a.account_id = r.entity_id "
+        "WHERE r.entity_type = 'account' AND r.system = 'ofx' "
+        "AND r.ref_kind = 'acct_fingerprint' AND a.name = ? ORDER BY r.external_ref_id",
+        (account,),
+    )]
+
+
+def refused(conn, fn, match):
+    """Assert ``fn`` raises ValueError matching ``match`` and changes no row count."""
+    before = counts(conn)
+    with pytest.raises(ValueError, match=match) as info:
+        fn()
+    assert counts(conn) == before
+    assert not conn.in_transaction
+    return str(info.value)
+
+
+# --- happy paths and signs ----------------------------------------------------------------
+
+def test_bank_statement_end_to_end(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    result = imp(books, path, account="Checking")
+    assert result["status"] == "imported"
+    assert result["counts"] == {"new": 3, "duplicate": 0, "conflict": 0}
+    assert result["format"] == "ofx" and result["original_filename"] == "bank_v1_cp1252.ofx"
+    assert result["source_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result["date_range"] == {"start": "2026-01-01", "end": "2026-01-31"}
+    assert result["ledger_balance"] == {"amount_minor": 245725, "as_of": "2026-01-31"}
+    assert (result["first_posted_on"], result["last_posted_on"]) == ("2026-01-05", "2026-01-15")
+    assert result["binding"] == "new" and result["account_tail"] == "****7890"
+    # OFX sign already matches the schema: negative = money out of the account.
+    assert [tuple(r) for r in txns(books)] == [
+        ("2026-01-05", -4250, "USD", "Caf\u00e9 Imaginaire", "Card purchase & tip",
+         "ofx:SYN-B-0001"),
+        ("2026-01-10", 150000, "USD", "Acme Widgets Payroll", "Direct deposit",
+         "ofx:SYN-B-0002"),
+        ("2026-01-15", -75, "USD", "Monthly service fee", None, "ofx:SYN-B-0003"),
+    ]
+    batch = books.execute("SELECT * FROM import_batch").fetchone()
+    assert (batch["format"], batch["original_filename"], batch["source_sha256"]) == (
+        "ofx", "bank_v1_cp1252.ofx", result["source_sha256"])
+    assert result["import_batch_id"] == batch["import_batch_id"]
+    assert {r[0] for r in books.execute("SELECT import_batch_id FROM txn")} == {
+        batch["import_batch_id"]}
+
+
+def test_credit_card_statement_signs(books, fx):
+    result = imp(books, fx("card_v1.qfx"), account="Card")
+    assert result["format"] == "qfx" and result["counts"]["new"] == 3
+    # On a card, a charge is money out (negative), a payment is money in (positive).
+    assert [(r["amount_minor"], r["payee"]) for r in txns(books, "Card")] == [
+        (-2345, "Bookshop on Nowhere Lane"), (50000, "Payment - thank you"),
+        (-799, "Streaming Example Svc")]
+    assert result["ledger_balance"] == {"amount_minor": -46856, "as_of": "2026-03-31"}
+
+
+def test_bank_statement_into_savings_is_fine(books, write_ofx):
+    path = write_ofx("s.ofx", build_ofx([txn("S1", amt="10.00")]))
+    assert imp(books, path, account="Savings")["counts"]["new"] == 1
+
+
+def test_format_from_extension_and_base_name_only(books, write_ofx, tmp_path):
+    sub = tmp_path / "deep" / "dir"
+    sub.mkdir(parents=True)
+    path = sub / "Statement.QFX"
+    path.write_bytes(build_ofx([txn("F1")]).encode("cp1252"))
+    result = imp(books, path, account="Checking")
+    assert result["format"] == "qfx"
+    row = books.execute("SELECT format, original_filename FROM import_batch").fetchone()
+    assert tuple(row) == ("qfx", "Statement.QFX")
+    other = write_ofx("export.txt", build_ofx([txn("F2")], balance="1.00"))
+    assert imp(books, other, account="Checking")["format"] == "ofx"
+
+
+def test_blank_name_and_memo_stored_as_null(books, write_ofx):
+    path = write_ofx("b.ofx", build_ofx([txn("N1", name="   ", memo="  ")]))
+    imp(books, path, account="Checking")
+    assert tuple(txns(books)[0])[3:5] == (None, None)
+
+
+def test_statement_with_no_transactions_records_the_batch(books, write_ofx):
+    result = imp(books, write_ofx("e.ofx", build_ofx([])), account="Checking")
+    assert result["status"] == "imported" and result["counts"]["new"] == 0
+    assert result["first_posted_on"] is None
+    assert counts(books)["import_batch"] == 1
+
+
+# --- idempotency and dedup ------------------------------------------------------------------
+
+def test_same_file_twice_is_already_imported(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    first = imp(books, path, account="Checking")
+    before = counts(books)
+    again = imp(books, path, account="Checking")
+    assert again["status"] == "already_imported"
+    assert again["import_batch_id"] == first["import_batch_id"]
+    assert again["counts"] == {"new": 0, "duplicate": 0, "conflict": 0}
+    assert counts(books) == before
+
+
+def test_overlapping_file_inserts_only_new_rows(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    result = imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+    assert result["counts"] == {"new": 2, "duplicate": 2, "conflict": 0}
+    assert len(txns(books)) == 5
+    assert counts(books)["import_batch"] == 2
+
+
+def test_all_duplicate_file_still_records_its_batch(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    result = imp(books, fx("bank_v2_utf8.ofx"), account="Checking")
+    assert result["status"] == "imported"
+    assert result["counts"] == {"new": 0, "duplicate": 3, "conflict": 0}
+    assert counts(books)["import_batch"] == 2
+    again = imp(books, fx("bank_v2_utf8.ofx"), account="Checking")
+    assert again["status"] == "already_imported"
+
+
+def test_conflict_is_reported_and_never_overwritten(books, write_ofx):
+    imp(books, write_ofx("a.ofx", build_ofx(
+        [txn("C1", amt="-10.00", dt="20260105"), txn("C2", amt="-20.00", dt="20260106")])),
+        account="Checking")
+    original = [tuple(r) for r in txns(books)]
+    result = imp(books, write_ofx("b.ofx", build_ofx(
+        [txn("C1", amt="-10.01", dt="20260105"), txn("C2", amt="-20.00", dt="20260107"),
+         txn("C3", amt="-5.00")], balance="2.00")), account="Checking")
+    assert result["counts"] == {"new": 1, "duplicate": 0, "conflict": 2}
+    c1, c2 = result["conflicts"]
+    assert c1["ordinal"] == 1 and c1["txn_id"] == 1
+    assert c1["existing"] == {"posted_on": "2026-01-05", "amount_minor": -1000}
+    assert c1["incoming"] == {"posted_on": "2026-01-05", "amount_minor": -1001}
+    assert c2["existing"]["posted_on"] == "2026-01-06"
+    assert c2["incoming"]["posted_on"] == "2026-01-07"
+    assert [tuple(r) for r in txns(books)][:2] == original
+
+
+def test_duplicate_fitid_inside_a_file_refused_atomically(books, write_ofx):
+    path = write_ofx("d.ofx", build_ofx(
+        [txn("D1", amt="-1.00"), txn("D2"), txn("D1", amt="-99.99"), txn("D3")]))
+    msg = refused(books, lambda: imp(books, path, account="Checking"),
+                  "1 FITID")
+    assert "transactions 1, 3" in msg
+    assert "99.99" not in msg and "D1" not in msg  # neither amounts nor the FITID itself
+    assert fingerprints(books, "Checking") == []
+
+
+# --- guards ---------------------------------------------------------------------------------
+
+def test_unknown_account_refused_with_hint(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    refused(books, lambda: imp(books, path, account="Nope"),
+            "no account named 'Nope'.*pf account add")
+
+
+def test_currency_mismatch_refused(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    refused(books, lambda: imp(books, path, account="Euro"),
+            r"currency USD does not match account 'Euro' \(EUR\)")
+
+
+def test_card_statement_into_bank_account_refused(books, fx):
+    path = fx("card_v1.qfx")
+    refused(books, lambda: imp(books, path, account="Checking"),
+            "credit card statement.*checking account")
+
+
+def test_bank_statement_into_card_account_refused(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    refused(books, lambda: imp(books, path, account="Card"),
+            "bank statement.*credit_card account")
+
+
+def test_multiple_statements_refused_with_masked_tails(books, write_ofx):
+    path = write_ofx("m.ofx", build_ofx([txn("M1")], extra_statements=1))
+    msg = refused(books, lambda: imp(books, path, account="Checking"),
+                  "2 statements")
+    assert "1: bank ****7890" in msg and "2: bank ****8901" in msg
+    assert FAKE_ACCTID not in msg
+
+
+def test_late_invalid_amount_writes_nothing(books, write_ofx):
+    path = write_ofx("late.ofx", build_ofx(
+        [txn("L1"), txn("L2"), txn("L3", amt="12.345")]))
+    refused(books, lambda: imp(books, path, account="Checking"),
+            "transaction 3: TRNAMT.*refusing to round")
+    assert fingerprints(books, "Checking") == []
+
+
+def test_database_failure_mid_import_rolls_back_everything(books, write_ofx):
+    books.execute(
+        "CREATE TEMP TRIGGER boom BEFORE INSERT ON txn WHEN NEW.dedup_key = 'ofx:X3' "
+        "BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+    )
+    path = write_ofx("x.ofx", build_ofx([txn("X1"), txn("X2"), txn("X3"), txn("X4")]))
+    before = counts(books)
+    with pytest.raises(Exception, match="synthetic failure"):
+        imp(books, path, account="Checking")
+    assert counts(books) == before and not books.in_transaction
+    assert fingerprints(books, "Checking") == []
+
+
+def test_open_transaction_refused(books, fx):
+    books.execute("INSERT INTO institution (name, created_at) VALUES ('X', 'now')")
+    assert books.in_transaction
+    with pytest.raises(db.DbError, match="open transaction"):
+        imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    books.rollback()
+
+
+def test_missing_and_non_regular_files(books, tmp_path):
+    with pytest.raises(ValueError, match="file not found"):
+        imp(books, tmp_path / "nope.ofx", account="Checking")
+    with pytest.raises(ValueError, match="not a regular file"):
+        imp(books, tmp_path, account="Checking")
+
+
+def test_oversized_file_refused_before_reading(books, write_ofx, monkeypatch):
+    path = write_ofx("big.ofx", build_ofx([txn("B1")]))
+    monkeypatch.setattr(ofx, "MAX_FILE_BYTES", 100)
+    refused(books, lambda: imp(books, path, account="Checking"), "larger than")
+
+
+def test_non_ofx_file_refused(books, tmp_path):
+    path = tmp_path / "statement.ofx"
+    path.write_text("Date,Amount\n2026-01-01,1.00\n", encoding="utf-8")
+    refused(books, lambda: imp(books, path, account="Checking"),
+            "not an OFX file")
+
+
+def test_investment_file_refused(books, write_ofx):
+    text = build_ofx([txn("I1")]).replace(
+        "</OFX>", "<INVSTMTMSGSRSV1>\n</INVSTMTMSGSRSV1>\n</OFX>")
+    path = write_ofx("inv.ofx", text)
+    refused(books, lambda: imp(books, path, account="Checking"),
+            "investment statements are not supported yet")
+
+
+# --- account binding ------------------------------------------------------------------------
+
+def test_first_import_binds_by_keyed_fingerprint_without_storing_the_number(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    key = importer.load_key(key_path(books))
+    expected = hmac.new(key, f"{FAKE_BANKID}|{FAKE_ACCTID}".encode(), hashlib.sha256).hexdigest()
+    assert fingerprints(books, "Checking") == [expected]
+    assert importer.account_fingerprint(key, FAKE_BANKID, FAKE_ACCTID) == expected
+    # Not the plain (brute-forceable) sha256 of the identifiers.
+    assert expected != hashlib.sha256(f"{FAKE_BANKID}|{FAKE_ACCTID}".encode()).hexdigest()
+    assert importer.account_fingerprint(key, None, FAKE_CARD) == hmac.new(
+        key, f"|{FAKE_CARD}".encode(), hashlib.sha256).hexdigest()
+    dump = all_text(books)
+    assert FAKE_ACCTID not in dump and FAKE_BANKID not in dump
+    assert key.hex() not in dump.lower()
+
+
+def test_different_acctid_into_bound_account_refused(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    other = write_ofx("other.ofx", build_ofx([txn("O1")], acctid="00005555666677"))
+    msg = refused(books, lambda: imp(books, other, account="Checking"),
+                  "bound to a different statement account.*--rebind-account")
+    assert "****6677" in msg and "00005555666677" not in msg
+
+
+def test_different_bankid_counts_as_a_different_account(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    other = write_ofx("other.ofx", build_ofx([txn("O1")], bankid="999000002"))
+    refused(books, lambda: imp(books, other, account="Checking"),
+            "bound to a different")
+
+
+def test_same_fingerprint_into_another_account_refused(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    newer = write_ofx("newer.ofx", build_ofx([txn("N1")]))
+    msg = refused(books, lambda: imp(books, newer, account="Savings"),
+                  "belongs to account 'Checking', not 'Savings'")
+    assert FAKE_ACCTID not in msg
+    # --rebind-account never moves a fingerprint between accounts.
+    refused(books, lambda: imp(books, newer, account="Savings", rebind_account=True),
+            "belongs to account 'Checking'")
+
+
+def test_rebind_account_adds_the_new_fingerprint(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    other = write_ofx("reissued.ofx", build_ofx([txn("R1")], acctid="00005555666677"))
+    result = imp(books, other, account="Checking", rebind_account=True)
+    assert result["binding"] == "added" and result["counts"]["new"] == 1
+    key = importer.load_key(key_path(books))
+    assert fingerprints(books, "Checking") == [
+        importer.account_fingerprint(key, FAKE_BANKID, FAKE_ACCTID),
+        importer.account_fingerprint(key, FAKE_BANKID, "00005555666677"),
+    ]
+    # Both statement accounts are now accepted without the flag.
+    later = write_ofx("later.ofx", build_ofx([txn("R2")], acctid="00005555666677",
+                                             balance="3.00"))
+    assert imp(books, later, account="Checking")["binding"] == "match"
+    imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+
+
+def test_rebind_on_an_unbound_account_is_a_plain_first_bind(books, fx):
+    result = imp(books, fx("bank_v1_cp1252.ofx"), account="Checking", rebind_account=True)
+    assert result["binding"] == "new"
+
+
+# --- fingerprint key ------------------------------------------------------------------------
+
+def test_key_created_on_first_real_import_and_reused(books, fx):
+    path = key_path(books)
+    assert not path.exists()
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    raw = path.read_bytes()
+    key = importer.load_key(path)
+    assert len(key) == importer.KEY_BYTES and raw.strip() == key.hex().encode()
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert imp(books, fx("bank_v1_overlap.ofx"), account="Checking")["binding"] == "match"
+    imp(books, fx("card_v1.qfx"), account="Card")
+    assert path.read_bytes() == raw
+
+
+def test_dry_run_never_creates_the_key(books, fx):
+    result = imp(books, fx("bank_v1_cp1252.ofx"), account="Checking", dry_run=True)
+    assert result["binding"] == "new" and not key_path(books).exists()
+
+
+def test_refused_import_into_bound_account_does_not_create_a_key(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    key_path(books).unlink()
+    refused(books, lambda: imp(books, fx("bank_v1_overlap.ofx"), account="Checking"),
+            "is missing although accounts are already bound")
+    assert not key_path(books).exists()
+
+
+def test_create_key_never_overwrites(tmp_path):
+    path = tmp_path / importer.KEY_FILENAME
+    first = importer.create_key(path)
+    assert importer.create_key(path) == first  # the lost race re-reads the winner's key
+    assert importer.load_key(path) == first
+
+
+@pytest.mark.parametrize("content", [
+    b"", b"abc", b"zz" * 32, b"00" * 31, b"00" * 33, b"\xff" * 64, b"00" * 32 + b" 00",
+])
+def test_malformed_key_file_refused_and_kept(books, fx, content):
+    path = key_path(books)
+    path.write_bytes(content)
+    for dry_run in (True, False):
+        with pytest.raises(importer.KeyFileError, match="malformed"):
+            imp(books, fx("bank_v1_cp1252.ofx"), account="Checking", dry_run=dry_run)
+    assert path.read_bytes() == content and counts(books)["txn"] == 0
+
+
+def test_key_path_that_is_a_directory_refused(books, fx):
+    key_path(books).mkdir()
+    with pytest.raises(importer.KeyFileError, match="not a regular file"):
+        imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+
+
+def test_same_identifiers_under_different_keys_differ():
+    one, two = os.urandom(32), os.urandom(32)
+    assert importer.account_fingerprint(one, FAKE_BANKID, FAKE_ACCTID) != \
+        importer.account_fingerprint(two, FAKE_BANKID, FAKE_ACCTID)
+    with pytest.raises(importer.KeyFileError):
+        importer.account_fingerprint(b"short", FAKE_BANKID, FAKE_ACCTID)
+
+
+@pytest.mark.parametrize("loss", ["missing", "replaced"])
+def test_lost_key_refuses_bound_accounts_until_rebind(books, fx, write_ofx, loss):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    old_key = key_path(books).read_bytes()
+    key_path(books).unlink()
+    if loss == "replaced":
+        importer.create_key(key_path(books))
+    overlap = fx("bank_v1_overlap.ofx")
+    expected = ("is missing although accounts are already bound" if loss == "missing"
+                else "bound to a different")
+    for dry_run in (True, False):
+        msg = refused(books, lambda: imp(books, overlap, account="Checking", dry_run=dry_run),
+                      expected)
+        assert "personalfinance.key" in msg and "--rebind-account" in msg
+        if loss == "replaced":
+            assert "lost or replaced" in msg
+    assert (loss == "replaced") == key_path(books).exists()
+    result = imp(books, overlap, account="Checking", rebind_account=True)
+    assert result["binding"] == "added" and result["counts"] == {
+        "new": 2, "duplicate": 2, "conflict": 0}
+    assert key_path(books).exists() and key_path(books).read_bytes() != old_key
+    later = write_ofx("later.ofx", build_ofx([txn("L9")], balance="7.00"))
+    assert imp(books, later, account="Checking")["binding"] == "match"
+
+
+def test_key_never_appears_in_results_or_database(books, fx):
+    results = [imp(books, fx("bank_v1_cp1252.ofx"), account="Checking"),
+               imp(books, fx("card_v1.qfx"), account="Card", dry_run=True)]
+    key_hex = importer.load_key(key_path(books)).hex()
+    assert key_hex not in json.dumps(results).lower()
+    assert key_hex not in all_text(books).lower()
+
+
+# --- dry run --------------------------------------------------------------------------------
+
+def test_dry_run_reports_but_writes_nothing(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    before = counts(books)
+    result = imp(books, path, account="Checking", dry_run=True)
+    assert result["status"] == "dry_run" and result["import_batch_id"] is None
+    assert result["counts"] == {"new": 3, "duplicate": 0, "conflict": 0}
+    assert result["binding"] == "new"
+    assert counts(books) == before and not books.in_transaction
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert books.execute("SELECT 1 FROM import_batch WHERE source_sha256 = ?",
+                         (sha,)).fetchone() is None
+    assert imp(books, path, account="Checking")["status"] == "imported"
+
+
+def test_dry_run_reports_conflicts_and_duplicates(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    changed = write_ofx("c.ofx", build_ofx([txn("SYN-B-0001", amt="-42.51"),
+                                            txn("SYN-B-0002", amt="1500.00", dt="20260110")]))
+    result = imp(books, changed, account="Checking", dry_run=True)
+    assert result["counts"] == {"new": 0, "duplicate": 1, "conflict": 1}
+
+
+def test_results_never_contain_the_account_number(books, fx, write_ofx):
+    results = [imp(books, fx("bank_v1_cp1252.ofx"), account="Checking"),
+               imp(books, fx("card_v1.qfx"), account="Card", dry_run=True)]
+    text = json.dumps(results)
+    for secret in (FAKE_ACCTID, FAKE_BANKID, FAKE_CARD):
+        assert secret not in text
+
+
+# --- ledger queries -------------------------------------------------------------------------
+
+def test_list_transactions_order_filters_and_paging(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+    imp(books, fx("card_v1.qfx"), account="Card")
+    rows = ledger.list_transactions(books)
+    assert [r["posted_on"] for r in rows] == sorted((r["posted_on"] for r in rows),
+                                                   reverse=True)
+    assert len(rows) == 8
+    assert set(rows[0]) == {"txn_id", "account", "posted_on", "amount_minor", "currency",
+                            "payee", "description", "category", "import_batch_id"}
+    assert [r["account"] for r in ledger.list_transactions(books, account="Card")] == ["Card"] * 3
+    window = ledger.list_transactions(books, since="2026-01-10", until="2026-02-03")
+    assert [r["posted_on"] for r in window] == ["2026-02-03", "2026-01-15", "2026-01-10"]
+    page = ledger.list_transactions(books, limit=2, offset=1)
+    assert [r["txn_id"] for r in page] == [r["txn_id"] for r in rows[1:3]]
+
+
+def test_list_transactions_same_day_is_stable_and_category_named(books, write_ofx):
+    imp(books, write_ofx("s.ofx", build_ofx(
+        [txn("S1", dt="20260105"), txn("S2", dt="20260105")])), account="Checking")
+    books.execute("INSERT INTO category (name, kind) VALUES ('Groceries', 'expense')")
+    books.execute("UPDATE txn SET category_id = 1 WHERE txn_id = 1")
+    books.commit()
+    rows = ledger.list_transactions(books)
+    assert [r["txn_id"] for r in rows] == [2, 1]
+    assert rows[1]["category"] == "Groceries" and rows[0]["category"] is None
+
+
+@pytest.mark.parametrize("kwargs,match", [
+    ({"since": "2026-02-30"}, "since"),
+    ({"until": "26-01-01"}, "until"),
+    ({"since": "2026-02-01", "until": "2026-01-01"}, "before"),
+    ({"limit": 0}, "limit"),
+    ({"limit": 1001}, "limit"),
+    ({"limit": True}, "limit"),
+    ({"offset": -1}, "offset"),
+    ({"account": "Nope"}, "no account named"),
+])
+def test_list_transactions_validates(books, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        ledger.list_transactions(books, **kwargs)
+
+
+def test_list_import_batches(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    imp(books, fx("bank_v2_utf8.ofx"), account="Checking")
+    imp(books, fx("card_v1.qfx"), account="Card")
+    batches = ledger.list_import_batches(books)
+    assert [(b["import_batch_id"], b["txn_count"], b["accounts"]) for b in batches] == [
+        (3, 3, ["Card"]), (2, 0, []), (1, 3, ["Checking"])]
+    assert batches[0]["format"] == "qfx" and batches[0]["original_filename"] == "card_v1.qfx"
+
+
+def test_lost_key_cannot_bypass_the_cross_account_guard(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    key_path(books).unlink()
+    # Checking's statement account into the unbound Savings account: refused, dry or real.
+    same = write_ofx("same.ofx", build_ofx([txn("G1")]))
+    for dry_run in (True, False):
+        refused(books, lambda: imp(books, same, account="Savings", dry_run=dry_run),
+                "is missing although accounts are already bound")
+    assert not key_path(books).exists()
+    # Even a card statement into the unbound Card account waits for the key or a rebind.
+    refused(books, lambda: imp(books, fx("card_v1.qfx"), account="Card"),
+            "is missing although accounts are already bound")
+    result = imp(books, fx("card_v1.qfx"), account="Card", rebind_account=True)
+    assert result["binding"] == "new" and key_path(books).exists()
+
+
+def test_restored_key_file_makes_bindings_match_again(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    saved = key_path(books).read_bytes()
+    key_path(books).unlink()
+    refused(books, lambda: imp(books, fx("bank_v1_overlap.ofx"), account="Checking"),
+            "missing")
+    key_path(books).write_bytes(saved)  # the owner's copy
+    assert imp(books, fx("bank_v1_overlap.ofx"), account="Checking")["binding"] == "match"
+
+
+# --- already_imported reports where the batch went --------------------------------------------
+
+def test_already_imported_reports_batch_accounts(books, fx, write_ofx):
+    path = fx("bank_v1_cp1252.ofx")
+    first = imp(books, path, account="Checking")
+    assert first["batch_accounts"] == ["Checking"] and first["account_matches"] is True
+    same = imp(books, path, account="Checking")
+    assert same["status"] == "already_imported"
+    assert same["batch_accounts"] == ["Checking"] and same["account_matches"] is True
+    other = imp(books, path, account="Savings")
+    assert other["status"] == "already_imported" and other["account"] == "Savings"
+    assert other["batch_accounts"] == ["Checking"] and other["account_matches"] is False
+    # An all-duplicate batch records no account: unknown, not a match.
+    dupes = imp(books, fx("bank_v2_utf8.ofx"), account="Checking")
+    assert dupes["batch_accounts"] == [] and dupes["account_matches"] is True
+    again = imp(books, fx("bank_v2_utf8.ofx"), account="Savings")
+    assert again["batch_accounts"] == [] and again["account_matches"] is None
+    dry = imp(books, write_ofx("d.ofx", build_ofx([txn("DR1")])), account="Checking",
+              dry_run=True)
+    assert dry["batch_accounts"] == ["Checking"] and dry["account_matches"] is True
+    assert not books.execute("SELECT 1 FROM txn WHERE dedup_key = 'ofx:DR1'").fetchone()
+
+
+def test_original_filename_is_sanitised(books, tmp_path):
+    path = tmp_path / "stmt\u202egpj.ofx"
+    path.write_bytes(build_ofx([txn("Q1")]).encode("cp1252"))
+    result = imp(books, path, account="Checking")
+    assert result["original_filename"] == "stmt gpj.ofx"
+    row = books.execute("SELECT original_filename FROM import_batch").fetchone()
+    assert row[0] == "stmt gpj.ofx"

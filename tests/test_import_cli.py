@@ -1,0 +1,361 @@
+"""`pf import`, `pf txn list`, `pf batch list` end to end through cli.main()."""
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+from personalfinance import backup, cli
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+SECRETS = (FAKE_ACCTID, FAKE_BANKID, FAKE_CARD)
+
+
+def run(capsys, *argv):
+    rc = cli.main([str(a) for a in argv])
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+@pytest.fixture()
+def pf(capsys, tmp_path):
+    """Run pf against a migrated scratch database with Checking and Card accounts."""
+    db_path = tmp_path / "data" / "pf.db"
+
+    def call(*argv):
+        return run(capsys, "--db", db_path, *argv)
+
+    assert call("migrate")[0] == 0
+    assert call("account", "add", "--name", "Checking", "--type", "checking")[0] == 0
+    assert call("account", "add", "--name", "Card", "--type", "credit_card")[0] == 0
+    call.db_path = db_path
+    return call
+
+
+@pytest.fixture()
+def inbox(tmp_path):
+    path = tmp_path / "inbox"
+    path.mkdir()
+    for name in ("bank_v1_cp1252.ofx", "bank_v1_overlap.ofx", "bank_v2_utf8.ofx", "card_v1.qfx"):
+        shutil.copyfile(FIXTURES / name, path / name)
+    return path
+
+
+def assert_no_secrets(*texts):
+    for text in texts:
+        for secret in SECRETS:
+            assert secret not in text
+
+
+# --- import output --------------------------------------------------------------------------
+
+def test_import_human_output(pf, inbox):
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    assert rc == 0
+    assert "imported bank_v1_cp1252.ofx into 'Checking' as batch #1" in out
+    assert "new 3, duplicate 0, conflict 0" in out
+    assert "statement 2026-01-01 to 2026-01-31" in out
+    assert "ledger balance 2457.25 USD as of 2026-01-31" in out
+    assert err.startswith("warning: no snapshot taken")  # no backup dir configured
+    assert_no_secrets(out, err)
+
+
+def test_import_json_output(pf, inbox):
+    rc, out, _ = pf("import", inbox / "card_v1.qfx", "--account", "Card", "--json")
+    assert rc == 0
+    result = json.loads(out)
+    assert result["status"] == "imported" and result["format"] == "qfx"
+    assert result["counts"] == {"new": 3, "duplicate": 0, "conflict": 0}
+    assert result["ledger_balance"] == {"amount_minor": -46856, "as_of": "2026-03-31"}
+    assert result["snapshot"] is None
+    assert_no_secrets(out)
+
+
+def test_dry_run_and_already_imported_output(pf, inbox):
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking",
+                      "--dry-run")
+    assert rc == 0 and out.startswith("dry run: bank_v1_cp1252.ofx into 'Checking'")
+    assert "nothing written" in out and err == ""
+    rc, out, _ = pf("txn", "list", "--json")
+    assert json.loads(out) == []
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    assert rc == 0 and out.startswith("already imported: bank_v1_cp1252.ofx is batch #1")
+    assert "into 'Checking' - nothing written" in out
+    assert err == ""
+
+
+def test_already_imported_into_another_account_is_impossible_to_miss(pf, inbox):
+    pf("account", "add", "--name", "Savings", "--type", "savings")
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Savings")
+    assert rc == 0
+    assert "is batch #1" in out and "into 'Checking'" in out
+    assert "note: not into 'Savings', the account you asked for" in out
+    assert err.startswith("warning: you asked for account 'Savings'") and "'Checking'" in err
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Savings", "--json")
+    result = json.loads(out)
+    assert result["account"] == "Savings" and result["batch_accounts"] == ["Checking"]
+    assert result["account_matches"] is False and err.startswith("warning:")
+    # All-duplicate batch: the account is unknown, and the human line says so.
+    pf("import", inbox / "bank_v2_utf8.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v2_utf8.ofx", "--account", "Checking")
+    assert "no account is recorded" in out and err == ""
+
+
+def test_conflicts_listed_in_human_output(pf, tmp_path):
+    a = tmp_path / "a.ofx"
+    a.write_bytes(build_ofx([txn("K1", amt="-10.00")]).encode("cp1252"))
+    b = tmp_path / "b.ofx"
+    b.write_bytes(build_ofx([txn("K1", amt="-12.00")], balance="5.00").encode("cp1252"))
+    pf("import", a, "--account", "Checking")
+    rc, out, _ = pf("import", b, "--account", "Checking")
+    assert rc == 0 and "conflict 1" in out
+    assert ("conflict: transaction 1 in the file vs txn #1: ledger 2026-01-05 -10.00, "
+            "file 2026-01-05 -12.00 - not changed") in out
+
+
+@pytest.mark.parametrize("name,account,match", [
+    ("card_v1.qfx", "Checking", "credit card statement"),
+    ("bank_v1_cp1252.ofx", "Card", "bank statement"),
+    ("bank_v1_cp1252.ofx", "Nope", "no account named"),
+])
+def test_refusals_are_one_error_line_without_account_numbers(pf, inbox, name, account, match):
+    rc, out, err = pf("import", inbox / name, "--account", account)
+    assert rc == 1 and out == ""
+    assert err.startswith("error: ") and match in err and err.count("\n") == 1
+    assert_no_secrets(out, err)
+
+
+def test_binding_refusal_and_rebind_through_cli(pf, inbox, tmp_path):
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    other = tmp_path / "other.ofx"
+    other.write_bytes(build_ofx([txn("Z1")], acctid="00005555666677").encode("cp1252"))
+    rc, out, err = pf("import", other, "--account", "Checking")
+    assert rc == 1 and "bound to a different" in err and "****6677" in err
+    assert "00005555666677" not in err
+    rc, out, err = pf("import", other, "--account", "Checking", "--rebind-account")
+    assert rc == 0 and "new 1" in out
+    # Same statement account into another account: refused, naming the bound account.
+    second = tmp_path / "second.ofx"
+    second.write_bytes(build_ofx([txn("Z2")]).encode("cp1252"))
+    pf("account", "add", "--name", "Savings", "--type", "savings")
+    rc, _, err = pf("import", second, "--account", "Savings", "--rebind-account")
+    assert rc == 1 and "belongs to account 'Checking'" in err
+    assert_no_secrets(err)
+
+
+def test_multi_statement_and_parse_errors_hide_account_numbers(pf, tmp_path):
+    multi = tmp_path / "multi.ofx"
+    multi.write_bytes(build_ofx([txn("A")], extra_statements=2).encode("cp1252"))
+    rc, _, err = pf("import", multi, "--account", "Checking")
+    assert rc == 1 and "3 statements" in err and "****7890" in err
+    missing = tmp_path / "missing.ofx"
+    bad = txn("B")
+    bad["TRNAMT"] = None
+    missing.write_bytes(build_ofx([txn("A"), bad]).encode("cp1252"))
+    rc, _, err2 = pf("import", missing, "--account", "Checking")
+    assert rc == 1 and "transaction 2: missing required TRNAMT" in err2
+    assert_no_secrets(err, err2)
+
+
+# --- inbox resolution -----------------------------------------------------------------------
+
+def test_bare_name_resolves_against_inbox_flag(pf, inbox):
+    rc, out, _ = pf("--inbox-dir", inbox, "import", "bank_v1_cp1252.ofx", "--account",
+                    "Checking")
+    assert rc == 0 and "new 3" in out
+
+
+def test_bare_name_resolves_against_env_and_config(pf, inbox, tmp_path, monkeypatch):
+    monkeypatch.setenv("PF_INBOX_DIR", str(inbox))
+    rc, out, _ = pf("import", "card_v1.qfx", "--account", "Card")
+    assert rc == 0 and "new 3" in out
+    monkeypatch.delenv("PF_INBOX_DIR")
+    cfg = tmp_path / "c.toml"
+    cfg.write_text("[paths]\ninbox_dir = 'inbox'\n", encoding="utf-8")
+    rc, out, _ = pf("--config", cfg, "import", "bank_v2_utf8.ofx", "--account", "Checking")
+    assert rc == 0 and "new 3" in out
+
+
+def test_file_in_cwd_wins_over_inbox(pf, inbox, tmp_path):
+    # cwd is tmp_path (conftest); put a different file of the same name there.
+    (tmp_path / "card_v1.qfx").write_bytes(
+        build_ofx([txn("W1")], kind="credit_card", acctid=FAKE_CARD).encode("cp1252"))
+    rc, out, _ = pf("--inbox-dir", inbox, "import", "card_v1.qfx", "--account", "Card")
+    assert rc == 0 and "new 1" in out
+
+
+def test_bare_name_without_inbox_is_friendly(pf):
+    rc, _, err = pf("import", "statement.ofx", "--account", "Checking")
+    assert rc == 1
+    assert "file not found: statement.ofx" in err and "--inbox-dir" in err
+    assert "PF_INBOX_DIR" in err
+
+
+def test_missing_path_is_friendly(pf, tmp_path):
+    rc, _, err = pf("import", tmp_path / "nope" / "x.ofx", "--account", "Checking")
+    assert rc == 1 and "error: file not found" in err
+
+
+# --- post-import snapshot -------------------------------------------------------------------
+
+def test_snapshot_after_import_when_backup_dir_configured(pf, inbox, tmp_path):
+    bdir = tmp_path / "backups"
+    rc, out, err = pf("--backup-dir", bdir, "import", inbox / "bank_v1_cp1252.ofx",
+                      "--account", "Checking", "--json")
+    assert rc == 0 and err == ""
+    result = json.loads(out)
+    snaps = backup.list_snapshots(bdir)
+    assert len(snaps) == 1 and result["snapshot"] == str(snaps[0])
+    conn = backup._open_immutable(snaps[0])
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 3
+    finally:
+        conn.close()
+    rc, out, _ = pf("--backup-dir", bdir, "import", inbox / "card_v1.qfx", "--account", "Card")
+    assert rc == 0 and "snapshot " in out
+
+
+def test_no_snapshot_on_dry_run_or_zero_new_rows(pf, inbox, tmp_path):
+    bdir = tmp_path / "backups"
+    rc, out, err = pf("--backup-dir", bdir, "import", inbox / "bank_v1_cp1252.ofx",
+                      "--account", "Checking", "--dry-run", "--json")
+    assert rc == 0 and err == "" and json.loads(out)["snapshot"] is None
+    assert backup.list_snapshots(bdir) == []
+    pf("--backup-dir", bdir, "import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    assert len(backup.list_snapshots(bdir)) == 1
+    rc, out, err = pf("--backup-dir", bdir, "import", inbox / "bank_v2_utf8.ofx",
+                      "--account", "Checking", "--json")
+    result = json.loads(out)
+    assert rc == 0 and err == "" and result["counts"]["new"] == 0
+    assert result["snapshot"] is None and len(backup.list_snapshots(bdir)) == 1
+
+
+def test_no_backup_dir_warns_and_still_exits_zero(pf, inbox):
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking", "--json")
+    assert rc == 0 and json.loads(out)["snapshot"] is None
+    assert err.startswith("warning: no snapshot taken") and "committed" in err
+    rc, out, _ = pf("txn", "list", "--json")
+    assert len(json.loads(out)) == 3
+
+
+def test_failed_snapshot_warns_and_import_stays_committed(pf, inbox):
+    # The live database's own directory is refused as a backup directory.
+    rc, out, err = pf("--backup-dir", pf.db_path.parent, "import",
+                      inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    assert rc == 0 and "imported" in out
+    assert err.startswith("warning: snapshot after import failed")
+    assert len(json.loads(pf("txn", "list", "--json")[1])) == 3
+
+
+# --- txn list / batch list ------------------------------------------------------------------
+
+def test_txn_list_human_and_json(pf, inbox):
+    rc, out, _ = pf("txn", "list")
+    assert rc == 0 and out == "no transactions\n"
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    pf("import", inbox / "card_v1.qfx", "--account", "Card")
+    rc, out, _ = pf("txn", "list", "--account", "Checking")
+    lines = out.splitlines()
+    assert len(lines) == 3
+    assert lines[0].startswith("#3  2026-01-15") and "-0.75 USD  Checking" in lines[0]
+    assert "1500.00 USD  Checking  Acme Widgets Payroll - Direct deposit" in lines[1]
+    rc, out, _ = pf("txn", "list", "--since", "2026-03-10", "--limit", "1", "--json")
+    rows = json.loads(out)
+    assert [(r["posted_on"], r["amount_minor"], r["account"]) for r in rows] == [
+        ("2026-03-20", -799, "Card")]
+    rc, out, _ = pf("txn", "list", "--offset", "5", "--json")
+    assert [r["txn_id"] for r in json.loads(out)] == [1]
+
+
+@pytest.mark.parametrize("argv,match", [
+    (("--limit", "0"), "limit"),
+    (("--limit", "5000"), "limit"),
+    (("--since", "2026-13-01"), "since"),
+    (("--account", "Nope"), "no account named"),
+])
+def test_txn_list_bad_arguments(pf, argv, match):
+    rc, _, err = pf("txn", "list", *argv)
+    assert rc == 1 and err.startswith("error: ") and match in err
+
+
+def test_batch_list_human_and_json(pf, inbox):
+    rc, out, _ = pf("batch", "list")
+    assert rc == 0 and out == "no import batches\n"
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    pf("import", inbox / "bank_v2_utf8.ofx", "--account", "Checking")
+    rc, out, _ = pf("batch", "list")
+    lines = out.splitlines()
+    assert lines[0].startswith("#2 ") and "bank_v2_utf8.ofx  0 txn(s)" in lines[0]
+    assert lines[1].startswith("#1 ") and "bank_v1_cp1252.ofx  3 txn(s)  -> Checking" in lines[1]
+    rc, out, _ = pf("batch", "list", "--json")
+    rows = json.loads(out)
+    assert [(r["import_batch_id"], r["txn_count"], r["accounts"]) for r in rows] == [
+        (2, 0, []), (1, 3, ["Checking"])]
+
+
+def test_read_commands_refuse_missing_db(capsys, tmp_path):
+    missing = tmp_path / "nope.db"
+    for argv in (("txn", "list"), ("batch", "list")):
+        rc, _, err = run(capsys, "--db", missing, *argv)
+        assert rc == 1 and "no database" in err
+    assert not missing.exists()
+
+
+# --- fingerprint key ------------------------------------------------------------------------
+
+def test_key_file_lives_beside_the_database_and_never_in_output(pf, inbox, tmp_path):
+    key = pf.db_path.parent / "personalfinance.key"
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking",
+                      "--dry-run", "--json")
+    assert rc == 0 and json.loads(out)["binding"] == "new" and not key.exists()
+    rc, out, err = pf("--backup-dir", tmp_path / "backups", "import",
+                      inbox / "bank_v1_cp1252.ofx", "--account", "Checking", "--json")
+    assert rc == 0 and key.is_file()
+    key_hex = key.read_text(encoding="ascii").strip()
+    outputs = [out, err]
+    for argv in (("txn", "list", "--json"), ("batch", "list", "--json"), ("status", "--json")):
+        outputs.extend(pf(*argv)[1:])
+    assert all(key_hex not in text.lower() for text in outputs)
+    # The snapshot holds only the database: no key inside it.
+    snap = backup.list_snapshots(tmp_path / "backups")[0]
+    assert key_hex.encode() not in snap.read_bytes()
+
+
+def test_malformed_key_file_is_one_error_line(pf, inbox):
+    (pf.db_path.parent / "personalfinance.key").write_text("not a key\n", encoding="ascii")
+    rc, out, err = pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    assert rc == 1 and out == "" and err.count("\n") == 1
+    assert err.startswith("error: key file") and "malformed" in err
+
+
+def test_restore_force_keeps_the_key_and_bindings_still_match(pf, inbox, tmp_path):
+    bdir = tmp_path / "backups"
+    pf("--backup-dir", bdir, "import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    key = pf.db_path.parent / "personalfinance.key"
+    before = key.read_bytes()
+    snapshot = backup.list_snapshots(bdir)[0]
+    pf("import", inbox / "card_v1.qfx", "--account", "Card")  # a later change to undo
+    rc, out, err = pf("restore", snapshot, "--force")
+    assert rc == 0, err
+    assert key.read_bytes() == before
+    assert not list(pf.db_path.parent.glob("personalfinance.key.replaced-*"))
+    rc, out, _ = pf("import", inbox / "bank_v1_overlap.ofx", "--account", "Checking", "--json")
+    result = json.loads(out)
+    assert rc == 0 and result["binding"] == "match"
+    assert result["counts"] == {"new": 2, "duplicate": 2, "conflict": 0}
+
+
+def test_lost_key_refusal_and_cli_rebind(pf, inbox):
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    (pf.db_path.parent / "personalfinance.key").unlink()
+    rc, _, err = pf("import", inbox / "bank_v1_overlap.ofx", "--account", "Checking")
+    assert rc == 1 and "missing although accounts are already bound" in err
+    assert "--rebind-account" in err
+    assert_no_secrets(err)
+    rc, out, _ = pf("import", inbox / "bank_v1_overlap.ofx", "--account", "Checking",
+                    "--rebind-account")
+    assert rc == 0 and "new 2, duplicate 2" in out

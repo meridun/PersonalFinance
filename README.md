@@ -15,16 +15,18 @@ re-inventing the logic on every request.
 
 - **One ledger for every account** — checking, savings, credit card, investment, retirement,
   loan, cash — with institutions and hierarchical income/expense/transfer categories.
-- **Import without double-counting** (seam only, importers not built) — each downloaded
+- **Import without double-counting** (OFX/QFX built; CSV not yet) — each downloaded
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
-  account, so overlapping downloads collapse.
+  account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
+  statement kind or account, and report conflicting rows instead of overwriting them.
 - **Link to sibling apps** — an `external_ref` table lets any row point at a record in
   FilingCabinet (documents), pemr (medical records), or later apps, without a schema change per
   app.
 
-Full design — data model, conventions, data posture, import seam — in
+Full design — data model, conventions, data posture, ingest — in
 [docs/Architecture.md](docs/Architecture.md); integrations in
-[docs/Architecture_Integrations.md](docs/Architecture_Integrations.md).
+[docs/Architecture_Integrations.md](docs/Architecture_Integrations.md). Agents operating the
+app follow [AGENTS.md](AGENTS.md).
 
 ## Design decisions
 
@@ -40,10 +42,12 @@ Full design — data model, conventions, data posture, import seam — in
 
 ## Status
 
-**Initial scaffold.** Package layout, `migrations/001_init.sql`, config resolution, CLI
-`pf migrate`, `pf status`, `pf account add|list`, `pf backup`, `pf restore`, read-only MCP
-tools `status` and `account_list`, pytest suite, CI. Not built yet: importers, categorisation,
-budgeting, reports, and all sibling-app integration code.
+**Ingest core.** Package layout, `migrations/001_init.sql`, config resolution, CLI
+`pf migrate`, `pf status`, `pf account add|list`, `pf backup`, `pf restore`, `pf import`
+(OFX/QFX), `pf txn list`, `pf batch list`; MCP read tools `status`, `account_list`,
+`txn_list`, `import_batch_list` and one write tool, `import_file` (inbox-confined); pytest
+suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
+sibling-app integration code.
 
 ```
 python -m venv .venv
@@ -61,11 +65,26 @@ set PF_BACKUP_DIR=D:\SyncedFolder\personalfinance-backups
 pf backup
 # old DB renamed *.replaced-<ts>
 pf restore personalfinance-20260101T000000Z.db --force
+# or set [paths].inbox_dir in config.toml; downloaded statements go here, outside the repo
+set PF_INBOX_DIR=C:\personalfinance-inbox
+# check first (writes nothing), then import; a bare file name that is not in the
+# current directory is looked up in the inbox
+pf import statement.qfx --account "Everyday checking" --dry-run
+pf import statement.qfx --account "Everyday checking"
+pf txn list --account "Everyday checking" --since 2026-01-01
+pf batch list
 ```
 
 `pf migrate` snapshots an existing database before applying pending migrations (and refuses
 without a backup directory unless `--no-backup`). Details in
 [docs/Architecture.md](docs/Architecture.md#storage-and-backups).
+
+`pf import` binds an account to the statement account it first imports (by a keyed hash,
+never the number itself; the key, `personalfinance.key`, sits beside the database and is not in
+snapshots) and refuses files for any other; `--rebind-account` accepts a changed number
+(e.g. a reissued card). Conflicting rows are reported, never overwritten. After an import that
+added rows it snapshots like `pf backup`, or warns if no backup directory is set. Details in
+[docs/Architecture.md](docs/Architecture.md#ingest).
 
 ## Data / privacy posture
 
