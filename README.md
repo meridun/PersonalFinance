@@ -15,8 +15,9 @@ re-inventing the logic on every request.
 
 - **One ledger for every account** — checking, savings, credit card, investment, retirement,
   loan, cash — with institutions and hierarchical income/expense/transfer categories.
-- **Owners** — every account belongs to one owner (default `Primary`), so money held for
-  someone else is tracked separately and listings can be filtered by owner.
+- **Owners** — every account belongs to one owner (default `Primary`) at a time, and can change
+  hands on a date (earlier transactions stay with the earlier owner), so money held for someone
+  else is tracked separately and listings can be filtered by owner.
 - **Import without double-counting** (OFX/QFX built; CSV not yet) — each downloaded
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
   account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
@@ -44,10 +45,12 @@ app follow [AGENTS.md](AGENTS.md).
 
 ## Status
 
-**Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`), config resolution, CLI
-`pf migrate`, `pf status`, `pf owner add|list|rename`, `pf account add|list|set-owner`,
-`pf backup`, `pf restore`, `pf import` (OFX/QFX), `pf paths`, `pf txn list`, `pf batch list`;
-MCP read tools `status`, `owner_list`, `account_list`, `txn_list`, `import_batch_list`, `paths`
+**Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`),
+config resolution, CLI `pf migrate`, `pf status`, `pf owner add|list|rename`,
+`pf account add|list|set-owner|owner-history|unset-owner-change`, `pf backup`, `pf restore`,
+`pf import` (OFX/QFX), `pf paths`, `pf txn list|set-owner`, `pf batch list`; MCP read tools
+`status`, `owner_list`, `account_list`, `account_owner_history`, `txn_list`,
+`import_batch_list`, `paths`
 and one write tool, `import_file`
 (inbox-confined); the `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
@@ -64,6 +67,8 @@ pf account add --name "Everyday checking" --type checking --institution "Example
 pf owner add --name "Alex"                     # someone else whose money you also track
 pf account add --name "Alex savings" --type savings --owner "Alex"
 pf account list --owner "Alex"
+pf account set-owner --account "Everyday checking" --owner "Alex" --from 2026-06-01
+pf account owner-history --account "Everyday checking"
 pf status
 # or set [paths].backup_dir in config.toml
 set PF_BACKUP_DIR=D:\SyncedFolder\personalfinance-backups

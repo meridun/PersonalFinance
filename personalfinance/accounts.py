@@ -1,4 +1,5 @@
-"""Accounts, their owners and their institutions. Shared by the CLI and the MCP wrapper."""
+"""Accounts, their owners (and owner history) and their institutions. Shared by the CLI and
+the MCP wrapper."""
 
 from __future__ import annotations
 
@@ -150,13 +151,113 @@ _OWNER_SELECT = (
 )
 
 
-def set_account_owner(conn: sqlite3.Connection, *, account: str, owner: str) -> dict:
-    """Reassign the existing ``account`` to the existing ``owner``; returns the account."""
+# effective_from of every account's initial owner period: "from the beginning" (003).
+BEGINNING = "0001-01-01"
+
+
+def _period_owner(conn: sqlite3.Connection, aid: int, where: str, on: str, order: str):
+    """Owner id of the account's first period (by ``order``) matching ``where``, or None."""
+    row = conn.execute(
+        f"SELECT owner_id FROM account_owner_period WHERE account_id = ? AND {where} "
+        f"ORDER BY effective_from {order} LIMIT 1", (aid, on)).fetchone()
+    return None if row is None else row["owner_id"]
+
+
+def set_account_owner(
+    conn: sqlite3.Connection, *, account: str, owner: str, effective_from: str | None = None,
+    from_beginning: bool = False,
+) -> dict:
+    """Record that the existing ``account`` belongs to the existing ``owner``.
+
+    With ``effective_from`` (a date after the beginning, not in the future) the owner applies
+    from that date on: a new owner period, or a new owner for the period that starts on exactly
+    that date. With ``from_beginning`` the initial period gets the owner. With neither the
+    owner applies to the whole history, which is allowed only while the account has just its
+    initial period. Refused as no-ops: the owner already in effect on that date, and an owner
+    equal to the previous or next period's (a redundant boundary). Returns the account (its
+    ``owner`` is the current owner) plus ``set_owner`` and ``effective_from`` (None for the
+    initial period).
+    """
     db.require_migrated(conn)
     aid = _account_id(conn, account)
     oid = owner_id(conn, owner)
+    effective_from = clean_date(effective_from, "--from date")
+    if effective_from is not None and from_beginning:
+        raise ValueError("pass either --from or --from-beginning, not both")
+    if effective_from is not None:
+        if effective_from <= BEGINNING:
+            raise ValueError(f"--from date {effective_from} is not after the beginning - use "
+                             "--from-beginning to change the initial owner")
+        if effective_from > date.today().isoformat():
+            raise ValueError(f"--from date {effective_from} is in the future")
+        on = effective_from
+    else:
+        on = BEGINNING
+        periods = conn.execute("SELECT COUNT(*) FROM account_owner_period WHERE account_id = ?",
+                               (aid,)).fetchone()[0]
+        if periods > 1 and not from_beginning:
+            raise ValueError(
+                f"account {clean_name(account, 'account name')!r} has changed owner before - "
+                "pass --from YYYY-MM-DD, or --from-beginning to change only the initial owner, "
+                "or see `pf account owner-history`")
+    when = "from the beginning" if on == BEGINNING else f"on {on}"
+    if _period_owner(conn, aid, "effective_from <= ?", on, "DESC") == oid:
+        raise ValueError(f"the account already belongs to that owner {when}")
+    if _period_owner(conn, aid, "effective_from < ?", on, "DESC") == oid:
+        raise ValueError(f"the account already belongs to that owner before {on} - to undo "
+                         f"the owner change on {on}, use `pf account unset-owner-change`")
+    following = conn.execute(
+        "SELECT owner_id, effective_from FROM account_owner_period WHERE account_id = ? "
+        "AND effective_from > ? ORDER BY effective_from LIMIT 1", (aid, on)).fetchone()
+    if following is not None and following["owner_id"] == oid:
+        raise ValueError(f"the account already changes to that owner on "
+                         f"{following['effective_from']} - remove that change first with "
+                         f"`pf account unset-owner-change --from {following['effective_from']}`")
     with conn:
-        conn.execute("UPDATE account SET owner_id = ? WHERE account_id = ?", (oid, aid))
+        cur = conn.execute(
+            "UPDATE account_owner_period SET owner_id = ? "
+            "WHERE account_id = ? AND effective_from = ?", (oid, aid, on))
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO account_owner_period (account_id, owner_id, effective_from, "
+                "created_at) VALUES (?, ?, ?, ?)", (aid, oid, on, db.utc_now()))
+    result = get_account(conn, aid)
+    result["set_owner"] = _get_owner(conn, oid)["name"]
+    result["effective_from"] = None if on == BEGINNING else on
+    return result
+
+
+def owner_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
+    """The account's owner periods in date order: ``effective_from`` (None for the initial
+    period, "from the beginning") and ``owner``."""
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    rows = conn.execute(
+        "SELECT p.effective_from, o.name AS owner FROM account_owner_period p "
+        "JOIN owner o ON o.owner_id = p.owner_id WHERE p.account_id = ? "
+        "ORDER BY p.effective_from", (aid,))
+    return [{"effective_from": None if r["effective_from"] == BEGINNING else r["effective_from"],
+             "owner": r["owner"]} for r in rows]
+
+
+def unset_owner_change(conn: sqlite3.Connection, *, account: str, effective_from: str) -> dict:
+    """Remove the owner change recorded on ``effective_from``; returns the account.
+
+    The initial period cannot be removed (change its owner with ``set_account_owner``).
+    """
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    effective_from = clean_date(effective_from, "--from date")
+    if effective_from == BEGINNING:
+        raise ValueError("the initial owner period cannot be removed - use "
+                         "`pf account set-owner` to change it")
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM account_owner_period WHERE account_id = ? AND effective_from = ?",
+            (aid, effective_from))
+    if cur.rowcount == 0:
+        raise ValueError(f"no owner change on {effective_from} for this account - see "
+                         "`pf account owner-history`")
     return get_account(conn, aid)
 
 
@@ -209,7 +310,8 @@ def get_account(conn: sqlite3.Connection, account_id: int) -> dict:
 
 
 def list_accounts(conn: sqlite3.Connection, *, owner: str | None = None) -> list[dict]:
-    """Accounts by name; ``owner`` (an existing owner's name) keeps only that owner's."""
+    """Accounts by name; ``owner`` (an existing owner's name) keeps only the accounts that
+    owner holds now (the current owner, ``account.owner_id``)."""
     db.require_migrated(conn)
     if owner is None:
         rows = conn.execute(_SELECT + " ORDER BY a.name")

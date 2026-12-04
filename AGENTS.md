@@ -23,20 +23,23 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 |---|---|---|
 | `status` | read | schema version and row counts (`pf status`) |
 | `owner_list` | read | owners (whose money an account holds), with account counts and the default (`pf owner list`) |
-| `account_list` | read | all accounts with their owner, optionally one owner's (`pf account list`) |
-| `txn_list` | read | transactions with account and owner, newest first, filter by account, owner and dates; filters are ANDed, so an account of another owner yields no rows (`pf txn list`) |
+| `account_list` | read | all accounts with their current owner, optionally one owner's (`pf account list`) |
+| `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), newest first, filter by account, owner and dates; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `paths` | read | where the database, inbox, backup and playbooks directories are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX file from the inbox directory into a named account (`pf import`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
-`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf owner add`,
-`pf owner rename`, and `pf import --rebind-account`. If a task needs one of them, stop and ask
+`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
+`pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`, and
+`pf import --rebind-account`. If a task needs one of them, stop and ask
 the owner to run it.
 
-Totals are per owner: keep accounts of different owners apart unless the owner asks for a
+Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
-for either.
+for either. An account's owner can change on a date, so group by each transaction's `owner`,
+not by its account's current owner.
 
 ## Import procedure
 

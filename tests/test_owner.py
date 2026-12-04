@@ -61,14 +61,18 @@ def v001(tmp_path, db_path):
     conn.close()
 
 
-def test_migration_assigns_default_owner_and_keeps_everything(v001):
+def test_migration_assigns_default_owner_and_keeps_everything(v001, tmp_path):
     conn = v001
     tables = ("institution", "account", "category", "import_batch", "txn", "external_ref")
     rows_before = {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]
                    for t in tables}
     tables_before, indexes_before = _objects(conn, "table"), _objects(conn, "index")
 
-    assert db.migrate(conn) == ["002_owner.sql"]
+    migs = tmp_path / "migs002"  # stop at 002; 003 is covered by test_owner_period.py
+    migs.mkdir()
+    for name in ("001_init.sql", "002_owner.sql"):
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / name, migs)
+    assert db.migrate(conn, migs) == ["002_owner.sql"]
 
     owners = [tuple(r) for r in conn.execute("SELECT owner_id, name, is_default FROM owner")]
     assert owners == [(1, "Primary", 1)]
@@ -92,7 +96,7 @@ def test_migration_assigns_default_owner_and_keeps_everything(v001):
     assert {"idx_owner_one_default", "idx_account_owner"} <= set(indexes_after)
     strict = {r["name"]: r["strict"] for r in conn.execute("PRAGMA table_list")
               if r["schema"] == "main" and not r["name"].startswith("sqlite_")}
-    assert all(strict[t] == 1 for t in db.CORE_TABLES)
+    assert all(strict[t] == 1 for t in ("owner",) + tables)
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     # The 001 constraints are still enforced on the altered table.
@@ -108,7 +112,8 @@ def test_migration_assigns_default_owner_and_keeps_everything(v001):
         conn.execute("UPDATE account SET owner_id = 99 WHERE account_id = 1")
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         conn.execute("DELETE FROM owner")
-    # The engine reads the migrated rows with their owner.
+    # The engine reads the migrated rows with their owner (once the later migrations ran).
+    db.migrate(conn)
     assert [a["owner"] for a in accounts.list_accounts(conn)] == ["Primary", "Primary"]
     assert {t["owner"] for t in ledger.list_transactions(conn)} == {"Primary"}
 

@@ -15,7 +15,7 @@ Hub doc for PersonalFinance. Subsystem pages:
 | Schema evolution | forward-only numbered `.sql` migrations |
 | Ingest | files the owner downloads (CSV, OFX/QFX; PDFs via FilingCabinet); no credentials, no aggregator API |
 | Integrations | one generic `external_ref` table, not a schema change per app |
-| Owners | first-class `owner` table; every account has exactly one owner; totals are per owner (see "Owners") |
+| Owners | first-class `owner` table; every account has one owner at a time, which can change on a date; totals are per owner (see "Owners") |
 
 ## Layout
 
@@ -23,14 +23,17 @@ Hub doc for PersonalFinance. Subsystem pages:
 personalfinance/        Python package (the engine)
   config.py             config + database path resolution
   db.py                 connect (rw / read-only), migrations runner (sets WAL), gates, status
-  accounts.py           owner add|list|rename; account/institution add, list, set-owner
+  accounts.py           owner add|list|rename; account/institution add, list, set-owner,
+                        owner history, unset-owner-change
   backup.py             verified snapshots, retention pruning, restore
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
-  ledger.py             read queries: transactions, import batches
+  ledger.py             read queries: transactions (derived owner), import batches; the
+                        per-transaction owner override
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
-                        | account add|list|set-owner | backup | restore | import | txn list
+                        | account add|list|set-owner|owner-history|unset-owner-change
+                        | backup | restore | import | txn list|set-owner
                         | batch list
   mcp_server.py         FastMCP wrapper (read tools + one confined write tool); `mcp` SDK
                         imported lazily (optional extra)
@@ -76,10 +79,11 @@ config.example.toml     copy to config.toml (gitignored)
 - **A database is migrated** when `schema_migrations` records every file in `migrations/`. Any
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
-- **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list`, `pf txn list`,
-  `pf batch list` and the MCP read tools check the database on a read-only connection (URI
+- **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
+  `pf txn list`, `pf batch list` and the MCP read tools check the database on a read-only connection (URI
   `mode=ro`) and read through it; pointing them at the wrong file never converts or decorates
-  it. Write commands (`pf owner add|rename`, `pf account add|set-owner`, `pf import`) and the
+  it. Write commands (`pf owner add|rename`, `pf account add|set-owner|unset-owner-change`,
+  `pf txn set-owner`, `pf import`) and the
   MCP write tool `import_file` run the same checks
   read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
@@ -87,18 +91,20 @@ config.example.toml     copy to config.toml (gitignored)
 
 ## Data model
 
-`migrations/001_init.sql`, `migrations/002_owner.sql`:
+`migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`:
 
 | Table | Purpose |
 |---|---|
 | `owner` | whose money an account holds (unique non-blank name); at most one row has `is_default = 1` (partial unique index); 002 creates `Primary` as the default |
 | `institution` | bank, card issuer, broker (unique name) |
-| `account` | one account (unique name); `owner_id` (required); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
+| `account` | one account (unique name); `owner_id` (required; the current owner, kept equal to the latest owner period's); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
+| `account_owner_period` | who owns an account from which date: `account_id`, `owner_id`, `effective_from`; `UNIQUE(account_id, effective_from)`; every account has an initial period from `0001-01-01` (see "Owners") |
 | `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer`; sibling names unique |
 | `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
-| `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`; `UNIQUE(account_id, dedup_key)` |
+| `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `schema_migrations` | applied migration filenames and when |
+| `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 
 Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits, transfer
 pairing, rules. Each arrives as a new migration when a need is discovered.
@@ -112,25 +118,66 @@ stay out of the primary user's income and spending.
 - **Owners are a first-class table** (`owner`), not a text label on the account. Migration
   `002_owner` creates one default owner, `Primary`, and assigns every existing account to it;
   `pf owner rename` renames it. There is no delete verb.
-- **Every account has exactly one owner.** `account.owner_id` references `owner` and may never
-  be NULL. 002 adds the column in place and enforces "not NULL" with `BEFORE INSERT` /
+- **Every account has exactly one owner at a time.** `account.owner_id` references `owner` and
+  may never be NULL. 002 adds the column in place and enforces "not NULL" with `BEFORE INSERT` /
   `BEFORE UPDATE OF owner_id` triggers rather than a table rebuild: the runner applies each
   migration in one transaction with foreign keys on, where SQLite cannot drop and recreate
   `account` while `txn` references it (the migration header has the details).
+- **An account's owner can change on a date (owner periods).** One real account stays one app
+  account (import binding and dedup depend on it), but it can change hands: from a date on it
+  holds someone else's money. `account_owner_period` (migration `003_owner_period`) is the
+  source of truth: one row per (account, `effective_from`) naming the owner from that date.
+  Every account has an initial period whose `effective_from` is the sentinel `0001-01-01`
+  ("from the beginning"; `pf account owner-history` shows it as `beginning`, JSON as `null`);
+  003 created one for every existing account with its owner, and a trigger creates it for every
+  new account. `account.owner_id` stays as the maintained **current owner**, the owner of the
+  latest period. With foreign keys on, triggers keep the two in step and keep every account's
+  initial period; the migration header explains each one. They are tested against the engine
+  and a listed set of raw-SQL writes (`REPLACE`, upserts, `UPDATE OR REPLACE`, deletes,
+  renumbering an account, deferred foreign keys, either `recursive_triggers` setting), not
+  against every conceivable statement, and with foreign keys off nothing is guaranteed. An
+  account can be deleted by raw SQL only under `PRAGMA defer_foreign_keys`, together with all
+  of its periods in the same transaction.
+- **A transaction's owner is derived, never stored**: `txn.owner_override_id` when set, else the
+  owner of the account's period with the greatest `effective_from <= posted_on` (a
+  transaction dated before the sentinel counts as from the beginning). The
+  **boundary-date rule**: a transaction posted on the date of an owner change belongs to the
+  new owner. The **override** (`pf txn set-owner --txn ID --owner NAME`, removed with
+  `--clear`) is the escape hatch for a boundary-day exception or any one-off; it pins the
+  owner even if the account's history changes later. The `txn_owner` view is the one
+  implementation of the rule; every query that needs a transaction's owner uses it. Imports
+  write no override, so imported rows follow the periods.
+- **Changing an owner.** `pf account set-owner --account A --owner O --from DATE` records that A
+  belongs to O from DATE (a new period, or a new owner for the period starting on exactly that
+  date). `--from-beginning` (exclusive with `--from`) changes only the initial period's owner.
+  With neither, the owner applies to the whole history, which is allowed only while the account
+  has just its initial period (afterwards the command refuses and points at `--from`,
+  `--from-beginning` and `pf account owner-history`). Refused: a future or invalid date, a
+  `--from` at or before the sentinel, a no-op (the owner already in effect on that date), and a
+  redundant boundary (the same owner as the period just before or just after; the message
+  names the `pf account unset-owner-change` to run instead). `pf account unset-owner-change
+  --account A --from DATE` removes a mistaken change; the initial period cannot be removed.
+  `pf txn set-owner` likewise refuses setting the override a transaction already has, and
+  clearing one it does not have.
+- **Carried balance (decided; for reports, issue #12, to implement).** The account balance
+  carried across an owner-change boundary is treated as a cross-owner transfer from the old
+  owner to the new owner, unless it is zero. It is derived in reports, never stored as a row.
 - **Owners are never created implicitly.** `pf account add --owner NAME` and every `--owner`
   filter require an existing owner; an unknown name is an error (it lists no other owners), so
   a typo cannot start a new owner. Omitting `--owner` on `account add` means the default owner.
 - **Listings span all owners unless filtered.** `pf account list`, `pf txn list` and their MCP
-  tools take an optional `owner` filter; account and transaction rows carry the account's
-  `owner`. On `txn list` the `owner` and `account` filters are combined with AND, so naming an
-  account that belongs to another owner returns no rows rather than an error. Totals and
+  tools take an optional `owner` filter. Account rows carry and filter by the **current**
+  owner; transaction rows carry and filter by the **derived** owner (plus `owner_overridden`).
+  On `txn list` the `owner` and `account` filters are combined with AND, so naming an account
+  none of whose transactions belong to that owner returns no rows rather than an error. Totals and
   reports (not built yet) are to be computed per owner.
 - **A transfer between accounts of different owners is still a transfer**, never income or
   expense for either owner. It is identified as cross-owner by derivation, by comparing the two
-  accounts' owners, not by a stored flag. Pairing the two legs is the transfer-matching work
+  legs' derived owners, not by a stored flag. Pairing the two legs is the transfer-matching work
   (issue #7).
-- **Owner writes are CLI-only.** `pf owner add|rename` and `pf account add|set-owner` are owner
-  decisions; the MCP surface only lists (`owner_list`) and filters.
+- **Owner writes are CLI-only.** `pf owner add|rename`, `pf account
+  add|set-owner|unset-owner-change` and `pf txn set-owner` are owner decisions; the MCP surface
+  only lists (`owner_list`, `account_owner_history`) and filters.
 
 ## Conventions (enforced in the schema where SQLite can)
 
