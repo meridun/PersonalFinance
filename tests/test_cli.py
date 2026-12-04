@@ -15,7 +15,7 @@ def run(capsys, *argv):
 
 def test_migrate_then_up_to_date(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "migrate")
-    assert rc == 0 and "applied 001_init.sql" in out
+    assert rc == 0 and "applied 001_init.sql" in out and "applied 002_owner.sql" in out
     rc, out, _ = run(capsys, "--db", str(db_path), "migrate")
     assert rc == 0 and "up to date" in out
 
@@ -65,7 +65,7 @@ def test_status_counts(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "status", "--json")
     assert rc == 0
     result = json.loads(out)
-    assert result["schema_version"] == "001_init.sql"
+    assert result["schema_version"] == "002_owner.sql"
     assert result["counts"]["account"] == 1
     assert result["counts"]["institution"] == 1
 

@@ -15,6 +15,7 @@ import pytest
 from personalfinance import backup, cli, db
 
 NOW = "2026-01-01T00:00:00+00:00"
+ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql"]
 PINNED = datetime(2026, 3, 15, 12, 0, 0, tzinfo=timezone.utc)
 
 
@@ -25,7 +26,8 @@ def run(capsys, *argv):
 
 
 def _add_account(conn, name):
-    conn.execute("INSERT INTO account (name, type, created_at) VALUES (?, 'checking', ?)",
+    conn.execute("INSERT INTO account (name, type, owner_id, created_at) VALUES "
+                 "(?, 'checking', (SELECT owner_id FROM owner WHERE is_default = 1), ?)",
                  (name, NOW))
     conn.commit()
 
@@ -109,7 +111,7 @@ def test_backup_of_wal_database_is_verified_single_file_and_faithful(live, bdir)
     assert snap.parent == bdir
     assert _listing(bdir) == [snap.name]
     snap_bytes = snap.read_bytes()
-    assert backup.verify_snapshot(snap) == ["001_init.sql"]
+    assert backup.verify_snapshot(snap) == ALL_MIGRATIONS
     assert _account_names(snap) == ["New savings", "Old checking"]
     assert _listing(bdir) == [snap.name]  # verify/read created no sidecars
     assert snap.read_bytes() == snap_bytes
@@ -357,7 +359,7 @@ def test_restore_force_moves_db_and_sidecars_aside(live, bdir, pinned):
         ["pf.db", aside.name, aside.name + "-wal", aside.name + "-shm"])
     assert live.read_bytes() == snap.read_bytes()
     assert _account_names(live) == ["Old checking"]
-    assert result["schema_version"] == "001_init.sql"
+    assert result["schema_version"] == ALL_MIGRATIONS[-1]
     assert result["pending_migrations"] == []
 
 
@@ -455,7 +457,7 @@ def test_restore_from_source_with_wal_keeps_wal_only_rows(capsys, tmp_path, sche
     result = backup.restore(src, target)
 
     assert _account_names(target) == ["Only in WAL"]
-    assert result["schema_version"] == "001_init.sql" and result["pending_migrations"] == []
+    assert result["schema_version"] == ALL_MIGRATIONS[-1] and result["pending_migrations"] == []
     assert _listing(target.parent) == ["pf.db"]
     assert target.read_bytes()[18:20] == b"\x02\x02"  # WAL journal mode
     assert (src.read_bytes(), _sidecar(src, "-wal").read_bytes()) == before
@@ -478,7 +480,7 @@ def test_restore_from_source_with_empty_wal(live, bdir, tmp_path):
     _sidecar(src, "-wal").write_bytes(b"")
     target = tmp_path / "restored" / "pf.db"
     result = backup.restore(src, target)
-    assert result["schema_version"] == "001_init.sql"
+    assert result["schema_version"] == ALL_MIGRATIONS[-1]
     assert _account_names(target) == ["Old checking"]
     assert _listing(target.parent) == ["pf.db"]
 
@@ -584,7 +586,7 @@ def test_cli_restore_force_flow_and_bare_name(capsys, live, bdir):
     assert rc == 0 and f"restored {snap}" in out and "moved aside" in out
     assert "run `pf migrate`" not in out
     rc, out, _ = run(capsys, "--db", live, "status")
-    assert rc == 0 and "001_init.sql" in out
+    assert rc == 0 and ALL_MIGRATIONS[-1] in out
 
 
 def test_cli_restore_bare_name_without_backup_dir(capsys, live):
@@ -614,11 +616,12 @@ def test_behind_schema_snapshot_restores_and_status_reports_behind(capsys, tmp_p
 
 @pytest.fixture()
 def pending(tmp_path, live):
-    """``live`` at 001_init plus a migrations dir with a pending 002."""
+    """``live`` fully migrated plus a migrations dir with one more pending migration."""
     migs = tmp_path / "migs"
     migs.mkdir()
-    shutil.copy(db.DEFAULT_MIGRATIONS_DIR / "001_init.sql", migs)
-    (migs / "002_more.sql").write_text("CREATE TABLE more (x INTEGER) STRICT;", encoding="utf-8")
+    for name in ALL_MIGRATIONS:
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / name, migs)
+    (migs / "999_more.sql").write_text("CREATE TABLE more (x INTEGER) STRICT;", encoding="utf-8")
     return live, migs
 
 
@@ -634,11 +637,11 @@ def test_migrate_with_pending_takes_snapshot_first(capsys, pending, bdir):
     live, migs = pending
     rc, out, _ = run(capsys, "--db", live, "--backup-dir", bdir, "migrate",
                      "--migrations-dir", migs)
-    assert rc == 0 and "snapshot " in out and "applied 002_more.sql" in out
+    assert rc == 0 and "snapshot " in out and "applied 999_more.sql" in out
     snaps = backup.list_snapshots(bdir)
     assert len(snaps) == 1 and str(snaps[0]) in out
-    assert backup.verify_snapshot(snaps[0]) == ["001_init.sql"]  # the pre-migrate state
-    assert _applied(live) == ["001_init.sql", "002_more.sql"]
+    assert backup.verify_snapshot(snaps[0]) == ALL_MIGRATIONS  # the pre-migrate state
+    assert _applied(live) == ALL_MIGRATIONS + ["999_more.sql"]
 
 
 def test_migrate_with_pending_refuses_without_backup_dir(capsys, pending):
@@ -646,13 +649,13 @@ def test_migrate_with_pending_refuses_without_backup_dir(capsys, pending):
     rc, _, err = run(capsys, "--db", live, "migrate", "--migrations-dir", migs)
     assert rc == 1 and err.startswith("error: no backup directory configured")
     assert "--no-backup" in err and "--backup-dir" in err and err.count("\n") == 1
-    assert _applied(live) == ["001_init.sql"]
+    assert _applied(live) == ALL_MIGRATIONS
 
 
 def test_migrate_no_backup_flag_skips_snapshot(capsys, pending, bdir):
     live, migs = pending
     rc, out, _ = run(capsys, "--db", live, "migrate", "--migrations-dir", migs, "--no-backup")
-    assert rc == 0 and "applied 002_more.sql" in out and "snapshot" not in out
+    assert rc == 0 and "applied 999_more.sql" in out and "snapshot" not in out
     assert not bdir.exists()
 
 
@@ -666,7 +669,7 @@ def test_migrate_does_not_migrate_when_snapshot_fails(capsys, pending, bdir, mon
     rc, _, err = run(capsys, "--db", live, "--backup-dir", bdir, "migrate",
                      "--migrations-dir", migs)
     assert rc == 1 and "simulated" in err
-    assert _applied(live) == ["001_init.sql"]
+    assert _applied(live) == ALL_MIGRATIONS
     assert backup.list_snapshots(bdir) == []
 
 
@@ -675,7 +678,7 @@ def test_migrate_refuses_backup_dir_equal_to_db_dir(capsys, pending):
     rc, _, err = run(capsys, "--db", live, "--backup-dir", live.parent, "migrate",
                      "--migrations-dir", migs)
     assert rc == 1 and "own directory" in err
-    assert _applied(live) == ["001_init.sql"]
+    assert _applied(live) == ALL_MIGRATIONS
 
 
 def test_migrate_new_or_up_to_date_needs_no_backup(capsys, tmp_path, bdir):

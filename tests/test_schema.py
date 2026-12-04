@@ -9,7 +9,8 @@ NOW = "2026-01-01T00:00:00+00:00"
 
 def _account(conn, name="A", type="checking"):
     cur = conn.execute(
-        "INSERT INTO account (name, type, created_at) VALUES (?, ?, ?)", (name, type, NOW)
+        "INSERT INTO account (name, type, owner_id, created_at) VALUES "
+        "(?, ?, (SELECT owner_id FROM owner WHERE is_default = 1), ?)", (name, type, NOW)
     )
     return cur.lastrowid
 

@@ -1,4 +1,4 @@
-"""Accounts and their institutions. Shared by the CLI and the MCP wrapper."""
+"""Accounts, their owners and their institutions. Shared by the CLI and the MCP wrapper."""
 
 from __future__ import annotations
 
@@ -65,19 +65,119 @@ def _institution_id(conn: sqlite3.Connection, name: str) -> int:
     return cur.lastrowid
 
 
+_OWNER_HINT = "see `pf owner list`; owners are created only with `pf owner add`"
+
+
+def owner_id(conn: sqlite3.Connection, name: str) -> int:
+    """Id of the existing owner called ``name``; ``ValueError`` if there is none.
+
+    Never creates an owner, so a typo cannot silently start a new one.
+    """
+    name = clean_name(name, "owner name")
+    row = conn.execute("SELECT owner_id FROM owner WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise ValueError(f"no owner named {name!r} - {_OWNER_HINT}")
+    return row["owner_id"]
+
+
+def _default_owner_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT owner_id FROM owner WHERE is_default = 1").fetchone()
+    if row is None:
+        raise ValueError(f"there is no default owner - pass an owner explicitly ({_OWNER_HINT})")
+    return row["owner_id"]
+
+
+def _account_id(conn: sqlite3.Connection, name: str) -> int:
+    """Id of the existing account called ``name``; ``ValueError`` if there is none."""
+    name = clean_name(name, "account name")
+    row = conn.execute("SELECT account_id FROM account WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise ValueError(f"no account named {name!r} - see `pf account list`")
+    return row["account_id"]
+
+
+def add_owner(conn: sqlite3.Connection, *, name: str) -> dict:
+    """Insert one (non-default) owner; ``ValueError`` on a blank, unsafe or taken name."""
+    db.require_migrated(conn)
+    name = clean_name(name, "owner name")
+    try:
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO owner (name, created_at) VALUES (?, ?)", (name, db.utc_now())
+            )
+    except sqlite3.IntegrityError as exc:
+        if "UNIQUE" in str(exc):
+            raise ValueError(f"an owner named {name!r} already exists") from exc
+        raise ValueError(f"owner rejected by the schema: {exc}") from exc
+    return _get_owner(conn, cur.lastrowid)
+
+
+def rename_owner(conn: sqlite3.Connection, *, name: str, to: str) -> dict:
+    """Rename the existing owner ``name`` to ``to``; ``ValueError`` if ``to`` is taken."""
+    db.require_migrated(conn)
+    oid = owner_id(conn, name)
+    to = clean_name(to, "new owner name")
+    try:
+        with conn:
+            conn.execute("UPDATE owner SET name = ? WHERE owner_id = ?", (to, oid))
+    except sqlite3.IntegrityError as exc:
+        if "UNIQUE" in str(exc):
+            raise ValueError(f"an owner named {to!r} already exists") from exc
+        raise ValueError(f"owner rejected by the schema: {exc}") from exc
+    return _get_owner(conn, oid)
+
+
+def list_owners(conn: sqlite3.Connection) -> list[dict]:
+    """Owners by name: ``owner_id``, ``name``, ``is_default`` (bool) and ``account_count``."""
+    db.require_migrated(conn)
+    return [_owner_row(row) for row in conn.execute(_OWNER_SELECT + " ORDER BY o.name")]
+
+
+def _get_owner(conn: sqlite3.Connection, oid: int) -> dict:
+    return _owner_row(conn.execute(_OWNER_SELECT + " WHERE o.owner_id = ?", (oid,)).fetchone())
+
+
+def _owner_row(row: sqlite3.Row) -> dict:
+    owner = dict(row)
+    owner["is_default"] = bool(owner["is_default"])
+    return owner
+
+
+_OWNER_SELECT = (
+    "SELECT o.owner_id, o.name, o.is_default, "
+    "(SELECT COUNT(*) FROM account a WHERE a.owner_id = o.owner_id) AS account_count "
+    "FROM owner o"
+)
+
+
+def set_account_owner(conn: sqlite3.Connection, *, account: str, owner: str) -> dict:
+    """Reassign the existing ``account`` to the existing ``owner``; returns the account."""
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    oid = owner_id(conn, owner)
+    with conn:
+        conn.execute("UPDATE account SET owner_id = ? WHERE account_id = ?", (oid, aid))
+    return get_account(conn, aid)
+
+
 def add_account(
     conn: sqlite3.Connection,
     *,
     name: str,
     type: str,
+    owner: str | None = None,
     institution: str | None = None,
     currency: str = "USD",
     opened_on: str | None = None,
     closed_on: str | None = None,
 ) -> dict:
-    """Insert one account; raises ``ValueError`` on a rule the schema would reject."""
+    """Insert one account; raises ``ValueError`` on a rule the schema would reject.
+
+    ``owner`` names an existing owner; None means the default owner.
+    """
     db.require_migrated(conn)
     name = clean_name(name, "account name")
+    oid = owner_id(conn, owner) if owner is not None else _default_owner_id(conn)
     if institution is not None:
         institution = clean_name(institution, "institution name")
     if type not in ACCOUNT_TYPES:
@@ -91,9 +191,10 @@ def add_account(
         with conn:
             institution_id = _institution_id(conn, institution) if institution else None
             cur = conn.execute(
-                "INSERT INTO account (institution_id, name, type, currency, opened_on, "
-                "closed_on, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (institution_id, name, type, currency, opened_on, closed_on, db.utc_now()),
+                "INSERT INTO account (institution_id, owner_id, name, type, currency, "
+                "opened_on, closed_on, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (institution_id, oid, name, type, currency, opened_on, closed_on,
+                 db.utc_now()),
             )
     except sqlite3.IntegrityError as exc:
         if "UNIQUE" in str(exc):
@@ -107,13 +208,20 @@ def get_account(conn: sqlite3.Connection, account_id: int) -> dict:
     return dict(row)
 
 
-def list_accounts(conn: sqlite3.Connection) -> list[dict]:
+def list_accounts(conn: sqlite3.Connection, *, owner: str | None = None) -> list[dict]:
+    """Accounts by name; ``owner`` (an existing owner's name) keeps only that owner's."""
     db.require_migrated(conn)
-    return [dict(row) for row in conn.execute(_SELECT + " ORDER BY a.name").fetchall()]
+    if owner is None:
+        rows = conn.execute(_SELECT + " ORDER BY a.name")
+    else:
+        rows = conn.execute(_SELECT + " WHERE a.owner_id = ? ORDER BY a.name",
+                            (owner_id(conn, owner),))
+    return [dict(row) for row in rows.fetchall()]
 
 
 _SELECT = (
-    "SELECT a.account_id, a.name, a.type, a.currency, i.name AS institution, "
-    "a.opened_on, a.closed_on FROM account a "
+    "SELECT a.account_id, a.name, o.name AS owner, a.type, a.currency, "
+    "i.name AS institution, a.opened_on, a.closed_on FROM account a "
+    "JOIN owner o ON o.owner_id = a.owner_id "
     "LEFT JOIN institution i ON i.institution_id = a.institution_id"
 )
