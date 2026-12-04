@@ -11,6 +11,11 @@ The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
     account = "Checking"       # optional: only this account
     owner = "Alex"             # optional: only transactions whose derived owner is this
     direction = "out"          # optional: "in" (amount > 0) or "out" (amount < 0)
+    min_amount = "20.00"       # optional: only when abs(amount) >= this (inclusive)
+    max_amount = 100           # optional: only when abs(amount) < this (exclusive)
+
+Amount bounds are major units, a TOML string or integer (never a float), parsed exactly by
+:func:`money.parse_scaled` at :data:`AMOUNT_SCALE` and compared as integers.
 
 The whole file is validated before anything is applied; an error names the rule by position
 and label and never echoes unsanitised text. The FIRST matching rule wins. Rule-assigned
@@ -27,13 +32,18 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import accounts, categories, db
+from . import accounts, categories, db, money
 from .text import sanitize_text
 
-RULE_KEYS = ("label", "match", "category", "account", "owner", "direction")
+TEXT_KEYS = ("label", "match", "category", "account", "owner", "direction")
+AMOUNT_KEYS = ("min_amount", "max_amount")
+RULE_KEYS = TEXT_KEYS + AMOUNT_KEYS
 REQUIRED_KEYS = ("label", "match", "category")
 DIRECTIONS = ("in", "out")
 MAX_RULES_BYTES = 1024 * 1024
+# Amount bounds are held in units of 10**-AMOUNT_SCALE of a major unit: the most decimal
+# places any supported currency has, so a bound compares exactly with any account's amounts.
+AMOUNT_SCALE = max(money.DEFAULT_EXPONENT, *money.CURRENCY_EXPONENTS.values())
 
 
 class RulesError(ValueError):
@@ -49,6 +59,8 @@ class Rule:
     account_id: int | None = None
     owner_id: int | None = None
     direction: str | None = None
+    min_amount: int | None = None  # in 10**-AMOUNT_SCALE major units, inclusive
+    max_amount: int | None = None  # in 10**-AMOUNT_SCALE major units, exclusive
 
 
 def _keys(names) -> str:
@@ -119,7 +131,7 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     for key in REQUIRED_KEYS:
         if key not in entry:
             raise fail(f"missing required key {key!r}")
-    for key in RULE_KEYS:
+    for key in TEXT_KEYS:
         if key not in entry:
             continue
         if not isinstance(entry[key], str):
@@ -140,6 +152,17 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     direction = entry.get("direction")
     if direction is not None and direction not in DIRECTIONS:
         raise fail("'direction' must be \"in\" or \"out\"")
+    bounds = {}
+    for key in AMOUNT_KEYS:
+        if key in entry:
+            try:
+                bounds[key] = _amount(entry[key])
+            except ValueError as exc:
+                raise fail(f"{key!r} {exc}") from None
+    if bounds.get("max_amount") == 0:
+        raise fail("'max_amount' must be greater than 0 (nothing is below 0)")
+    if len(bounds) == 2 and bounds["min_amount"] >= bounds["max_amount"]:
+        raise fail("'min_amount' must be less than 'max_amount'")
     try:
         category_id = categories.category_id(conn, entry["category"])
         account_id = (accounts._account_id(conn, entry["account"])
@@ -148,15 +171,41 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     except ValueError as exc:
         raise fail(str(exc)) from None
     return Rule(position, label, match.casefold(), category_id, account_id, owner_id,
-                direction)
+                direction, bounds.get("min_amount"), bounds.get("max_amount"))
+
+
+def _amount(value) -> int:
+    """A bound (TOML string or integer, major units) in 10**-AMOUNT_SCALE units; else
+    ValueError with a message that never echoes the value."""
+    if isinstance(value, float):
+        raise ValueError("must be a string such as \"20.00\" or an integer, not a TOML float "
+                         "(floats are inexact)")
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError(f"must be a string such as \"20.00\" or an integer, not "
+                         f"{type(value).__name__}")
+    text = str(value)
+    if text.strip().startswith("-"):
+        raise ValueError("must not be negative")
+    try:
+        return money.parse_scaled(text, AMOUNT_SCALE, "a rule amount")
+    except money.MoneyError as exc:
+        raise ValueError(f"is invalid: {sanitize_text(str(exc))}") from None
 
 
 def first_match(rules: list[Rule], row) -> Rule | None:
-    """The first rule matching ``row`` (txn_id, account_id, owner_id, amount_minor, payee,
-    description), or None."""
+    """The first rule matching ``row`` (txn_id, account_id, owner_id, amount_minor, currency,
+    payee, description), or None."""
     texts = [(row["payee"] or "").casefold(), (row["description"] or "").casefold()]
     amount = row["amount_minor"]
+    size = None  # abs(amount) in 10**-AMOUNT_SCALE major units, computed when first needed
     for rule in rules:
+        if rule.min_amount is not None or rule.max_amount is not None:
+            if size is None:
+                size = abs(amount) * 10 ** (AMOUNT_SCALE - money.exponent(row["currency"]))
+            if rule.min_amount is not None and size < rule.min_amount:
+                continue
+            if rule.max_amount is not None and size >= rule.max_amount:
+                continue
         if rule.account_id is not None and row["account_id"] != rule.account_id:
             continue
         if rule.owner_id is not None and row["owner_id"] != rule.owner_id:
@@ -171,7 +220,8 @@ def first_match(rules: list[Rule], row) -> Rule | None:
 
 
 _SCOPE_SELECT = (
-    "SELECT t.txn_id, t.account_id, tw.owner_id, t.amount_minor, t.payee, t.description, "
+    "SELECT t.txn_id, t.account_id, tw.owner_id, t.amount_minor, t.currency, t.payee, "
+    "t.description, "
     "t.category_id, t.category_source, t.category_rule FROM txn t "
     "JOIN txn_owner tw ON tw.txn_id = t.txn_id"
 )

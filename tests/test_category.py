@@ -1069,7 +1069,7 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     commands = [line[len("#   pf "):] for line in EXAMPLE.read_text("utf-8").splitlines()
                 if line.startswith("#   pf ")]
-    assert len(commands) == 7
+    assert len(commands) == 9
     conn = db.connect(db_path)
     try:
         with pytest.raises(rules.RulesError):  # nothing it names exists yet
@@ -1080,7 +1080,10 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
         loaded = rules.load_rules(conn, EXAMPLE)
     finally:
         conn.close()
-    assert [r.label for r in loaded] == ["coffee", "groceries", "alex payroll"]
+    assert [r.label for r in loaded] == ["coffee", "groceries", "alex payroll",
+                                         "corner fuel pump", "corner fuel shop"]
+    assert (loaded[3].min_amount, loaded[3].max_amount) == (20000, None)
+    assert (loaded[4].min_amount, loaded[4].max_amount) == (None, 20000)
 
 
 def test_category_paths_are_case_sensitive_but_match_is_not(books, rules_path):
@@ -1090,3 +1093,194 @@ def test_category_paths_are_case_sensitive_but_match_is_not(books, rules_path):
         rules.load_rules(books, rules_path({**COFFEE, "category": "FOOD"}))
     _categorize(books, rules_path({**COFFEE, "match": "CoRnEr CoFfEe"}))
     assert _state(books)[1] == (2, "rule", "coffee")
+
+
+# --- amount bounds (min_amount / max_amount) -------------------------------------------------
+
+PUMP = {"label": "pump", "match": "corner fuel", "category": "Food:Groceries",
+        "min_amount": "20.00"}
+SHOP = {"label": "shop", "match": "corner fuel", "category": "Food", "max_amount": "20.00"}
+
+
+def _row(amount, currency="USD", account_id=1, owner_id=1, payee="Corner Fuel #3"):
+    return {"txn_id": 1, "account_id": account_id, "owner_id": owner_id,
+            "amount_minor": amount, "currency": currency, "payee": payee, "description": None}
+
+
+def _label(loaded, amount, **kwargs):
+    rule = rules.first_match(loaded, _row(amount, **kwargs))
+    return rule.label if rule else None
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_amount_bounds_inclusive_min_exclusive_max(books, rules_path, sign):
+    lo = rules.load_rules(books, rules_path({**COFFEE, "match": "fuel", "min_amount": "20.00"}))
+    hi = rules.load_rules(books, rules_path({**COFFEE, "match": "fuel", "max_amount": "20.00"}))
+    both = rules.load_rules(books, rules_path({**COFFEE, "match": "fuel", "min_amount": "5",
+                                               "max_amount": "20.00"}))
+    for amount, low, high, between in ((1999, None, "coffee", "coffee"),
+                                       (2000, "coffee", None, None),
+                                       (2001, "coffee", None, None),
+                                       (499, None, "coffee", None),
+                                       (500, None, "coffee", "coffee")):
+        assert _label(lo, sign * amount) == low, amount
+        assert _label(hi, sign * amount) == high, amount
+        assert _label(both, sign * amount) == between, amount
+
+
+def test_complementary_bounds_partition_every_amount_exactly_once(books, rules_path):
+    pump_only = rules.load_rules(books, rules_path(PUMP))
+    shop_only = rules.load_rules(books, rules_path(SHOP))
+    for amount in range(-5000, 5001, 7):
+        hits = [_label(pump_only, amount), _label(shop_only, amount)]
+        assert hits.count(None) == 1, amount
+        expected = "pump" if abs(amount) >= 2000 else "shop"
+        assert [h for h in hits if h] == [expected], amount
+    for amount in range(1990, 2011):
+        assert _label(pump_only + shop_only, amount) == ("pump" if amount >= 2000 else "shop")
+        assert _label(pump_only + shop_only, -amount) == _label(pump_only + shop_only, amount)
+
+
+def test_zero_amount(books, rules_path):
+    zero_min = rules.load_rules(books, rules_path({**PUMP, "min_amount": 0}))
+    assert _label(zero_min, 0) == "pump"
+    assert _label(rules.load_rules(books, rules_path(SHOP)), 0) == "shop"
+    assert _label(rules.load_rules(books, rules_path({**PUMP, "min_amount": "0.01"})), 0) is None
+
+
+def test_string_and_integer_bounds_are_equivalent(books, rules_path):
+    forms = ["20", "20.00", "20.0", "20.", "+20", " 20 ", "20,00", "20.000"]
+    for form in forms + [20]:
+        loaded = rules.load_rules(books, rules_path({**PUMP, "min_amount": form}))
+        assert loaded[0].min_amount == 20000, form
+    assert rules.load_rules(books, rules_path({**SHOP, "max_amount": ".5"}))[0].max_amount == 500
+    assert rules.load_rules(books, rules_path({**SHOP, "max_amount": "0.005"}))[0] \
+        .max_amount == 5
+
+
+def test_amount_bounds_combine_with_direction_account_and_owner(books, rules_path):
+    loaded = rules.load_rules(books, rules_path(
+        {**PUMP, "label": "refund", "direction": "in"},
+        {**PUMP, "label": "card", "account": "Card"},
+        {**PUMP, "label": "alex", "owner": "Alex"},
+        {**PUMP, "label": "other"},
+        SHOP))
+    assert _label(loaded, 2500) == "refund"
+    assert _label(loaded, -2500, account_id=2, owner_id=2) == "card"
+    assert _label(loaded, -2500, owner_id=2) == "alex"
+    assert _label(loaded, -2500) == "other"
+    assert _label(loaded, 1500) == "shop" and _label(loaded, -1500, account_id=2) == "shop"
+    assert _label(loaded, -2500, payee="Elsewhere") is None
+
+
+def test_rules_without_bounds_are_unchanged(books, rules_path):
+    loaded = rules.load_rules(books, rules_path(COFFEE))
+    assert (loaded[0].min_amount, loaded[0].max_amount) == (None, None)
+    for amount in (0, 1, -1, 10**14, -(10**14)):
+        assert _label(loaded, amount, payee="corner coffee") == "coffee"
+
+
+def test_amount_bounds_follow_each_currency_exponent(books, rules_path):
+    loaded = rules.load_rules(books, rules_path({**PUMP, "min_amount": "20.005"}))
+    assert _label(loaded, 2000) is None and _label(loaded, 2001) == "pump"     # USD cents
+    assert _label(loaded, 20, currency="JPY") is None
+    assert _label(loaded, 21, currency="JPY") == "pump"
+    assert _label(loaded, 20004, currency="KWD") is None
+    assert _label(loaded, 20005, currency="KWD") == "pump"
+
+
+def test_categorize_honours_amount_bounds(books, rules_path):
+    _txn(books, 1, "2026-01-11", "k7", -4500, payee="CORNER FUEL 12")
+    _txn(books, 1, "2026-01-12", "k8", -2000, payee="Corner Fuel")
+    _txn(books, 1, "2026-01-13", "k9", -1999, payee="corner fuel")
+    _txn(books, 2, "2026-01-14", "k10", 350, payee="Corner Fuel refund")
+    result = _categorize(books, rules_path(PUMP, SHOP))
+    assert result["rules"] == [{"label": "pump", "matched": 2},
+                               {"label": "shop", "matched": 2}]
+    state = _state(books)
+    assert state[7] == state[8] == (3, "rule", "pump")
+    assert state[9] == state[10] == (1, "rule", "shop")
+
+
+@pytest.mark.parametrize("value,match", [
+    (20.0, "not a TOML float"),
+    (True, "not bool"),
+    (False, "not bool"),
+    ([20], "not list"),
+    ("-20", "must not be negative"),
+    ("-0", "must not be negative"),
+    (" -1.00", "must not be negative"),
+    (-5, "must not be negative"),
+    ("20.0001", "4 decimal places"),
+    ("twenty", "not a plain decimal number"),
+    ("$20", "not a plain decimal number"),
+    ("1,000.00", "not a plain decimal number"),
+    ("2e3", "not a plain decimal number"),
+    ("2 0", "not a plain decimal number"),
+    ("", "amount is empty"),
+    ("   ", "amount is empty"),
+    ("1000000000000", "implausibly large"),
+    (10**12, "implausibly large"),
+    (2**63 - 1, "implausibly large"),
+    ("9" * 41, "too long"),
+])
+def test_amount_bound_refusals(books, rules_path, value, match):
+    for key in ("min_amount", "max_amount"):
+        path = rules_path(COFFEE, {**SHOP, key: value} if key == "max_amount"
+                          else {**PUMP, key: value})
+        with pytest.raises(rules.RulesError) as info:
+            rules.load_rules(books, path)
+        message = str(info.value)
+        assert "rule 2 (" in message and f"'{key}'" in message and match in message, message
+        assert str(path) in message
+
+
+def test_amount_bound_refusals_for_tables_dates_and_order(books, rules_path):
+    head = _toml(COFFEE) + "[[rule]]\nlabel = 'x'\nmatch = 'y'\ncategory = 'Food'\n"
+    for value, match in (("{ a = 1 }", "not dict"), ("2026-01-01", "not date")):
+        with pytest.raises(rules.RulesError, match=match) as info:
+            rules.load_rules(books, rules_path(text=head + f"min_amount = {value}\n"))
+        assert "rule 2 ('x'): 'min_amount'" in str(info.value)
+    for lo, hi in (("20", "20.00"), ("30", 20)):
+        with pytest.raises(rules.RulesError, match="rule 1 \\('pump'\\): 'min_amount' must be "
+                                                   "less than 'max_amount'"):
+            rules.load_rules(books, rules_path({**PUMP, "min_amount": lo, "max_amount": hi}))
+    for extra in ({"max_amount": 0}, {"max_amount": "0.000"}, {"min_amount": 0, "max_amount": "0"}):
+        with pytest.raises(rules.RulesError, match="rule 1 \\('pump'\\): 'max_amount' must be "
+                                                   "greater than 0"):
+            rules.load_rules(books, rules_path({**PUMP, **extra}))
+    loaded = rules.load_rules(books, rules_path({**PUMP, "min_amount": "19.99",
+                                                 "max_amount": 20}))
+    assert (loaded[0].min_amount, loaded[0].max_amount) == (19990, 20000)
+
+
+@pytest.mark.parametrize("value", [ESC + "20", "2\u202e0", "20\u200b", HOSTILE, "20" + ESC])
+def test_amount_bound_hostile_text_is_never_echoed(pf, rules_path, value):
+    path = rules_path(COFFEE, {**PUMP, "max_amount": value})
+    with pytest.raises(rules.RulesError) as info:
+        conn = db.connect(pf.db_path)
+        try:
+            rules.load_rules(conn, path)
+        finally:
+            conn.close()
+    assert_clean(str(info.value))
+    assert "rule 2 ('pump'): 'max_amount'" in str(info.value)
+    rc, out, err = pf("--rules-file", path, "categorize")
+    assert rc == 1 and out == "" and err.count("\n") == 1 and "'max_amount'" in err
+    assert_clean(err)
+
+
+def test_import_honours_amount_bounds(pf, rules_path, write_ofx):
+    stmt = write_ofx("fuel.ofx", build_ofx([
+        txn("F1", amt="-45.00", name="CORNER FUEL 12"),
+        txn("F2", amt="-20.00", name="Corner Fuel", dt="20260106"),
+        txn("F3", amt="-19.99", name="Corner Fuel", dt="20260107"),
+        txn("F4", amt="3.50", name="Corner Fuel refund", dt="20260108"),
+    ]))
+    rc, out, err = pf("--rules-file", rules_path(PUMP, SHOP), "import", stmt, "--account",
+                      "Checking", "--json")
+    result = json.loads(out)
+    assert rc == 0 and result["categorized"] == 4, err
+    rows = json.loads(pf("txn", "list", "--json")[1])
+    got = {r["amount_minor"]: r["category_rule"] for r in rows if r["import_batch_id"] == 1}
+    assert got == {-4500: "pump", -2000: "pump", -1999: "shop", 350: "shop"}

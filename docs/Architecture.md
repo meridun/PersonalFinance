@@ -220,12 +220,32 @@ stay out of the primary user's income and spending.
   exactly as written: leading and trailing spaces are significant (`"merchant1 "` does not
   match `merchant10`), and it may not be blank. Category paths, unlike `match`, are
   case-sensitive (`Food:Coffee` is not `food:coffee`), as are account and owner names.
+- **Amount bounds.** Optional `min_amount` and `max_amount` test the transaction's absolute
+  amount: the rule matches only when `abs(amount) >= min_amount` (inclusive) and
+  `abs(amount) < max_amount` (exclusive), so two rules sharing a boundary (`max_amount = "20.00"`
+  on one, `min_amount = "20.00"` on the other) never overlap and leave no gap. The sign is
+  ignored; `direction` is what tells purchases from refunds, and the two combine. An amount of
+  0 matches `min_amount = 0` or a rule with only `max_amount`. Bounds are major units written
+  as a TOML integer (`20`) or a TOML string parsed exactly by the money parser
+  (`money.parse_scaled`, the core of `parse_amount`): an optional leading `+`, ASCII digits,
+  at most one `.` or `,` separator with at most 3 digits after it (`.50` and `12.` are
+  accepted), surrounding whitespace ignored. Refused: TOML floats (`20.0`, inexact), booleans,
+  arrays, tables, dates, negative values (in a string any leading `-`, including `"-0"`),
+  empty or non-numeric text, and in a string thousands separators, exponents, currency
+  symbols, inner whitespace and more than 3 decimal places; also values of 10**12 or more,
+  `max_amount` of 0 (nothing could match) and `min_amount >= max_amount`. A TOML integer may
+  use any TOML integer notation (`1_000`, `0x14`); the TOML integer `-0` is 0. Bounds are converted once at load
+  time to integer thousandths of a major unit (3 is the largest currency exponent in
+  `money.CURRENCY_EXPONENTS`); each transaction's `amount_minor` is scaled from its own
+  currency's exponent (2 unless listed there, as on import), so the comparison is exact
+  integer arithmetic for every currency.
 - **First match wins.** Rules are tried in file order; the first one whose filters and match
   fit assigns the category.
 - **Validated whole, before anything is applied**: a regular file (devices, pipes and
   directories are refused without being opened), UTF-8 (a leading BOM is accepted), TOML
   syntax (including nesting too deep to parse), unknown keys, missing, empty, duplicate or
-  non-string fields, unknown category, account or owner, and a bad direction.
+  non-string fields, unknown category, account or owner, a bad direction, and bad amount
+  bounds.
   Errors name the rule by position and label and never echo unsanitised text; nothing is
   written.
 - **Rule-assigned categories are derived; manual ones are never overwritten.** `pf categorize
