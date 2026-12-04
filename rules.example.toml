@@ -11,8 +11,8 @@
 # is checked before anything is applied, and an invalid file changes nothing.
 #
 # Every category, account and owner a rule names must already exist. For this example that
-# is the categories Food, Food:Coffee, Food:Groceries, Income and Income:Salary, the account
-# "Everyday checking" and the owner "Alex":
+# is the categories Food, Food:Coffee, Food:Groceries, Income, Income:Salary, Transport and
+# Transport:Fuel, the account "Everyday checking" and the owner "Alex":
 #
 #   pf owner add --name "Alex"
 #   pf account add --name "Everyday checking" --type checking
@@ -21,6 +21,8 @@
 #   pf category add --name "Groceries" --parent "Food"
 #   pf category add --name "Income" --kind income
 #   pf category add --name "Salary" --parent "Income"
+#   pf category add --name "Transport" --kind expense
+#   pf category add --name "Fuel" --parent "Transport"
 #
 # `pf categorize --dry-run` shows what the rules would do; `pf categorize` applies them.
 # Categories set by hand (`pf txn set-category`) are never changed by rules. Categories set by
@@ -45,3 +47,19 @@ category = "Income:Salary"
 account = "Everyday checking"     # optional: only this account
 owner = "Alex"                    # optional: only transactions whose owner is Alex
 direction = "in"
+
+# One merchant split by amount: pump purchases are larger than in-store ones. The bounds test
+# the absolute amount (sign ignored; use `direction` for purchases versus refunds). min_amount
+# is inclusive and max_amount exclusive, so these two rules sharing 20.00 never overlap and
+# leave no gap. Write bounds as a string ("20.00") or an integer (20), never as 20.0.
+[[rule]]
+label = "corner fuel pump"
+match = "corner fuel"
+category = "Transport:Fuel"
+min_amount = "20.00"              # optional: only when the absolute amount is >= 20.00
+
+[[rule]]
+label = "corner fuel shop"
+match = "corner fuel"
+category = "Food"
+max_amount = "20.00"              # optional: only when the absolute amount is < 20.00

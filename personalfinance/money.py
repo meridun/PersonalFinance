@@ -59,7 +59,13 @@ def parse_amount(text: str, currency: str) -> int:
     Surrounding whitespace is ignored; everything else must match the strict shape in the
     module docstring. Raises :class:`MoneyError` (a ``ValueError``) otherwise.
     """
-    exp = exponent(currency)
+    return parse_scaled(text, exponent(currency), currency)
+
+
+def parse_scaled(text: str, exp: int, unit: str) -> int:
+    """``text`` as an exact integer number of ``10**-exp`` units, with the same strict shape,
+    no-rounding rule and magnitude bound as :func:`parse_amount`; ``unit`` names the scale in
+    error messages (a currency code there)."""
     if not isinstance(text, str):
         raise MoneyError(f"amount must be text, got {type(text).__name__}")
     stripped = text.strip()
@@ -79,13 +85,13 @@ def parse_amount(text: str, currency: str) -> int:
     frac = frac or ""
     if len(frac) > exp:
         raise MoneyError(
-            f"amount {stripped!r} has {len(frac)} decimal places but {currency} has {exp} - "
+            f"amount {stripped!r} has {len(frac)} decimal places but {unit} has {exp} - "
             "refusing to round"
         )
     value = Decimal(f"{sign}{whole}.{frac or '0'}").scaleb(exp, context=_EXACT)
     minor = int(value)
     if value != minor:  # unreachable given the digit check above; kept as a hard guard
-        raise MoneyError(f"amount {stripped!r} is not a whole number of {currency} minor units")
+        raise MoneyError(f"amount {stripped!r} is not a whole number of {unit} minor units")
     if abs(minor) >= MAX_ABS_MINOR:
         raise MoneyError(f"amount {stripped!r} is implausibly large")
     return minor
