@@ -11,6 +11,8 @@ env var > ``[paths].inbox_dir``, resolved the same way.
 Playbooks (the owner's private per-institution retrieval notes, outside this repository):
 ``--playbooks-dir`` flag > ``PF_PLAYBOOKS_DIR`` env var > ``[paths].playbooks_dir``, resolved
 the same way.
+Rules file (the owner's private categorization rules, outside this repository): ``--rules-file``
+flag > ``PF_RULES_FILE`` env var > ``[paths].rules_file``, resolved the same way.
 """
 
 from __future__ import annotations
@@ -41,6 +43,10 @@ class NoInboxDir(ConfigError):
 
 class NoPlaybooksDir(ConfigError):
     """Nothing configured a playbooks directory. Each front door words its own hint."""
+
+
+class NoRulesFile(ConfigError):
+    """Nothing configured a rules file. Each front door words its own hint."""
 
 
 def resolve_config_path(config_arg: str | None = None) -> tuple[Path, bool]:
@@ -88,7 +94,7 @@ def resolve_db_path(db_arg: str | None = None, config_arg: str | None = None) ->
 
 def _resolve_dir(arg: str | None, env_var: str, key: str, missing: type[ConfigError],
                  what: str, config_arg: str | None) -> Path:
-    """A directory setting: flag > env var > ``[paths].<key>`` (relative to the config dir)."""
+    """A path setting: flag > env var > ``[paths].<key>`` (relative to the config dir)."""
     if arg:
         return Path(arg)
     env_dir = os.environ.get(env_var)
@@ -128,15 +134,21 @@ def resolve_playbooks_dir(playbooks_arg: str | None = None,
                         "playbooks directory", config_arg)
 
 
+def resolve_rules_file(rules_arg: str | None = None, config_arg: str | None = None) -> Path:
+    """The private categorization rules file: flag > ``PF_RULES_FILE`` > ``[paths].rules_file``."""
+    return _resolve_dir(rules_arg, "PF_RULES_FILE", "rules_file", NoRulesFile, "rules file",
+                        config_arg)
+
+
 def resolve_paths(db_arg: str | None = None, backup_arg: str | None = None,
                   inbox_arg: str | None = None, playbooks_arg: str | None = None,
-                  config_arg: str | None = None) -> dict[str, dict]:
+                  config_arg: str | None = None, rules_arg: str | None = None) -> dict[str, dict]:
     """Where everything lives, for ``pf paths`` and the MCP ``paths`` tool.
 
     ``{name: {"path": <absolute path or None when not configured>, "exists": bool}}`` for
-    ``db``, ``inbox_dir``, ``backup_dir`` and ``playbooks_dir``. Opens no database and reads
-    nothing but the config file; the key file is deliberately not listed. A malformed config
-    raises :class:`ConfigError`.
+    ``db``, ``inbox_dir``, ``backup_dir``, ``playbooks_dir`` and ``rules_file``. Opens no
+    database and reads nothing but the config file; the key file is deliberately not listed. A
+    malformed config raises :class:`ConfigError`.
     """
     resolvers = (
         ("db", NoDatabasePath, lambda: resolve_db_path(db_arg, config_arg)),
@@ -144,6 +156,7 @@ def resolve_paths(db_arg: str | None = None, backup_arg: str | None = None,
         ("backup_dir", NoBackupDir, lambda: resolve_backup_dir(backup_arg, config_arg)),
         ("playbooks_dir", NoPlaybooksDir,
          lambda: resolve_playbooks_dir(playbooks_arg, config_arg)),
+        ("rules_file", NoRulesFile, lambda: resolve_rules_file(rules_arg, config_arg)),
     )
     report = {}
     for name, missing, resolve in resolvers:

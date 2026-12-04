@@ -1,20 +1,22 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
-``txn_list``, ``import_batch_list``, ``paths`` (no database needed). One write tool:
-``import_file``. Migrate, backup, restore, account add / set-owner / unset-owner-change, txn
-set-owner, owner add / rename and ``--rebind-account`` stay CLI-only.
+``category_list``, ``txn_list``, ``import_batch_list``, ``paths`` (no database needed). Write
+tools: ``import_file``, ``categorize`` and ``txn_set_category``. Migrate, backup, restore,
+account add / set-owner / unset-owner-change, txn set-owner, owner add / rename, category add /
+rename and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
 * **Read tools are read-only, for real.** They open the database through
   :func:`db.open_existing` (URI ``mode=ro``) after the same gate the CLI applies, so a read
   never creates, converts or writes to a database.
-* **The write tool is confined.** ``import_file`` only reads a regular file that resolves
+* **The write tools are confined.** ``import_file`` only reads a regular file that resolves
   (symlinks and ``..`` resolved) to a path inside the configured inbox directory, opens the
   database read-write only after the same "exists and fully migrated" gate, never rebinds an
   account, and snapshots after an import that inserted rows, as ``pf import`` does (warnings
-  are returned in the payload).
+  are returned in the payload). ``categorize`` only reads the configured rules file;
+  ``txn_set_category`` takes at most 500 ids and is all or nothing.
 * **The ``mcp`` SDK is optional** (``pip install personalfinance[mcp]``). The tool functions
   take a caller-managed connection and import nothing from ``mcp``, so most tests run without
   it; only :func:`build_server` / :func:`main` import it, lazily.
@@ -28,20 +30,34 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+try:  # pydantic arrives with the optional `mcp` extra; strict types stop FastMCP's coercion
+    from pydantic import StrictBool, StrictInt, StrictStr
+except ModuleNotFoundError:  # pragma: no cover - only the tool functions are usable then
+    StrictBool, StrictInt, StrictStr = bool, int, str
+
 from . import __version__, config, db, importer
 from . import accounts as _accounts
+from . import categories as _categories
 from . import ledger as _ledger
+from . import rules as _rules
 
 READ_ONLY_TOOLS = (
-    "status", "owner_list", "account_list", "account_owner_history", "txn_list",
-    "import_batch_list", "paths",
+    "status", "owner_list", "account_list", "account_owner_history", "category_list",
+    "txn_list", "import_batch_list", "paths",
 )
-WRITE_TOOLS = ("import_file",)
+WRITE_TOOLS = ("import_file", "categorize", "txn_set_category")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
 class ToolError(RuntimeError):
     """An expected, friendly tool failure (no database, not migrated, bad config, ...)."""
+
+
+def _flag(value: Any, name: str) -> bool:
+    """A real boolean, never a truthy string or number."""
+    if not isinstance(value, bool):
+        raise ToolError(f"{name} must be true or false")
+    return value
 
 
 def _db_path() -> Path:
@@ -97,6 +113,14 @@ def account_owner_history(conn: sqlite3.Connection, account: str) -> list[dict[s
         raise ToolError(str(exc)) from exc
 
 
+def category_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """[read] Categories in tree order. Mirrors ``pf category list --json``."""
+    try:
+        return _categories.list_categories(conn)
+    except db.DbError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def txn_list(
     conn: sqlite3.Connection,
     account: str | None = None,
@@ -105,12 +129,16 @@ def txn_list(
     limit: int = 100,
     offset: int = 0,
     owner: str | None = None,
+    uncategorized: bool = False,
+    category: str | None = None,
+    include_children: bool = False,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
         return _ledger.list_transactions(
             conn, account=account, owner=owner, since=since, until=until, limit=limit,
-            offset=offset,
+            offset=offset, uncategorized=_flag(uncategorized, "uncategorized"),
+            category=category, include_children=_flag(include_children, "include_children"),
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -125,7 +153,8 @@ def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def paths() -> dict[str, Any]:
-    """[read] Where the database, inbox, backups and playbooks are. Mirrors ``pf paths --json``.
+    """[read] Where the database, inbox, backups, playbooks and rules file are. Mirrors
+    ``pf paths --json``.
 
     Needs no database (works before ``pf migrate``) and never lists the key file.
     """
@@ -183,20 +212,69 @@ def import_file(file: str, account: str, dry_run: bool = False) -> dict[str, Any
     except config.ConfigError as exc:
         raise ToolError(str(exc)) from exc
     path = inbox_file(file, inbox_dir)
+    rules_file = _rules_file(required=False)
     db_path = _db_path()
     conn = _connect(readonly=False)
     try:
         result = importer.import_ofx(conn, path, account=account,
                                      key_path=importer.key_path_for(db_path),
-                                     dry_run=bool(dry_run))
+                                     dry_run=bool(dry_run), rules_file=rules_file)
     except (ValueError, OSError, db.DbError, sqlite3.Error) as exc:
         raise ToolError(str(exc)) from exc
     finally:
         conn.close()
-    result["snapshot"], result["warnings"] = None, []
+    result["snapshot"] = None
     if result["status"] == "imported" and result["counts"]["new"] > 0:
-        result["snapshot"], result["warnings"] = importer.snapshot_after_import(db_path)
+        result["snapshot"], warnings = importer.snapshot_after_import(db_path)
+        result["warnings"].extend(warnings)
     return result
+
+
+_RULES_HINT = ("set PF_RULES_FILE, or [paths].rules_file in the config.toml (see "
+               "config.example.toml and rules.example.toml)")
+
+
+def _rules_file(*, required: bool) -> Path | None:
+    try:
+        return config.resolve_rules_file()
+    except config.NoRulesFile as exc:
+        if required:
+            raise ToolError(f"{exc} - {_RULES_HINT}") from exc
+        return None
+    except config.ConfigError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def categorize(dry_run: bool = False, account: str | None = None, since: str | None = None,
+               until: str | None = None) -> dict[str, Any]:
+    """[write] Apply the owner's rules file. Mirrors ``pf categorize --json``.
+
+    Reads the rules file, never edits it; manual categories are never changed.
+    """
+    dry_run = _flag(dry_run, "dry_run")
+    rules_file = _rules_file(required=True)
+    conn = _connect(readonly=False)
+    try:
+        return _rules.categorize(conn, rules_file=rules_file, dry_run=dry_run,
+                                 account=account, since=since, until=until)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
+def txn_set_category(txn_ids: list[int], category: str | None = None) -> list[dict[str, Any]]:
+    """[write] Set (manual) or clear (None) the category of up to 500 transactions, all or
+    nothing. Mirrors ``pf txn set-category``."""
+    if category is not None and not isinstance(category, str):
+        raise ToolError("category must be a category path (a string) or null")
+    conn = _connect(readonly=False)
+    try:
+        return _ledger.set_txn_category(conn, txn_ids=txn_ids, category=category)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
 
 
 def build_server():
@@ -243,6 +321,12 @@ def build_server():
         date belongs to the new owner."""
         return _run(lambda conn: account_owner_history(conn, account))
 
+    @server.tool(name="category_list", annotations=ro)
+    def category_list_tool() -> list[dict]:
+        """Categories in tree order: path (levels separated by ':'), kind, parent path and
+        the number of transactions assigned directly. Only the owner adds categories."""
+        return _run(category_list)
+
     @server.tool(name="txn_list", annotations=ro)
     def txn_list_tool(
         account: str | None = None,
@@ -251,11 +335,17 @@ def build_server():
         limit: int = 100,
         offset: int = 0,
         owner: str | None = None,
+        uncategorized: StrictBool = False,
+        category: str | None = None,
+        include_children: StrictBool = False,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
         Each row names its account and its owner (the account's owner on the posting date,
-        unless owner_overridden is true); filter by either."""
-        return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner))
+        unless owner_overridden is true), and its category path with category_source
+        (manual, rule or null) and category_rule. Filter by account, owner, dates,
+        uncategorized, or a category path (include_children for its subcategories)."""
+        return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
+                                          uncategorized, category, include_children))
 
     @server.tool(name="import_batch_list", annotations=ro)
     def import_batch_list_tool() -> list[dict]:
@@ -264,8 +354,9 @@ def build_server():
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:
-        """Resolved locations of the database, inbox, backup and playbooks directories, each
-        with whether it exists (path null when not configured). Opens no database."""
+        """Resolved locations of the database, inbox, backup and playbooks directories and
+        the rules file, each with whether it exists (path null when not configured). Opens
+        no database."""
         return paths()
 
     @server.tool(name="import_file", annotations={"readOnlyHint": False,
@@ -278,6 +369,26 @@ def build_server():
         never resolved; report them to the owner verbatim.
         """
         return import_file(file, account, dry_run)
+
+    @server.tool(name="categorize", annotations={"readOnlyHint": False,
+                                                 "destructiveHint": False,
+                                                 "idempotentHint": True})
+    def categorize_tool(dry_run: StrictBool = False, account: str | None = None,
+                        since: str | None = None, until: str | None = None) -> dict:
+        """Apply the owner's private rules file (first matching rule wins) to uncategorized
+        and rule-assigned transactions; manual categories are never changed. Run with
+        dry_run=true first and show the owner the counts."""
+        return categorize(dry_run, account, since, until)
+
+    @server.tool(name="txn_set_category", annotations={"readOnlyHint": False,
+                                                       "destructiveHint": True,
+                                                       "idempotentHint": False})
+    def txn_set_category_tool(txn_ids: list[StrictInt],
+                              category: StrictStr | None = None) -> list[dict]:
+        """Set the category (an existing path) of up to 500 transactions as a manual choice,
+        or clear it with category=null; all or nothing. Only for assignments the owner
+        approved."""
+        return txn_set_category(txn_ids, category)
 
     return server
 

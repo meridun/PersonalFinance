@@ -25,16 +25,19 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `owner_list` | read | owners (whose money an account holds), with account counts and the default (`pf owner list`) |
 | `account_list` | read | all accounts with their current owner, optionally one owner's (`pf account list`) |
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
-| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), newest first, filter by account, owner and dates; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
+| `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`) and category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), newest first, filter by account, owner, dates, `uncategorized`, or `category` (plus `include_children`); filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
-| `paths` | read | where the database, inbox, backup and playbooks directories are, and whether each exists; needs no database (`pf paths`) |
-| `import_file` | write | import one OFX/QFX file from the inbox directory into a named account (`pf import`) |
+| `paths` | read | where the database, inbox, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
+| `import_file` | write | import one OFX/QFX file from the inbox directory into a named account; categorizes the new rows when a rules file is configured (`pf import`) |
+| `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
+| `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
-`pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`, and
-`pf import --rebind-account`. If a task needs one of them, stop and ask
-the owner to run it.
+`pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
+`pf category add`, `pf category rename`, and `pf import --rebind-account`. If a task needs one
+of them, stop and ask the owner to run it.
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
@@ -61,6 +64,26 @@ not by its account's current owner.
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
 the owner. An import that adds rows takes a snapshot automatically when a backup directory is
 configured; pass any `warnings` from the result on to the owner.
+
+## Categorizing
+
+Categories are addressed by path (`Food:Groceries`). Rules live in the owner's private rules
+file (`[paths].rules_file` / `PF_RULES_FILE`; see `paths`), never in this repository; the first
+matching rule wins. Rule-assigned categories are re-derived on every run; manual ones are never
+changed by rules.
+
+1. Run `categorize(dry_run=true)` (optionally by account and dates) and show the owner the
+   counts (assigned, changed, cleared, unchanged, manual skipped, uncategorized remaining) and
+   the per-rule matches. Run `categorize()` only after the owner agrees.
+2. List what is left with `txn_list(uncategorized=true)`.
+3. Propose categories to the owner and call `txn_set_category` only for the assignments the
+   owner approved.
+4. Propose new rules as text for the owner to add to their rules file. Edit that file only when
+   the owner tells you to; the MCP tools never edit it.
+5. Never invent categories: use paths from `category_list`, and if one is missing ask the
+   owner to run `pf category add`.
+6. Never put the owner's real rules or categories in this repository, an issue, a pull request
+   or a commit message.
 
 ## Money and signs
 

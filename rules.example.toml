@@ -1,0 +1,47 @@
+# PersonalFinance categorization rules - an EXAMPLE with invented content.
+#
+# Your real rules file lives OUTSIDE this repository (typically in your private data
+# repository) and is never committed here. Point the engine at it with --rules-file,
+# PF_RULES_FILE or [paths].rules_file in config.toml; `pf paths` shows where it resolves.
+#
+# Rules are tried in file order and the FIRST matching rule wins, so put specific rules above
+# general ones. `match` is a case-insensitive substring of the transaction's payee or
+# description, used exactly as written: leading and trailing spaces are part of it
+# ("merchant1 " does not match "merchant10"). Category paths are case-sensitive. The whole file
+# is checked before anything is applied, and an invalid file changes nothing.
+#
+# Every category, account and owner a rule names must already exist. For this example that
+# is the categories Food, Food:Coffee, Food:Groceries, Income and Income:Salary, the account
+# "Everyday checking" and the owner "Alex":
+#
+#   pf owner add --name "Alex"
+#   pf account add --name "Everyday checking" --type checking
+#   pf category add --name "Food" --kind expense
+#   pf category add --name "Coffee" --parent "Food"
+#   pf category add --name "Groceries" --parent "Food"
+#   pf category add --name "Income" --kind income
+#   pf category add --name "Salary" --parent "Income"
+#
+# `pf categorize --dry-run` shows what the rules would do; `pf categorize` applies them.
+# Categories set by hand (`pf txn set-category`) are never changed by rules. Categories set by
+# rules are re-derived on every run: changed when another rule now wins, cleared when none
+# matches any more.
+
+[[rule]]
+label = "coffee"                  # required, unique in this file; shown as the provenance
+match = "corner coffee"           # required
+category = "Food:Coffee"          # required: an existing category path (levels split by ':')
+
+[[rule]]
+label = "groceries"
+match = "example market"
+category = "Food:Groceries"
+direction = "out"                 # optional: "out" (amount < 0) or "in" (amount > 0)
+
+[[rule]]
+label = "alex payroll"
+match = "acme widgets payroll"
+category = "Income:Salary"
+account = "Everyday checking"     # optional: only this account
+owner = "Alex"                    # optional: only transactions whose owner is Alex
+direction = "in"

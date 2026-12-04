@@ -15,6 +15,9 @@ re-inventing the logic on every request.
 
 - **One ledger for every account** — checking, savings, credit card, investment, retirement,
   loan, cash — with institutions and hierarchical income/expense/transfer categories.
+- **Categories and rules** — hierarchical categories addressed by path (`Food:Groceries`),
+  assigned by hand or by substring rules from the owner's private rules file (first match
+  wins; outside this repo, see `rules.example.toml`); hand-set categories are never overwritten.
 - **Owners** — every account belongs to one owner (default `Primary`) at a time, and can change
   hands on a date (earlier transactions stay with the earlier owner), so money held for someone
   else is tracked separately and listings can be filtered by owner.
@@ -45,15 +48,15 @@ app follow [AGENTS.md](AGENTS.md).
 
 ## Status
 
-**Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`),
-config resolution, CLI `pf migrate`, `pf status`, `pf owner add|list|rename`,
-`pf account add|list|set-owner|owner-history|unset-owner-change`, `pf backup`, `pf restore`,
-`pf import` (OFX/QFX), `pf paths`, `pf txn list|set-owner`, `pf batch list`; MCP read tools
-`status`, `owner_list`, `account_list`, `account_owner_history`, `txn_list`,
-`import_batch_list`, `paths`
-and one write tool, `import_file`
-(inbox-confined); the `pf-fetch-records` agent skill for owner-directed statement downloads;
-pytest suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
+**Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
+`004_category_source`), config resolution, CLI `pf migrate`, `pf status`,
+`pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
+`pf category add|list|rename`, `pf categorize`, `pf backup`, `pf restore`, `pf import`
+(OFX/QFX), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`; MCP read tools
+`status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
+`import_batch_list`, `paths` and write tools `import_file` (inbox-confined), `categorize` and
+`txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
+pytest suite, CI. Not built yet: CSV import, budgeting, reports, an undo verb, and all
 sibling-app integration code.
 
 ```
@@ -88,6 +91,15 @@ set PF_PLAYBOOKS_DIR=C:\personalfinance-private\playbooks
 pf paths
 pf txn list --account "Everyday checking" --since 2026-01-01
 pf batch list
+# categories (paths use ':'); a child inherits its parent's kind
+pf category add --name "Food" --kind expense
+pf category add --name "Coffee" --parent "Food"
+# or set [paths].rules_file; your private rules (format: rules.example.toml), outside the repo
+set PF_RULES_FILE=C:\personalfinance-private\rules.toml
+pf categorize --dry-run
+pf categorize
+pf txn list --uncategorized
+pf txn set-category --txn 12 --txn 15 --category "Food:Coffee"
 ```
 
 `pf migrate` snapshots an existing database before applying pending migrations (and refuses

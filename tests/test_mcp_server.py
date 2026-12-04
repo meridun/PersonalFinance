@@ -22,10 +22,11 @@ def test_tools_mirror_engine(conn):
 
 def test_tool_names():
     assert set(mcp_server.READ_ONLY_TOOLS) == {
-        "status", "owner_list", "account_list", "account_owner_history", "txn_list",
-        "import_batch_list", "paths"}
-    assert mcp_server.WRITE_TOOLS == ("import_file",)
-    assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {"import_file"}
+        "status", "owner_list", "account_list", "account_owner_history", "category_list",
+        "txn_list", "import_batch_list", "paths"}
+    assert mcp_server.WRITE_TOOLS == ("import_file", "categorize", "txn_set_category")
+    assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {
+        "import_file", "categorize", "txn_set_category"}
 
 
 def test_connect_refuses_missing_db(tmp_path, monkeypatch):
@@ -268,7 +269,8 @@ def test_paths_needs_no_database(tmp_path, monkeypatch):
     got = mcp_server.paths()
     assert got["db"] == {"path": str(missing), "exists": False}
     assert got["playbooks_dir"] == {"path": str(tmp_path), "exists": True}
-    assert got["inbox_dir"] == got["backup_dir"] == {"path": None, "exists": False}
+    assert got["inbox_dir"] == got["backup_dir"] == got["rules_file"] == {
+        "path": None, "exists": False}
     assert not missing.exists()
 
 
@@ -277,7 +279,7 @@ def test_paths_never_lists_the_key_or_database_contents(live):
     mcp_server.import_file("jan.ofx", "Checking")
     key = (db_path.parent / "personalfinance.key").read_text("ascii").strip()
     got = mcp_server.paths()
-    assert set(got) == {"db", "inbox_dir", "backup_dir", "playbooks_dir"}
+    assert set(got) == {"db", "inbox_dir", "backup_dir", "playbooks_dir", "rules_file"}
     assert got["inbox_dir"] == {"path": str(inbox), "exists": True}
     text = repr(got)
     assert key not in text and ".key" not in text and "Checking" not in text

@@ -1,12 +1,15 @@
 """`pf` / `personalfinance` command-line entry point.
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
-unset-owner-change, backup, restore, import, paths, txn list|set-owner, batch list.
+unset-owner-change, category add|list|rename, categorize, backup, restore, import, paths,
+txn list|set-owner|set-category, batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
 config.toml [paths].inbox_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
-PF_PLAYBOOKS_DIR env var > config.toml [paths].playbooks_dir. Config path: --config flag >
+PF_PLAYBOOKS_DIR env var > config.toml [paths].playbooks_dir. Rules file (private
+categorization rules): --rules-file flag > PF_RULES_FILE env var > config.toml
+[paths].rules_file. Config path: --config flag >
 PF_CONFIG env var > ./config.toml (see :mod:`personalfinance.config`). `paths` reports these
 locations without opening the database.
 
@@ -17,7 +20,9 @@ replaces a database file wholesale (moving the old one aside) and never migrates
 only reads the database (see :mod:`personalfinance.backup`). `import` adds ledger rows from one
 statement file in a single transaction (see :mod:`personalfinance.importer`) and, when it
 inserted any, snapshots the database; a missing backup directory or a failed snapshot is a
-``warning:`` line, not an error, because the import is already committed.
+``warning:`` line, not an error, because the import is already committed. With a rules file
+configured, `import` categorizes the new rows; a missing or invalid rules file is a
+``warning:`` and the rows stay uncategorized. `categorize` re-applies the rules file.
 """
 
 from __future__ import annotations
@@ -29,7 +34,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, accounts, backup, config, db, importer, ledger, money
+from . import __version__, accounts, backup, categories, config, db, importer, ledger, money
+from . import rules
 from .text import sanitize_text
 
 
@@ -317,14 +323,31 @@ def _import_path(args: argparse.Namespace) -> Path:
         ) from exc
 
 
+_RULES_FILE_HINT = (
+    "pass --rules-file, set PF_RULES_FILE, or set [paths].rules_file in config.toml "
+    "(--config / PF_CONFIG; see config.example.toml and rules.example.toml)"
+)
+
+
+def _rules_file(args: argparse.Namespace, *, required: bool) -> Path | None:
+    """The configured rules file; None when there is none, unless ``required``."""
+    try:
+        return config.resolve_rules_file(args.rules_file, args.config)
+    except config.NoRulesFile as exc:
+        if required:
+            raise CliError(f"{exc} - {_RULES_FILE_HINT}") from exc
+        return None
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
     file_path = _import_path(args)
+    rules_file = _rules_file(args, required=False)
     conn = db.open_existing(db_path, readonly=False)
     try:
         result = importer.import_ofx(
             conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
-            dry_run=args.dry_run, rebind_account=args.rebind_account,
+            dry_run=args.dry_run, rebind_account=args.rebind_account, rules_file=rules_file,
         )
     finally:
         conn.close()
@@ -333,8 +356,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
         result["snapshot"], warnings = importer.snapshot_after_import(
             db_path, backup_arg=args.backup_dir, config_arg=args.config
         )
-        for warning in warnings:
-            _warn(warning)
+        result["warnings"].extend(warnings)
+    for warning in result["warnings"]:
+        _warn(warning)
     if result["account_matches"] is False:
         where = ", ".join(repr(name) for name in result["batch_accounts"])
         _warn(f"you asked for account {result['account']!r}, but this file was already "
@@ -365,6 +389,7 @@ def _print_import(result: dict) -> None:
     counts = result["counts"]
     print(f"  new {counts['new']}, duplicate {counts['duplicate']}, "
           f"conflict {counts['conflict']}")
+    print(f"  categorized {result['categorized']}")
     currency = result["currency"]
     for c in result["conflicts"]:
         old, new = c["existing"], c["incoming"]
@@ -389,7 +414,8 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
     try:
         rows = ledger.list_transactions(
             conn, account=args.account, owner=args.owner, since=args.since, until=args.until,
-            limit=args.limit, offset=args.offset,
+            limit=args.limit, offset=args.offset, uncategorized=args.uncategorized,
+            category=args.category, include_children=args.include_children,
         )
     finally:
         conn.close()
@@ -402,7 +428,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
     for t in rows:
         amount = money.format_minor(t["amount_minor"], t["currency"])
         text = " - ".join(x for x in (t["payee"], t["description"]) if x)
-        category = f"  [{t['category']}]" if t["category"] else ""
+        category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
         print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
               f"{t['account']}  {text}{category}")
     return 0
@@ -420,6 +446,86 @@ def _cmd_txn_set_owner(args: argparse.Namespace) -> int:
               f"{sanitize_text(t['owner'] or '')} (from the account's owner history)")
     else:
         print(f"txn #{t['txn_id']}: owner {sanitize_text(t['owner'])} (override)")
+    return 0
+
+
+def _cmd_txn_set_category(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        rows = ledger.set_txn_category(conn, txn_ids=args.txn,
+                                       category=None if args.clear else args.category)
+    finally:
+        conn.close()
+    for t in rows:
+        if args.clear:
+            print(f"txn #{t['txn_id']}: category cleared (rules may assign one again)")
+        else:
+            print(f"txn #{t['txn_id']}: category {sanitize_text(t['category'])} (manual)")
+    return 0
+
+
+def _print_category(c: dict) -> None:
+    print(f"#{c['category_id']}  {sanitize_text(c['path'])}  {c['kind']}  "
+          f"{c['txn_count']} txn(s)")
+
+
+def _cmd_category_add(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        c = categories.add_category(conn, name=args.name, kind=args.kind, parent=args.parent)
+    finally:
+        conn.close()
+    print(f"added category #{c['category_id']}: {sanitize_text(c['path'])} ({c['kind']})")
+    return 0
+
+
+def _cmd_category_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = categories.list_categories(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no categories yet - `pf category add --name <name> --kind <kind>`")
+        return 0
+    for c in rows:
+        _print_category(c)
+    return 0
+
+
+def _cmd_category_rename(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        c = categories.rename_category(conn, category=args.category, to=args.to)
+    finally:
+        conn.close()
+    print(f"renamed category #{c['category_id']} to {sanitize_text(c['path'])}")
+    return 0
+
+
+def _cmd_categorize(args: argparse.Namespace) -> int:
+    rules_file = _rules_file(args, required=True)
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = rules.categorize(conn, rules_file=rules_file, dry_run=args.dry_run,
+                                  account=args.account, since=args.since, until=args.until)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    where = sanitize_text(result["rules_file"])
+    if result["status"] == "dry_run":
+        print(f"dry run: rules from {where} - nothing written")
+    else:
+        print(f"categorized with rules from {where}")
+    n = result["counts"]
+    print(f"  assigned {n['assigned']}, changed {n['changed']}, cleared {n['cleared']}, "
+          f"unchanged {n['unchanged']}, manual (skipped) {n['manual_skipped']}")
+    print(f"  uncategorized remaining {n['uncategorized_remaining']}")
     return 0
 
 
@@ -444,7 +550,7 @@ def _cmd_batch_list(args: argparse.Namespace) -> int:
 
 def _cmd_paths(args: argparse.Namespace) -> int:
     report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
-                                  args.playbooks_dir, args.config)
+                                  args.playbooks_dir, args.config, args.rules_file)
     if args.json:
         print(json.dumps(report, indent=2))
         return 0
@@ -453,7 +559,7 @@ def _cmd_paths(args: argparse.Namespace) -> int:
             print(f"{name:<14} not configured")
         else:
             state = "exists" if entry["exists"] else "missing"
-            print(f"{name:<14} {entry['path']} ({state})")
+            print(f"{name:<14} {sanitize_text(entry['path'])} ({state})")
     return 0
 
 
@@ -486,6 +592,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--playbooks-dir",
         help="private retrieval-playbook folder (overrides PF_PLAYBOOKS_DIR/config)",
+    )
+    parser.add_argument(
+        "--rules-file",
+        help="private categorization rules file (overrides PF_RULES_FILE/config)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -564,6 +674,37 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ISO date of the owner change to remove")
     p.set_defaults(func=_cmd_account_unset_owner_change)
 
+    p_category = sub.add_parser("category", help="manage categories")
+    category_sub = p_category.add_subparsers(dest="category_command", required=True)
+
+    p = category_sub.add_parser("add", help="add a category")
+    p.add_argument("--name", required=True, help="name within its parent, e.g. 'Groceries' "
+                   "(no ':')")
+    p.add_argument("--kind", choices=categories.KINDS,
+                   help="required at the top level; a child inherits its parent's kind")
+    p.add_argument("--parent", help="path of an existing parent category, e.g. 'Food'")
+    p.set_defaults(func=_cmd_category_add)
+
+    p = category_sub.add_parser("list", help="list categories in tree order")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_category_list)
+
+    p = category_sub.add_parser("rename", help="rename a category (same parent)")
+    p.add_argument("--category", required=True, help="path of the category, e.g. 'Food:Coffee'")
+    p.add_argument("--to", required=True, help="the new name (no ':')")
+    p.set_defaults(func=_cmd_category_rename)
+
+    p = sub.add_parser("categorize",
+                       help="apply the rules file to uncategorized and rule-assigned "
+                       "transactions (manual categories are never changed)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report the counts, but write nothing")
+    p.add_argument("--account", help="only this account (name)")
+    p.add_argument("--since", help="ISO date, inclusive")
+    p.add_argument("--until", help="ISO date, inclusive")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_categorize)
+
     p = sub.add_parser("backup", help="write a verified snapshot, then prune old snapshots")
     p.add_argument("--no-prune", action="store_true", help="keep every existing snapshot")
     p.add_argument("--json", action="store_true", help="machine-readable output")
@@ -603,6 +744,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--until", help="ISO date, inclusive")
     p.add_argument("--limit", type=int, default=100, help="1..1000 (default 100)")
     p.add_argument("--offset", type=int, default=0, help="rows to skip (default 0)")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--uncategorized", action="store_true",
+                       help="only transactions without a category")
+    which.add_argument("--category", help="only transactions in this category (path)")
+    p.add_argument("--include-children", action="store_true",
+                   help="with --category, also its subcategories")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_list)
     p = txn_sub.add_parser("set-owner",
@@ -613,6 +760,16 @@ def build_parser() -> argparse.ArgumentParser:
     who.add_argument("--clear", action="store_true",
                      help="remove the override: the owner follows the account's owner history")
     p.set_defaults(func=_cmd_txn_set_owner)
+    p = txn_sub.add_parser("set-category",
+                           help="set (manual) or clear the category of transactions, all or "
+                           "nothing")
+    p.add_argument("--txn", required=True, type=int, action="append",
+                   help="transaction id (see `pf txn list`); repeat for several")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--category", help="path of an existing category, e.g. 'Food:Coffee'")
+    what.add_argument("--clear", action="store_true",
+                      help="make them uncategorized again (rules may then assign one)")
+    p.set_defaults(func=_cmd_txn_set_category)
 
     p_batch = sub.add_parser("batch", help="import batches")
     batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)

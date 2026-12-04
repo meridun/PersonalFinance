@@ -85,7 +85,7 @@ def v002(tmp_path, db_path):
     conn.close()
 
 
-def test_migration_gives_every_account_one_initial_period(v002):
+def test_migration_gives_every_account_one_initial_period(v002, tmp_path):
     conn = v002
     tables = ("owner", "institution", "account", "category", "import_batch", "txn",
               "external_ref")
@@ -93,7 +93,11 @@ def test_migration_gives_every_account_one_initial_period(v002):
                    for t in tables}
     objects_before = _objects(conn)
 
-    assert db.migrate(conn) == ["003_owner_period.sql"]
+    migs = tmp_path / "migs003"  # stop at 003; 004 is covered by test_category.py
+    migs.mkdir()
+    for name in ("001_init.sql", "002_owner.sql", "003_owner_period.sql"):
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / name, migs)
+    assert db.migrate(conn, migs) == ["003_owner_period.sql"]
 
     assert _periods(conn) == [(1, 1, BEGINNING), (2, 2, BEGINNING)]
     for t in tables:
@@ -125,7 +129,8 @@ def test_migration_gives_every_account_one_initial_period(v002):
                      (NOW,))
     with pytest.raises(sqlite3.IntegrityError, match="account.owner_id"):
         conn.execute("UPDATE account SET owner_id = NULL")
-    # The engine reads the migrated rows with their derived owners.
+    # The engine (which needs every migration) reads the rows with their derived owners.
+    assert db.migrate(conn) == ["004_category_source.sql"]
     assert _owners_by_txn(conn) == {1: "Primary", 2: "Alex"}
     assert [h["owner"] for h in accounts.owner_history(conn, account="Alex savings")] == ["Alex"]
 
@@ -594,7 +599,7 @@ def test_mcp_owner_history_and_derived_txn_owner(changed):
 
 def test_mcp_has_no_owner_period_or_override_write_tool():
     assert "account_owner_history" in mcp_server.READ_ONLY_TOOLS
-    assert mcp_server.WRITE_TOOLS == ("import_file",)
+    assert mcp_server.WRITE_TOOLS == ("import_file", "categorize", "txn_set_category")
     for verb in ("account_set_owner", "set_account_owner", "unset_owner_change",
                  "account_unset_owner_change", "txn_set_owner", "set_txn_owner"):
         assert verb not in mcp_server.TOOL_NAMES and not hasattr(mcp_server, verb)

@@ -1,13 +1,14 @@
-"""Ledger queries (transactions and import batches; shared by the CLI and MCP) and the
-CLI-only per-transaction owner override."""
+"""Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
+per-transaction owner override and manual transaction categories."""
 
 from __future__ import annotations
 
 import sqlite3
 
-from . import accounts, db
+from . import accounts, categories, db
 
 MAX_LIMIT = 1000
+MAX_SET_CATEGORY = 500  # transaction ids per set-category call
 MAX_SQLITE_INT = 2**63 - 1  # the largest value SQLite can bind as an INTEGER
 
 
@@ -29,6 +30,9 @@ def list_transactions(
     until: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    uncategorized: bool = False,
+    category: str | None = None,
+    include_children: bool = False,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -37,8 +41,11 @@ def list_transactions(
     at least 0. ``owner`` filters by each transaction's derived owner (the ``txn_owner`` view:
     its override, else the account's owner on ``posted_on``). Each row has ``txn_id``,
     ``account``, ``owner`` (the derived owner), ``owner_overridden`` (bool), ``posted_on``,
-    ``amount_minor``, ``currency``, ``payee``, ``description``, ``category`` (name or None)
-    and ``import_batch_id``.
+    ``amount_minor``, ``currency``, ``payee``, ``description``, ``category`` (the full path,
+    e.g. ``Food:Groceries``, or None), ``category_source`` (``manual`` | ``rule`` | None),
+    ``category_rule`` (the label of the rule that assigned it, or None) and ``import_batch_id``.
+    ``uncategorized`` keeps only rows without a category; ``category`` (an existing path) keeps
+    only rows in exactly that category, or with ``include_children`` also in its descendants.
     """
     db.require_migrated(conn)
     since = accounts.clean_date(since, "since")
@@ -47,6 +54,10 @@ def list_transactions(
         raise ValueError(f"until ({until}) is before since ({since})")
     limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
     offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
+    if uncategorized and category is not None:
+        raise ValueError("pass either uncategorized or a category, not both")
+    if include_children and category is None:
+        raise ValueError("include children needs a category")
     where, params = [], []
     if account is not None:
         name = accounts.clean_name(account, "account name")
@@ -64,6 +75,11 @@ def list_transactions(
     if until:
         where.append("t.posted_on <= ?")
         params.append(until)
+    if uncategorized:
+        where.append("t.category_id IS NULL")
+    if category is not None:
+        where.append(_IN_SUBTREE if include_children else "t.category_id = ?")
+        params.append(categories.category_id(conn, category))
     sql = (
         _TXN_SELECT
         + (" WHERE " + " AND ".join(where) if where else "")
@@ -72,14 +88,20 @@ def list_transactions(
     return [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
 
 
+# The category and its descendants.
+_IN_SUBTREE = (
+    "t.category_id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION "
+    "SELECT c.category_id FROM category c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub)"
+)
+
 _TXN_SELECT = (
     "SELECT t.txn_id, a.name AS account, o.name AS owner, tw.owner_overridden, t.posted_on, "
-    "t.amount_minor, t.currency, t.payee, t.description, c.name AS category, "
-    "t.import_batch_id FROM txn t "
+    "t.amount_minor, t.currency, t.payee, t.description, c.path AS category, "
+    "t.category_source, t.category_rule, t.import_batch_id FROM txn t "
     "JOIN account a ON a.account_id = t.account_id "
     "JOIN txn_owner tw ON tw.txn_id = t.txn_id "
     "LEFT JOIN owner o ON o.owner_id = tw.owner_id "
-    "LEFT JOIN category c ON c.category_id = t.category_id"
+    "LEFT JOIN category_path c ON c.category_id = t.category_id"
 )
 
 
@@ -110,6 +132,44 @@ def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -
     with conn:
         conn.execute("UPDATE txn SET owner_override_id = ? WHERE txn_id = ?", (oid, txn_id))
     return _txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())
+
+
+def set_txn_category(conn: sqlite3.Connection, *, txn_ids: list[int],
+                     category: str | None) -> list[dict]:
+    """Set (``category`` an existing path) or clear (None) the category of every transaction
+    in ``txn_ids`` (1..500 distinct ids), all or nothing; returns their rows in that order.
+
+    Setting is manual (``category_source = 'manual'``), which rules never overwrite. Clearing
+    makes a transaction uncategorized again, so rules may assign it later. Refused as no-ops:
+    clearing an uncategorized transaction, and setting the manual category it already has.
+    """
+    db.require_migrated(conn)
+    if isinstance(txn_ids, (str, bytes)) or not isinstance(txn_ids, (list, tuple)):
+        raise ValueError("txn ids must be a list of integers")
+    if not txn_ids:
+        raise ValueError("pass at least one txn id")
+    if len(txn_ids) > MAX_SET_CATEGORY:
+        raise ValueError(f"at most {MAX_SET_CATEGORY} txn ids at once, got {len(txn_ids)}")
+    ids = [_bounded_int(i, "txn id", 1, MAX_SQLITE_INT) for i in txn_ids]
+    if len(set(ids)) != len(ids):
+        raise ValueError("each txn id may be given only once")
+    cid = categories.category_id(conn, category) if category is not None else None
+    for txn_id in ids:
+        row = conn.execute("SELECT category_id, category_source FROM txn WHERE txn_id = ?",
+                           (txn_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+        if cid is None and row["category_id"] is None:
+            raise ValueError(f"transaction #{txn_id} has no category to clear")
+        if cid is not None and (row["category_id"], row["category_source"]) == (cid, "manual"):
+            raise ValueError(f"transaction #{txn_id} already has that category (set manually)")
+    source = "manual" if cid is not None else None
+    with conn:
+        conn.executemany(
+            "UPDATE txn SET category_id = ?, category_source = ?, category_rule = NULL "
+            "WHERE txn_id = ?", [(cid, source, txn_id) for txn_id in ids])
+    return [_txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())
+            for txn_id in ids]
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:

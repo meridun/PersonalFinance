@@ -322,8 +322,9 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert "paths" in mcp_server.READ_ONLY_TOOLS
     assert tools["paths"].annotations.readOnlyHint is True
     assert tools["paths"].inputSchema.get("properties", {}) == {}
-    assert mcp_server.WRITE_TOOLS == ("import_file",)
-    assert tools["import_file"].annotations.readOnlyHint is False
+    assert mcp_server.WRITE_TOOLS == ("import_file", "categorize", "txn_set_category")
+    assert all(tools[name].annotations.readOnlyHint is False
+               for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent.
     assert set(tools["import_file"].inputSchema["properties"]) == {"file", "account", "dry_run"}
     # Owners are read-only over MCP: listing, owner history and filtering, never adding,
@@ -331,7 +332,19 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["owner_list"].inputSchema.get("properties", {}) == {}
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
-        "account", "owner", "since", "until", "limit", "offset"}
+        "account", "owner", "since", "until", "limit", "offset", "uncategorized", "category",
+        "include_children"}
     assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
     assert not any("owner" in name and name not in ("owner_list", "account_owner_history")
                    for name in tools)
+    # Categories: listing, filtering, applying the owner's rules and per-transaction
+    # assignment; adding and renaming categories stays CLI-only, and no tool takes a rules path.
+    assert tools["category_list"].inputSchema.get("properties", {}) == {}
+    assert set(tools["categorize"].inputSchema["properties"]) == {
+        "dry_run", "account", "since", "until"}
+    assert set(tools["txn_set_category"].inputSchema["properties"]) == {"txn_ids", "category"}
+    assert tools["txn_set_category"].inputSchema["required"] == ["txn_ids"]
+    assert not any("categor" in name and name not in (
+        "category_list", "categorize", "txn_set_category") for name in tools)
+    assert not any("rule" in prop for tool in tools.values()
+                   for prop in tool.inputSchema.get("properties", {}))

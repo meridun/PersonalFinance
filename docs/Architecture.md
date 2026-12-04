@@ -16,6 +16,7 @@ Hub doc for PersonalFinance. Subsystem pages:
 | Ingest | files the owner downloads (CSV, OFX/QFX; PDFs via FilingCabinet); no credentials, no aggregator API |
 | Integrations | one generic `external_ref` table, not a schema change per app |
 | Owners | first-class `owner` table; every account has one owner at a time, which can change on a date; totals are per owner (see "Owners") |
+| Categories | hierarchical, addressed by `:` paths; assigned by hand or by the owner's private rules file (first match wins), never stored in the repo (see "Categories and rules") |
 
 ## Layout
 
@@ -25,22 +26,26 @@ personalfinance/        Python package (the engine)
   db.py                 connect (rw / read-only), migrations runner (sets WAL), gates, status
   accounts.py           owner add|list|rename; account/institution add, list, set-owner,
                         owner history, unset-owner-change
+  categories.py         category paths; category add|list|rename
+  rules.py              the private rules file: load + validate, apply, categorize
   backup.py             verified snapshots, retention pruning, restore
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
-  ledger.py             read queries: transactions (derived owner), import batches; the
-                        per-transaction owner override
+  ledger.py             read queries: transactions (derived owner, category), import
+                        batches; the per-transaction owner override; manual categories
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
                         | account add|list|set-owner|owner-history|unset-owner-change
-                        | backup | restore | import | txn list|set-owner
+                        | category add|list|rename | categorize
+                        | backup | restore | import | txn list|set-owner|set-category
                         | batch list
-  mcp_server.py         FastMCP wrapper (read tools + one confined write tool); `mcp` SDK
+  mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
 migrations/NNN_*.sql    forward-only schema migrations
 tests/                  pytest suite; tests/fixtures/ is the only place synthetic statements live
 config.example.toml     copy to config.toml (gitignored)
+rules.example.toml      the rules file format, with invented rules (the real file is private)
 ```
 
 ## Configuration
@@ -61,10 +66,13 @@ config.example.toml     copy to config.toml (gitignored)
   `--playbooks-dir` flag > `PF_PLAYBOOKS_DIR` env var > `[paths].playbooks_dir`, with the same
   relative-path rule. It lives outside the repository, typically in the owner's private data
   repository; institution-specific knowledge never enters this repo.
-- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`, `backup_dir` and
-  `playbooks_dir` resolve to (an absolute path, or null when not configured) and whether each
-  exists. It opens no database, so it works before `pf migrate`, and it never lists the key
-  file.
+- Rules file (the owner's private categorization rules; see "Categories and rules"):
+  `--rules-file` flag > `PF_RULES_FILE` env var > `[paths].rules_file`, with the same
+  relative-path rule. Optional; it lives outside the repository.
+- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`, `backup_dir`,
+  `playbooks_dir` and `rules_file` resolve to (an absolute path, or null when not configured)
+  and whether each exists. It opens no database, so it works before `pf migrate`, and it never
+  lists the key file.
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
@@ -80,18 +88,19 @@ config.example.toml     copy to config.toml (gitignored)
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf txn list`, `pf batch list` and the MCP read tools check the database on a read-only connection (URI
-  `mode=ro`) and read through it; pointing them at the wrong file never converts or decorates
-  it. Write commands (`pf owner add|rename`, `pf account add|set-owner|unset-owner-change`,
-  `pf txn set-owner`, `pf import`) and the
-  MCP write tool `import_file` run the same checks
-  read-only first, then open read-write.
+  `pf category list`, `pf txn list`, `pf batch list` and the MCP read tools check the database
+  on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
+  file never converts or decorates it. Write commands (`pf owner add|rename`,
+  `pf account add|set-owner|unset-owner-change`, `pf category add|rename`, `pf categorize`,
+  `pf txn set-owner|set-category`, `pf import`) and the MCP write tools (`import_file`,
+  `categorize`, `txn_set_category`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
 ## Data model
 
-`migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`:
+`migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
+`migrations/004_category_source.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -99,15 +108,17 @@ config.example.toml     copy to config.toml (gitignored)
 | `institution` | bank, card issuer, broker (unique name) |
 | `account` | one account (unique name); `owner_id` (required; the current owner, kept equal to the latest owner period's); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
 | `account_owner_period` | who owns an account from which date: `account_id`, `owner_id`, `effective_from`; `UNIQUE(account_id, effective_from)`; every account has an initial period from `0001-01-01` (see "Owners") |
-| `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer`; sibling names unique |
+| `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer` (a child has its parent's kind); sibling names unique; names never contain `:` |
 | `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
-| `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL); `UNIQUE(account_id, dedup_key)` |
+| `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
+| `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
 Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits, transfer
-pairing, rules. Each arrives as a new migration when a need is discovered.
+pairing. Each arrives as a new migration when a need is discovered. Categorization rules are
+not in the database at all: they live in the owner's private rules file.
 
 ## Owners
 
@@ -178,6 +189,68 @@ stay out of the primary user's income and spending.
 - **Owner writes are CLI-only.** `pf owner add|rename`, `pf account
   add|set-owner|unset-owner-change` and `pf txn set-owner` are owner decisions; the MCP surface
   only lists (`owner_list`, `account_owner_history`) and filters.
+
+## Categories and rules
+
+- **Categories are hierarchical and addressed by path**: the names from the top down joined by
+  `:`, e.g. `Food:Groceries`. Names go through the same cleaning as other names (trimmed,
+  non-blank, no control/format characters) and cannot contain `:`; whitespace around each level
+  of a path is ignored. The `category_path` view (migration `004_category_source`) is the one
+  implementation of paths and of tree order (parents before children, siblings by name).
+- **Category verbs are CLI-only owner decisions.** `pf category add --name N --kind K` adds a
+  top-level category; with `--parent PATH` the parent must exist (nothing is created
+  implicitly) and the child takes the parent's kind (`--kind` may be omitted; a different one
+  is refused). `pf category rename --category PATH --to NAME` keeps the parent. There is no
+  delete verb. `pf category list [--json]` lists `category_id`, `path`, `name`, `kind`,
+  `parent` and `txn_count` (transactions assigned to exactly that category).
+- **Provenance.** `txn.category_source` is `manual` (the owner chose it: `pf txn set-category`
+  or the MCP `txn_set_category`), `rule` (a rule assigned it; `txn.category_rule` holds the
+  rule's label) or NULL (uncategorized). 004 adds both columns in place and enforces with
+  `BEFORE INSERT` / `BEFORE UPDATE` triggers that `category_source` is NULL exactly when
+  `category_id` is, and that `category_rule` is set exactly when the source is `rule`; a CHECK
+  on an added column would be tested against existing rows before they could be backfilled. A
+  category set by hand before 004 is backfilled as `manual`.
+- **Rules live outside the repository**, in the owner's private TOML file (see
+  "Configuration"; `rules.example.toml` shows the format with invented content). Each
+  `[[rule]]` has a unique `label`, a `match` text and an existing `category` path, and
+  optionally `account`, `owner` (the transaction's derived owner, so a rule follows owner
+  changes and overrides) and `direction` (`in`: amount > 0, `out`: amount < 0). `match` is a
+  case-insensitive (`casefold`) substring of the payee or the description; imported
+  descriptions are often one long raw string, so substrings, not equality. `match` is used
+  exactly as written: leading and trailing spaces are significant (`"merchant1 "` does not
+  match `merchant10`), and it may not be blank. Category paths, unlike `match`, are
+  case-sensitive (`Food:Coffee` is not `food:coffee`), as are account and owner names.
+- **First match wins.** Rules are tried in file order; the first one whose filters and match
+  fit assigns the category.
+- **Validated whole, before anything is applied**: a regular file (devices, pipes and
+  directories are refused without being opened), UTF-8 (a leading BOM is accepted), TOML
+  syntax (including nesting too deep to parse), unknown keys, missing, empty, duplicate or
+  non-string fields, unknown category, account or owner, and a bad direction.
+  Errors name the rule by position and label and never echo unsanitised text; nothing is
+  written.
+- **Rule-assigned categories are derived; manual ones are never overwritten.** `pf categorize
+  [--dry-run] [--account NAME] [--since DATE] [--until DATE] [--json]` (MCP `categorize`)
+  re-evaluates every transaction in scope whose source is NULL or `rule`, in one transaction:
+  a category is assigned, changed when another rule (or category) now wins, and cleared when
+  no rule matches any more. `manual` rows are only counted (`manual_skipped`). It reports
+  `assigned`, `changed`, `cleared`, `unchanged` (including rows that stay uncategorized),
+  `manual_skipped` and `uncategorized_remaining`, plus each rule's match count. Without a
+  configured rules file it is an error.
+- **Manual assignment.** `pf txn set-category --txn ID [--txn ID ...] --category PATH`
+  (source `manual`) or `--clear` (back to uncategorized, so the rules may assign it again);
+  up to 500 ids, all or nothing. Clearing an uncategorized transaction and setting the manual
+  category it already has are refused as no-ops, like `pf txn set-owner`.
+- **At import**, when a rules file is configured, the new rows are categorized inside the
+  import's own transaction (also on `--dry-run`), and the result's `categorized` count says
+  how many. A rules file that is configured but missing or invalid does not stop the import:
+  the rows stay uncategorized and the result's `warnings` (CLI `warning:` lines, also in
+  `--json` and the MCP payload) say why. A wrong-typed `[paths].rules_file` in the config is a
+  config error like any other.
+- **Listing.** `pf txn list` (MCP `txn_list`) rows carry `category` (the path),
+  `category_source` and `category_rule`, and filter by `--uncategorized` or `--category PATH`
+  (exact; `--include-children` adds its descendants).
+- **MCP.** `category_list` (read), `categorize` and `txn_set_category` (write). Adding and
+  renaming categories stay CLI-only, and no tool edits the rules file.
 
 ## Conventions (enforced in the schema where SQLite can)
 
@@ -359,8 +432,9 @@ card payment), so amounts are stored as written.
 
 After an import that inserted at least one row, the CLI and the MCP tool take a snapshot and
 prune (as `pf backup` does). The import is already committed at that point, so a missing
-backup directory or a failed snapshot is a warning (stderr for the CLI, `warnings` in the MCP
-payload), not an error.
+backup directory or a failed snapshot is a warning (stderr for the CLI, and `warnings` in the
+`--json` output and the MCP payload), not an error. With a rules file configured, the new
+rows are categorized inside the import transaction (see "Categories and rules").
 
 **MCP confinement.** `import_file` reads only a regular file that, after resolving symlinks,
 junctions and `..`, lies inside the configured inbox directory; with no inbox configured it
