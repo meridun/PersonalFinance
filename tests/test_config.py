@@ -137,3 +137,69 @@ def test_inbox_dir_wrong_type_rejected(tmp_path, body):
     with pytest.raises(config.ConfigError) as info:
         config.resolve_inbox_dir(None, str(cfg))
     assert not isinstance(info.value, config.NoInboxDir)
+
+
+# --- playbooks directory --------------------------------------------------------------
+
+def test_playbooks_dir_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\nplaybooks_dir = '{tmp_path / 'cfgpb'}'\n")
+    assert config.resolve_playbooks_dir(None, str(cfg)) == tmp_path / "cfgpb"
+    monkeypatch.setenv("PF_PLAYBOOKS_DIR", str(tmp_path / "envpb"))
+    assert config.resolve_playbooks_dir(None, str(cfg)) == tmp_path / "envpb"
+    assert config.resolve_playbooks_dir(str(tmp_path / "flagpb"), str(cfg)) == tmp_path / "flagpb"
+
+
+def test_relative_playbooks_dir_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\nplaybooks_dir = 'notes'\n")
+    assert config.resolve_playbooks_dir(None, str(cfg)) == cfgdir / "notes"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\nplaybooks_dir = ''\n"])
+def test_no_playbooks_dir_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoPlaybooksDir, match="playbooks_dir"):
+        config.resolve_playbooks_dir(None, str(cfg))
+    assert issubclass(config.NoPlaybooksDir, config.ConfigError)
+
+
+@pytest.mark.parametrize("body", ["[paths]\nplaybooks_dir = 5\n", "paths = 'x'\n",
+                                  "[paths]\nplaybooks_dir = ['a']\n"])
+def test_playbooks_dir_wrong_type_rejected(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.ConfigError) as info:
+        config.resolve_playbooks_dir(None, str(cfg))
+    assert not isinstance(info.value, config.NoPlaybooksDir)
+
+
+# --- resolve_paths --------------------------------------------------------------------
+
+def test_resolve_paths_nothing_configured():
+    assert config.resolve_paths() == {
+        name: {"path": None, "exists": False}
+        for name in ("db", "inbox_dir", "backup_dir", "playbooks_dir")
+    }
+
+
+def test_resolve_paths_absolute_and_existence(tmp_path):
+    (tmp_path / "inbox").mkdir()
+    cfg = _write_backup_config(
+        tmp_path / "c.toml",
+        "[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'bk'\n",
+    )
+    got = config.resolve_paths(None, None, None, "pb", str(cfg))
+    assert got == {
+        "db": {"path": str(tmp_path / "data" / "personalfinance.db"), "exists": False},
+        "inbox_dir": {"path": str(tmp_path / "inbox"), "exists": True},
+        "backup_dir": {"path": str(tmp_path / "bk"), "exists": False},
+        # A relative flag resolves against the current directory (tmp_path here).
+        "playbooks_dir": {"path": str(tmp_path / "pb"), "exists": False},
+    }
+
+
+def test_resolve_paths_malformed_config_raises(tmp_path):
+    cfg = _write_backup_config(tmp_path / "c.toml", "[paths\n")
+    with pytest.raises(config.ConfigError, match="malformed"):
+        config.resolve_paths(config_arg=str(cfg))

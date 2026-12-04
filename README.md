@@ -44,9 +44,10 @@ app follow [AGENTS.md](AGENTS.md).
 
 **Ingest core.** Package layout, `migrations/001_init.sql`, config resolution, CLI
 `pf migrate`, `pf status`, `pf account add|list`, `pf backup`, `pf restore`, `pf import`
-(OFX/QFX), `pf txn list`, `pf batch list`; MCP read tools `status`, `account_list`,
-`txn_list`, `import_batch_list` and one write tool, `import_file` (inbox-confined); pytest
-suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
+(OFX/QFX), `pf paths`, `pf txn list`, `pf batch list`; MCP read tools `status`,
+`account_list`, `txn_list`, `import_batch_list`, `paths` and one write tool, `import_file`
+(inbox-confined); the `pf-fetch-records` agent skill for owner-directed statement downloads;
+pytest suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
 sibling-app integration code.
 
 ```
@@ -71,6 +72,10 @@ set PF_INBOX_DIR=C:\personalfinance-inbox
 # current directory is looked up in the inbox
 pf import statement.qfx --account "Everyday checking" --dry-run
 pf import statement.qfx --account "Everyday checking"
+# or set [paths].playbooks_dir; private per-institution retrieval notes, outside the repo
+set PF_PLAYBOOKS_DIR=C:\personalfinance-private\playbooks
+# where the database, inbox, backups and playbooks resolve to (opens no database)
+pf paths
 pf txn list --account "Everyday checking" --since 2026-01-01
 pf batch list
 ```

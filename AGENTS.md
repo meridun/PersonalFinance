@@ -25,6 +25,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `account_list` | read | all accounts (`pf account list`) |
 | `txn_list` | read | transactions, newest first, filter by account and dates (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
+| `paths` | read | where the database, inbox, backup and playbooks directories are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX file from the inbox directory into a named account (`pf import`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
@@ -61,7 +62,10 @@ configured; pass any `warnings` from the result on to the owner.
 
 ## Retrieving statements from institution websites
 
-The retrieval skill comes later; these rules apply now and to any browser session:
+Follow the `pf-fetch-records` skill (`.github/skills/pf-fetch-records/SKILL.md`) for the
+procedure. Institution-specific notes ("playbooks") live only in the owner's private playbooks
+directory (`[paths].playbooks_dir` / `PF_PLAYBOOKS_DIR`; see `paths`), never in this
+repository. These rules apply to any browser session:
 
 - The owner signs in and completes any MFA themselves. The agent never types passwords,
   account or card numbers, or one-time codes, and never solves CAPTCHAs.

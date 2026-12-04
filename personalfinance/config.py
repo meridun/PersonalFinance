@@ -8,6 +8,9 @@ Backup directory: ``--backup-dir`` flag > ``PF_BACKUP_DIR`` env var > ``[paths].
 resolved the same way. Snapshot retention: ``[backup].keep_last`` (default 14).
 Inbox (where downloaded statement files are dropped): ``--inbox-dir`` flag > ``PF_INBOX_DIR``
 env var > ``[paths].inbox_dir``, resolved the same way.
+Playbooks (the owner's private per-institution retrieval notes, outside this repository):
+``--playbooks-dir`` flag > ``PF_PLAYBOOKS_DIR`` env var > ``[paths].playbooks_dir``, resolved
+the same way.
 """
 
 from __future__ import annotations
@@ -34,6 +37,10 @@ class NoBackupDir(ConfigError):
 
 class NoInboxDir(ConfigError):
     """Nothing configured an inbox directory. Each front door words its own hint."""
+
+
+class NoPlaybooksDir(ConfigError):
+    """Nothing configured a playbooks directory. Each front door words its own hint."""
 
 
 def resolve_config_path(config_arg: str | None = None) -> tuple[Path, bool]:
@@ -79,48 +86,74 @@ def resolve_db_path(db_arg: str | None = None, config_arg: str | None = None) ->
     return data_dir / DB_FILENAME
 
 
-def resolve_backup_dir(backup_arg: str | None = None, config_arg: str | None = None) -> Path:
-    """The snapshot directory: flag > ``PF_BACKUP_DIR`` > ``[paths].backup_dir``."""
-    if backup_arg:
-        return Path(backup_arg)
-    env_dir = os.environ.get("PF_BACKUP_DIR")
+def _resolve_dir(arg: str | None, env_var: str, key: str, missing: type[ConfigError],
+                 what: str, config_arg: str | None) -> Path:
+    """A directory setting: flag > env var > ``[paths].<key>`` (relative to the config dir)."""
+    if arg:
+        return Path(arg)
+    env_dir = os.environ.get(env_var)
     if env_dir:
         return Path(env_dir)
     path, _ = resolve_config_path(config_arg)
     paths = load_config(config_arg).get("paths", {})
     if not isinstance(paths, dict):
         raise ConfigError(f"[paths] in {path} must be a table")
-    backup_dir = paths.get("backup_dir")
-    if backup_dir is None or backup_dir == "":
-        raise NoBackupDir(f"no backup directory configured ([paths].backup_dir in {path})")
-    if not isinstance(backup_dir, str):
-        raise ConfigError(f"[paths].backup_dir in {path} must be a string")
-    backup_dir = Path(backup_dir)
-    if not backup_dir.is_absolute():
-        backup_dir = path.resolve().parent / backup_dir
-    return backup_dir
+    value = paths.get(key)
+    if value is None or value == "":
+        raise missing(f"no {what} configured ([paths].{key} in {path})")
+    if not isinstance(value, str):
+        raise ConfigError(f"[paths].{key} in {path} must be a string")
+    value = Path(value)
+    if not value.is_absolute():
+        value = path.resolve().parent / value
+    return value
+
+
+def resolve_backup_dir(backup_arg: str | None = None, config_arg: str | None = None) -> Path:
+    """The snapshot directory: flag > ``PF_BACKUP_DIR`` > ``[paths].backup_dir``."""
+    return _resolve_dir(backup_arg, "PF_BACKUP_DIR", "backup_dir", NoBackupDir,
+                        "backup directory", config_arg)
 
 
 def resolve_inbox_dir(inbox_arg: str | None = None, config_arg: str | None = None) -> Path:
     """The statement inbox: flag > ``PF_INBOX_DIR`` > ``[paths].inbox_dir``."""
-    if inbox_arg:
-        return Path(inbox_arg)
-    env_dir = os.environ.get("PF_INBOX_DIR")
-    if env_dir:
-        return Path(env_dir)
-    path, _ = resolve_config_path(config_arg)
-    paths = load_config(config_arg).get("paths", {})
-    if not isinstance(paths, dict):
-        raise ConfigError(f"[paths] in {path} must be a table")
-    inbox_dir = paths.get("inbox_dir")
-    if inbox_dir is None or inbox_dir == "":
-        raise NoInboxDir(f"no inbox directory configured ([paths].inbox_dir in {path})")
-    if not isinstance(inbox_dir, str):
-        raise ConfigError(f"[paths].inbox_dir in {path} must be a string")
-    inbox_dir = Path(inbox_dir)
-    if not inbox_dir.is_absolute():
-        inbox_dir = path.resolve().parent / inbox_dir
-    return inbox_dir
+    return _resolve_dir(inbox_arg, "PF_INBOX_DIR", "inbox_dir", NoInboxDir,
+                        "inbox directory", config_arg)
+
+
+def resolve_playbooks_dir(playbooks_arg: str | None = None,
+                          config_arg: str | None = None) -> Path:
+    """The private playbooks directory: flag > ``PF_PLAYBOOKS_DIR`` > ``[paths].playbooks_dir``."""
+    return _resolve_dir(playbooks_arg, "PF_PLAYBOOKS_DIR", "playbooks_dir", NoPlaybooksDir,
+                        "playbooks directory", config_arg)
+
+
+def resolve_paths(db_arg: str | None = None, backup_arg: str | None = None,
+                  inbox_arg: str | None = None, playbooks_arg: str | None = None,
+                  config_arg: str | None = None) -> dict[str, dict]:
+    """Where everything lives, for ``pf paths`` and the MCP ``paths`` tool.
+
+    ``{name: {"path": <absolute path or None when not configured>, "exists": bool}}`` for
+    ``db``, ``inbox_dir``, ``backup_dir`` and ``playbooks_dir``. Opens no database and reads
+    nothing but the config file; the key file is deliberately not listed. A malformed config
+    raises :class:`ConfigError`.
+    """
+    resolvers = (
+        ("db", NoDatabasePath, lambda: resolve_db_path(db_arg, config_arg)),
+        ("inbox_dir", NoInboxDir, lambda: resolve_inbox_dir(inbox_arg, config_arg)),
+        ("backup_dir", NoBackupDir, lambda: resolve_backup_dir(backup_arg, config_arg)),
+        ("playbooks_dir", NoPlaybooksDir,
+         lambda: resolve_playbooks_dir(playbooks_arg, config_arg)),
+    )
+    report = {}
+    for name, missing, resolve in resolvers:
+        try:
+            path = resolve().absolute()
+        except missing:
+            report[name] = {"path": None, "exists": False}
+        else:
+            report[name] = {"path": str(path), "exists": path.exists()}
+    return report
 
 
 def resolve_keep_last(config_arg: str | None = None) -> int:

@@ -5,6 +5,8 @@
 #   * database:    --db flag > PF_DB env var > [paths].data_dir + /personalfinance.db
 #   * backups:     --backup-dir flag > PF_BACKUP_DIR env var > [paths].backup_dir
 #   * inbox:       --inbox-dir flag > PF_INBOX_DIR env var > [paths].inbox_dir
+#   * playbooks:   --playbooks-dir flag > PF_PLAYBOOKS_DIR env var > [paths].playbooks_dir
+#   `pf paths` (MCP tool `paths`) shows what these resolve to, without opening the database.
 #
 # Path policy:
 #   * data_dir is LOCAL-ONLY and OUTSIDE this repository - never inside OneDrive/Google
@@ -30,6 +32,10 @@ data_dir = 'C:\personalfinance-data'
 # Local folder that downloaded statement files are dropped into, outside this repository. A
 # relative path resolves against this file's directory.
 # inbox_dir = 'C:\personalfinance-inbox'
+# Private folder of retrieval playbooks: one Markdown file per institution (<slug>.md) that the
+# pf-fetch-records skill reads and updates. OUTSIDE this repository - typically a checkout of
+# your private data repository. A relative path resolves against this file's directory.
+# playbooks_dir = 'C:\personalfinance-private\playbooks'
 
 [backup]
 # Pruning after each backup keeps the newest keep_last snapshots, plus the newest snapshot of
