@@ -1,4 +1,5 @@
-"""Read-only ledger queries: transactions and import batches. Shared by the CLI and MCP."""
+"""Ledger queries (transactions and import batches; shared by the CLI and MCP) and the
+CLI-only per-transaction owner override."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import sqlite3
 from . import accounts, db
 
 MAX_LIMIT = 1000
+MAX_SQLITE_INT = 2**63 - 1  # the largest value SQLite can bind as an INTEGER
 
 
 def _bounded_int(value: int, what: str, low: int, high: int | None = None) -> int:
@@ -32,9 +34,11 @@ def list_transactions(
 
     ``account`` is an account name and ``owner`` an owner name (each must exist; both may be
     given); ``since`` / ``until`` are inclusive ISO dates; ``limit`` is 1..1000 and ``offset``
-    at least 0. Each row has ``txn_id``, ``account``, ``owner`` (the account's owner),
-    ``posted_on``, ``amount_minor``, ``currency``, ``payee``, ``description``, ``category``
-    (name or None) and ``import_batch_id``.
+    at least 0. ``owner`` filters by each transaction's derived owner (the ``txn_owner`` view:
+    its override, else the account's owner on ``posted_on``). Each row has ``txn_id``,
+    ``account``, ``owner`` (the derived owner), ``owner_overridden`` (bool), ``posted_on``,
+    ``amount_minor``, ``currency``, ``payee``, ``description``, ``category`` (name or None)
+    and ``import_batch_id``.
     """
     db.require_migrated(conn)
     since = accounts.clean_date(since, "since")
@@ -42,7 +46,7 @@ def list_transactions(
     if since and until and until < since:
         raise ValueError(f"until ({until}) is before since ({since})")
     limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
-    offset = _bounded_int(offset, "offset", 0)
+    offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
     where, params = [], []
     if account is not None:
         name = accounts.clean_name(account, "account name")
@@ -52,7 +56,7 @@ def list_transactions(
         where.append("t.account_id = ?")
         params.append(row["account_id"])
     if owner is not None:
-        where.append("a.owner_id = ?")
+        where.append("tw.owner_id = ?")
         params.append(accounts.owner_id(conn, owner))
     if since:
         where.append("t.posted_on >= ?")
@@ -61,15 +65,51 @@ def list_transactions(
         where.append("t.posted_on <= ?")
         params.append(until)
     sql = (
-        "SELECT t.txn_id, a.name AS account, o.name AS owner, t.posted_on, t.amount_minor, "
-        "t.currency, t.payee, t.description, c.name AS category, t.import_batch_id FROM txn t "
-        "JOIN account a ON a.account_id = t.account_id "
-        "JOIN owner o ON o.owner_id = a.owner_id "
-        "LEFT JOIN category c ON c.category_id = t.category_id"
+        _TXN_SELECT
         + (" WHERE " + " AND ".join(where) if where else "")
         + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
     )
-    return [dict(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
+    return [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
+
+
+_TXN_SELECT = (
+    "SELECT t.txn_id, a.name AS account, o.name AS owner, tw.owner_overridden, t.posted_on, "
+    "t.amount_minor, t.currency, t.payee, t.description, c.name AS category, "
+    "t.import_batch_id FROM txn t "
+    "JOIN account a ON a.account_id = t.account_id "
+    "JOIN txn_owner tw ON tw.txn_id = t.txn_id "
+    "LEFT JOIN owner o ON o.owner_id = tw.owner_id "
+    "LEFT JOIN category c ON c.category_id = t.category_id"
+)
+
+
+def _txn_row(row: sqlite3.Row) -> dict:
+    txn = dict(row)
+    txn["owner_overridden"] = bool(txn["owner_overridden"])
+    return txn
+
+
+def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -> dict:
+    """Set (``owner`` names an existing owner) or clear (``owner`` None) the owner override of
+    transaction ``txn_id``; returns the transaction row as :func:`list_transactions` does.
+
+    Clearing a transaction that has no override, and setting the override it already has, are
+    refused as no-ops.
+    """
+    db.require_migrated(conn)
+    txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    row = conn.execute("SELECT owner_override_id FROM txn WHERE txn_id = ?",
+                       (txn_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+    oid = accounts.owner_id(conn, owner) if owner is not None else None
+    if oid is None and row["owner_override_id"] is None:
+        raise ValueError(f"transaction #{txn_id} has no owner override to clear")
+    if oid is not None and row["owner_override_id"] == oid:
+        raise ValueError(f"transaction #{txn_id} is already overridden to that owner")
+    with conn:
+        conn.execute("UPDATE txn SET owner_override_id = ? WHERE txn_id = ?", (oid, txn_id))
+    return _txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:

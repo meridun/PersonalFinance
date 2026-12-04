@@ -1,8 +1,9 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
-Read tools: ``status``, ``owner_list``, ``account_list``, ``txn_list``, ``import_batch_list``,
-``paths`` (no database needed). One write tool: ``import_file``. Migrate, backup, restore,
-account add, account set-owner, owner add / rename and ``--rebind-account`` stay CLI-only.
+Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
+``txn_list``, ``import_batch_list``, ``paths`` (no database needed). One write tool:
+``import_file``. Migrate, backup, restore, account add / set-owner / unset-owner-change, txn
+set-owner, owner add / rename and ``--rebind-account`` stay CLI-only.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -32,7 +33,8 @@ from . import accounts as _accounts
 from . import ledger as _ledger
 
 READ_ONLY_TOOLS = (
-    "status", "owner_list", "account_list", "txn_list", "import_batch_list", "paths",
+    "status", "owner_list", "account_list", "account_owner_history", "txn_list",
+    "import_batch_list", "paths",
 )
 WRITE_TOOLS = ("import_file",)
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
@@ -83,6 +85,14 @@ def account_list(conn: sqlite3.Connection, owner: str | None = None) -> list[dic
     """[read] All accounts, or one owner's. Mirrors ``pf account list --json``."""
     try:
         return _accounts.list_accounts(conn, owner=owner)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def account_owner_history(conn: sqlite3.Connection, account: str) -> list[dict[str, Any]]:
+    """[read] One account's owners over time. Mirrors ``pf account owner-history --json``."""
+    try:
+        return _accounts.owner_history(conn, account=account)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -226,6 +236,13 @@ def build_server():
         """Accounts with their owner; pass owner (a name) to list only that owner's."""
         return _run(lambda conn: account_list(conn, owner))
 
+    @server.tool(name="account_owner_history", annotations=ro)
+    def account_owner_history_tool(account: str) -> list[dict]:
+        """One account's owners over time, oldest first: effective_from (null for the
+        initial period, i.e. from the beginning) and owner. A transaction posted on a change
+        date belongs to the new owner."""
+        return _run(lambda conn: account_owner_history(conn, account))
+
     @server.tool(name="txn_list", annotations=ro)
     def txn_list_tool(
         account: str | None = None,
@@ -236,7 +253,8 @@ def build_server():
         owner: str | None = None,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
-        Each row names its account and that account's owner; filter by either."""
+        Each row names its account and its owner (the account's owner on the posting date,
+        unless owner_overridden is true); filter by either."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner))
 
     @server.tool(name="import_batch_list", annotations=ro)

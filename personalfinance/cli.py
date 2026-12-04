@@ -1,7 +1,7 @@
 """`pf` / `personalfinance` command-line entry point.
 
-Commands: migrate, status, owner add|list|rename, account add|list|set-owner, backup, restore,
-import, paths, txn list, batch list.
+Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
+unset-owner-change, backup, restore, import, paths, txn list|set-owner, batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -126,7 +126,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
     print(f"schema: {result['schema_version']} ({result['migrations_applied']} applied)")
     for table, count in result["counts"].items():
-        print(f"  {table:<13} {count}")
+        print(f"  {table:<20} {count}")
     return 0
 
 
@@ -166,22 +166,59 @@ def _cmd_account_list(args: argparse.Namespace) -> int:
             print("no accounts yet - `pf account add --name <name> --type <type>`")
         return 0
     for a in rows:
-        inst = f"  @ {a['institution']}" if a["institution"] else ""
+        inst = f"  @ {sanitize_text(a['institution'])}" if a["institution"] else ""
         owner = f"  owner {sanitize_text(a['owner'])}"
         closed = f"  closed {a['closed_on']}" if a["closed_on"] else ""
-        print(f"#{a['account_id']}  {a['name']}  {a['type']}  {a['currency']}{inst}{owner}"
-              f"{closed}")
+        print(f"#{a['account_id']}  {sanitize_text(a['name'])}  {a['type']}  {a['currency']}"
+              f"{inst}{owner}{closed}")
     return 0
 
 
 def _cmd_account_set_owner(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args), readonly=False)
     try:
-        account = accounts.set_account_owner(conn, account=args.account, owner=args.owner)
+        account = accounts.set_account_owner(conn, account=args.account, owner=args.owner,
+                                             effective_from=args.from_date,
+                                             from_beginning=args.from_beginning)
     finally:
         conn.close()
-    print(f"account #{account['account_id']}: {account['name']} now belongs to "
-          f"{sanitize_text(account['owner'])}")
+    if args.from_beginning:
+        print(f"account #{account['account_id']}: {sanitize_text(account['name'])} belongs to "
+              f"{sanitize_text(account['set_owner'])} from the beginning (current owner "
+              f"{sanitize_text(account['owner'])})")
+    elif account["effective_from"] is None:
+        print(f"account #{account['account_id']}: {sanitize_text(account['name'])} now "
+              f"belongs to {sanitize_text(account['owner'])}")
+    else:
+        print(f"account #{account['account_id']}: {sanitize_text(account['name'])} belongs to "
+              f"{sanitize_text(account['set_owner'])} from {account['effective_from']} "
+              f"(current owner {sanitize_text(account['owner'])})")
+    return 0
+
+
+def _cmd_account_owner_history(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = accounts.owner_history(conn, account=args.account)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for p in rows:
+        print(f"{p['effective_from'] or 'beginning':<10}  {sanitize_text(p['owner'])}")
+    return 0
+
+
+def _cmd_account_unset_owner_change(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        account = accounts.unset_owner_change(conn, account=args.account,
+                                              effective_from=args.from_date)
+    finally:
+        conn.close()
+    print(f"account #{account['account_id']}: {sanitize_text(account['name'])} - owner change on "
+          f"{args.from_date} removed (current owner {sanitize_text(account['owner'])})")
     return 0
 
 
@@ -371,6 +408,21 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_txn_set_owner(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        t = ledger.set_txn_owner(conn, txn_id=args.txn,
+                                 owner=None if args.clear else args.owner)
+    finally:
+        conn.close()
+    if args.clear:
+        print(f"txn #{t['txn_id']}: owner override cleared; owner "
+              f"{sanitize_text(t['owner'] or '')} (from the account's owner history)")
+    else:
+        print(f"txn #{t['txn_id']}: owner {sanitize_text(t['owner'])} (override)")
+    return 0
+
+
 def _cmd_batch_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
@@ -481,14 +533,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_account_add)
 
     p = account_sub.add_parser("list", help="list accounts")
-    p.add_argument("--owner", help="only this owner's accounts (name)")
+    p.add_argument("--owner", help="only the accounts this owner holds now, i.e. their current "
+                                   "owner (name)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_list)
 
-    p = account_sub.add_parser("set-owner", help="reassign an account to another owner")
+    p = account_sub.add_parser(
+        "set-owner", help="set an account's owner, for its whole history or from a date")
     p.add_argument("--account", required=True, help="name of the account")
     p.add_argument("--owner", required=True, help="name of an existing owner")
+    when = p.add_mutually_exclusive_group()
+    when.add_argument("--from", dest="from_date", metavar="YYYY-MM-DD",
+                      help="ISO date the owner takes over (transactions on it belong to the "
+                      "new owner); without --from or --from-beginning the owner applies to the "
+                      "whole history, which is allowed only before the account's first owner "
+                      "change")
+    when.add_argument("--from-beginning", action="store_true",
+                      help="change only the initial owner (before the first owner change)")
     p.set_defaults(func=_cmd_account_set_owner)
+
+    p = account_sub.add_parser("owner-history", help="an account's owners over time")
+    p.add_argument("--account", required=True, help="name of the account")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_account_owner_history)
+
+    p = account_sub.add_parser("unset-owner-change",
+                               help="remove an owner change recorded by mistake")
+    p.add_argument("--account", required=True, help="name of the account")
+    p.add_argument("--from", dest="from_date", metavar="YYYY-MM-DD", required=True,
+                   help="ISO date of the owner change to remove")
+    p.set_defaults(func=_cmd_account_unset_owner_change)
 
     p = sub.add_parser("backup", help="write a verified snapshot, then prune old snapshots")
     p.add_argument("--no-prune", action="store_true", help="keep every existing snapshot")
@@ -522,14 +596,23 @@ def build_parser() -> argparse.ArgumentParser:
     txn_sub = p_txn.add_subparsers(dest="txn_command", required=True)
     p = txn_sub.add_parser("list", help="list transactions, newest first")
     p.add_argument("--account", help="only this account (name)")
-    p.add_argument("--owner", help="only accounts of this owner (name); combined with "
-                                   "--account, both must match")
+    p.add_argument("--owner", help="only transactions of this owner (name): the account's "
+                   "owner on the posting date, or the transaction's override; combined with "
+                   "--account, both must match")
     p.add_argument("--since", help="ISO date, inclusive")
     p.add_argument("--until", help="ISO date, inclusive")
     p.add_argument("--limit", type=int, default=100, help="1..1000 (default 100)")
     p.add_argument("--offset", type=int, default=0, help="rows to skip (default 0)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_list)
+    p = txn_sub.add_parser("set-owner",
+                           help="set or clear one transaction's owner override")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    who = p.add_mutually_exclusive_group(required=True)
+    who.add_argument("--owner", help="name of an existing owner")
+    who.add_argument("--clear", action="store_true",
+                     help="remove the override: the owner follows the account's owner history")
+    p.set_defaults(func=_cmd_txn_set_owner)
 
     p_batch = sub.add_parser("batch", help="import batches")
     batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)

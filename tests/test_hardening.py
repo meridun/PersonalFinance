@@ -326,10 +326,12 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["import_file"].annotations.readOnlyHint is False
     # --rebind-account is a human-only CLI decision: never exposed to an agent.
     assert set(tools["import_file"].inputSchema["properties"]) == {"file", "account", "dry_run"}
-    # Owners are read-only over MCP: listing and filtering, never adding, renaming or
-    # reassigning (those stay CLI-only, like account add).
+    # Owners are read-only over MCP: listing, owner history and filtering, never adding,
+    # renaming, reassigning, owner changes or overrides (those stay CLI-only, like account add).
     assert tools["owner_list"].inputSchema.get("properties", {}) == {}
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "limit", "offset"}
-    assert not any("owner" in name and name != "owner_list" for name in tools)
+    assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
+    assert not any("owner" in name and name not in ("owner_list", "account_owner_history")
+                   for name in tools)
