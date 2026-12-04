@@ -31,6 +31,9 @@ Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``). The pip
 7. **One transaction.** Binding, ``import_batch`` row and ``txn`` rows commit together or not
    at all (``BEGIN IMMEDIATE`` serialises concurrent importers). ``dry_run`` runs everything
    and rolls back.
+8. **Categories.** With a rules file (:mod:`personalfinance.rules`), the new rows are
+   categorized inside that same transaction. A rules file that is missing or invalid does not
+   stop the import: the rows stay uncategorized and ``warnings`` says why.
 
 Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the account (a
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
@@ -51,7 +54,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import accounts, backup, config, db, money, ofx
+from . import accounts, backup, config, db, money, ofx, rules
 
 FINGERPRINT_SYSTEM = "ofx"
 FINGERPRINT_KIND = "acct_fingerprint"
@@ -325,6 +328,7 @@ def import_ofx(
     key_path: str | Path,
     dry_run: bool = False,
     rebind_account: bool = False,
+    rules_file: str | Path | None = None,
 ) -> dict:
     """Import one OFX/QFX statement file into the account named ``account``.
 
@@ -342,7 +346,9 @@ def import_ofx(
     import went, possibly empty) and ``account_matches`` (False when an ``already_imported``
     batch's rows are in other accounts than ``account``, None when that is unknown because the
     batch added no rows). For ``dry_run``, ``batch_accounts`` is where the new rows would go.
-    No account numbers, only masked tails.
+    ``categorized`` is how many new rows the rules file (``rules_file``, None for none)
+    categorized, and ``warnings`` lists problems that did not stop the import (a missing or
+    invalid rules file). No account numbers, only masked tails.
     """
     db.require_migrated(conn)
     if conn.in_transaction:
@@ -370,6 +376,8 @@ def import_ofx(
         "last_posted_on": None,
         "batch_accounts": [],
         "account_matches": True,
+        "categorized": 0,
+        "warnings": [],
     }
 
     def already(row: sqlite3.Row) -> dict:
@@ -452,6 +460,16 @@ def import_ofx(
                                  "amount_minor": row["amount_minor"]},
                 })
         result["batch_accounts"] = [acct["name"]] if counts["new"] else []
+        if rules_file is not None:
+            try:
+                loaded = rules.load_rules(conn, rules_file)
+            except rules.RulesError as exc:
+                result["warnings"].append(f"{exc} - the rows of this import are left "
+                                          "uncategorized")
+            else:
+                applied = rules.apply_rules(conn, loaded, ["t.import_batch_id = ?"],
+                                            [batch_id])
+                result["categorized"] = applied["counts"]["assigned"]
         if dry_run:
             conn.rollback()
             result["status"] = "dry_run"

@@ -65,7 +65,7 @@ def test_status_counts(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "status", "--json")
     assert rc == 0
     result = json.loads(out)
-    assert result["schema_version"] == "003_owner_period.sql"
+    assert result["schema_version"] == "004_category_source.sql"
     assert result["counts"]["account"] == 1
     assert result["counts"]["institution"] == 1
 
@@ -95,7 +95,7 @@ def configured(capsys, tmp_path):
         (tmp_path / name).mkdir()
     cfg = tmp_path / "c.toml"
     cfg.write_text("[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'backups'\n"
-                   "playbooks_dir = 'playbooks'\n", encoding="utf-8")
+                   "playbooks_dir = 'playbooks'\nrules_file = 'rules.toml'\n", encoding="utf-8")
     assert run(capsys, "--config", str(cfg), "migrate")[0] == 0
     assert run(capsys, "--config", str(cfg), "account", "add", "--name", "Secret savings",
                "--type", "savings", "--institution", "Example Bank")[0] == 0
@@ -111,6 +111,7 @@ def test_paths_json_everything_configured(capsys, tmp_path, configured):
         "inbox_dir": {"path": str(tmp_path / "inbox"), "exists": True},
         "backup_dir": {"path": str(tmp_path / "backups"), "exists": True},
         "playbooks_dir": {"path": str(tmp_path / "playbooks"), "exists": True},
+        "rules_file": {"path": str(tmp_path / "rules.toml"), "exists": False},
     }
     assert KEY_TEXT not in out and "personalfinance.key" not in out
     assert "Secret savings" not in out and "Example Bank" not in out
@@ -125,18 +126,26 @@ def test_paths_human_everything_configured(capsys, tmp_path, configured):
         f"inbox_dir      {tmp_path / 'inbox'} (exists)",
         f"backup_dir     {tmp_path / 'backups'} (exists)",
         f"playbooks_dir  {tmp_path / 'playbooks'} (missing)",
+        f"rules_file     {tmp_path / 'rules.toml'} (missing)",
     ]
     assert KEY_TEXT not in out and ".key" not in out and "Secret savings" not in out
 
 
 def test_paths_flags_and_env_override_config(capsys, tmp_path, configured, monkeypatch):
     monkeypatch.setenv("PF_PLAYBOOKS_DIR", str(tmp_path / "envpb"))
+    monkeypatch.setenv("PF_RULES_FILE", str(tmp_path / "env-rules.toml"))
     rc, out, _ = run(capsys, "--config", str(configured), "--inbox-dir", str(tmp_path / "fl"),
                      "paths", "--json")
     got = json.loads(out)
     assert rc == 0
     assert got["inbox_dir"] == {"path": str(tmp_path / "fl"), "exists": False}
     assert got["playbooks_dir"] == {"path": str(tmp_path / "envpb"), "exists": False}
+    assert got["rules_file"] == {"path": str(tmp_path / "env-rules.toml"), "exists": False}
+    (tmp_path / "flag-rules.toml").write_text("", encoding="utf-8")
+    rc, out, _ = run(capsys, "--config", str(configured), "--rules-file",
+                     str(tmp_path / "flag-rules.toml"), "paths", "--json")
+    assert json.loads(out)["rules_file"] == {"path": str(tmp_path / "flag-rules.toml"),
+                                             "exists": True}
 
 
 def test_paths_nothing_configured_needs_no_database_or_config(capsys, tmp_path):
@@ -147,6 +156,7 @@ def test_paths_nothing_configured_needs_no_database_or_config(capsys, tmp_path):
         "inbox_dir      not configured",
         "backup_dir     not configured",
         "playbooks_dir  not configured",
+        "rules_file     not configured",
     ]
     rc, out, _ = run(capsys, "paths", "--json")
     assert rc == 0

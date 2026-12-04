@@ -510,7 +510,7 @@ def test_list_transactions_order_filters_and_paging(books, fx):
     assert len(rows) == 8
     assert set(rows[0]) == {"txn_id", "account", "owner", "owner_overridden", "posted_on",
                             "amount_minor", "currency", "payee", "description", "category",
-                            "import_batch_id"}
+                            "category_source", "category_rule", "import_batch_id"}
     assert [r["account"] for r in ledger.list_transactions(books, account="Card")] == ["Card"] * 3
     window = ledger.list_transactions(books, since="2026-01-10", until="2026-02-03")
     assert [r["posted_on"] for r in window] == ["2026-02-03", "2026-01-15", "2026-01-10"]
@@ -522,11 +522,12 @@ def test_list_transactions_same_day_is_stable_and_category_named(books, write_of
     imp(books, write_ofx("s.ofx", build_ofx(
         [txn("S1", dt="20260105"), txn("S2", dt="20260105")])), account="Checking")
     books.execute("INSERT INTO category (name, kind) VALUES ('Groceries', 'expense')")
-    books.execute("UPDATE txn SET category_id = 1 WHERE txn_id = 1")
+    books.execute("UPDATE txn SET category_id = 1, category_source = 'manual' WHERE txn_id = 1")
     books.commit()
     rows = ledger.list_transactions(books)
     assert [r["txn_id"] for r in rows] == [2, 1]
     assert rows[1]["category"] == "Groceries" and rows[0]["category"] is None
+    assert rows[1]["category_source"] == "manual" and rows[1]["category_rule"] is None
 
 
 @pytest.mark.parametrize("kwargs,match", [

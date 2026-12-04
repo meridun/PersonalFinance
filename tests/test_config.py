@@ -179,7 +179,7 @@ def test_playbooks_dir_wrong_type_rejected(tmp_path, body):
 def test_resolve_paths_nothing_configured():
     assert config.resolve_paths() == {
         name: {"path": None, "exists": False}
-        for name in ("db", "inbox_dir", "backup_dir", "playbooks_dir")
+        for name in ("db", "inbox_dir", "backup_dir", "playbooks_dir", "rules_file")
     }
 
 
@@ -187,8 +187,10 @@ def test_resolve_paths_absolute_and_existence(tmp_path):
     (tmp_path / "inbox").mkdir()
     cfg = _write_backup_config(
         tmp_path / "c.toml",
-        "[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'bk'\n",
+        "[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'bk'\n"
+        "rules_file = 'rules.toml'\n",
     )
+    (tmp_path / "rules.toml").write_text("", encoding="utf-8")
     got = config.resolve_paths(None, None, None, "pb", str(cfg))
     assert got == {
         "db": {"path": str(tmp_path / "data" / "personalfinance.db"), "exists": False},
@@ -196,6 +198,7 @@ def test_resolve_paths_absolute_and_existence(tmp_path):
         "backup_dir": {"path": str(tmp_path / "bk"), "exists": False},
         # A relative flag resolves against the current directory (tmp_path here).
         "playbooks_dir": {"path": str(tmp_path / "pb"), "exists": False},
+        "rules_file": {"path": str(tmp_path / "rules.toml"), "exists": True},
     }
 
 

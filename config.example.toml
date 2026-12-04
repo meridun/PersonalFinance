@@ -6,6 +6,7 @@
 #   * backups:     --backup-dir flag > PF_BACKUP_DIR env var > [paths].backup_dir
 #   * inbox:       --inbox-dir flag > PF_INBOX_DIR env var > [paths].inbox_dir
 #   * playbooks:   --playbooks-dir flag > PF_PLAYBOOKS_DIR env var > [paths].playbooks_dir
+#   * rules file:  --rules-file flag > PF_RULES_FILE env var > [paths].rules_file
 #   `pf paths` (MCP tool `paths`) shows what these resolve to, without opening the database.
 #
 # Path policy:
@@ -36,6 +37,10 @@ data_dir = 'C:\personalfinance-data'
 # pf-fetch-records skill reads and updates. OUTSIDE this repository - typically a checkout of
 # your private data repository. A relative path resolves against this file's directory.
 # playbooks_dir = 'C:\personalfinance-private\playbooks'
+# Private categorization rules (TOML; format in rules.example.toml). OUTSIDE this repository -
+# typically in your private data repository. Optional: without it nothing is categorized by
+# rules and `pf categorize` refuses. A relative path resolves against this file's directory.
+# rules_file = 'C:\personalfinance-private\rules.toml'
 
 [backup]
 # Pruning after each backup keeps the newest keep_last snapshots, plus the newest snapshot of
