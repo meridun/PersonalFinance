@@ -18,8 +18,10 @@ from pathlib import Path
 # Repo-relative default; callers (CLI, tests) may pass any directory.
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 
-# Tables `status` reports row counts for (001_init).
-CORE_TABLES = ("institution", "account", "category", "import_batch", "txn", "external_ref")
+# Tables `status` reports row counts for (001_init, 002_owner).
+CORE_TABLES = (
+    "owner", "institution", "account", "category", "import_batch", "txn", "external_ref",
+)
 
 # STRICT tables (001_init) need SQLite 3.37.0 or newer.
 MIN_SQLITE = (3, 37, 0)

@@ -31,7 +31,7 @@ def migrated(capsys, db_path):
 
 
 def _account(conn, name="A", **cols):
-    fields = {"name": name, "type": "checking", "created_at": NOW, **cols}
+    fields = {"name": name, "type": "checking", "owner_id": 1, "created_at": NOW, **cols}
     keys = ", ".join(fields)
     marks = ", ".join("?" for _ in fields)
     return conn.execute(f"INSERT INTO account ({keys}) VALUES ({marks})", tuple(fields.values()))
@@ -179,7 +179,8 @@ def test_pending_migration_means_not_migrated(migrated, tmp_path):
 # --- (5) blank names -------------------------------------------------------------------
 
 @pytest.mark.parametrize("table,sql", [
-    ("account", "INSERT INTO account (name, type, created_at) VALUES ('  ', 'cash', 'x')"),
+    ("account", "INSERT INTO account (name, type, owner_id, created_at) "
+                "VALUES ('  ', 'cash', 1, 'x')"),
     ("institution", "INSERT INTO institution (name, created_at) VALUES ('', 'x')"),
     ("category", "INSERT INTO category (name, kind) VALUES (' ', 'expense')"),
 ])
@@ -325,3 +326,10 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["import_file"].annotations.readOnlyHint is False
     # --rebind-account is a human-only CLI decision: never exposed to an agent.
     assert set(tools["import_file"].inputSchema["properties"]) == {"file", "account", "dry_run"}
+    # Owners are read-only over MCP: listing and filtering, never adding, renaming or
+    # reassigning (those stay CLI-only, like account add).
+    assert tools["owner_list"].inputSchema.get("properties", {}) == {}
+    assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
+    assert set(tools["txn_list"].inputSchema["properties"]) == {
+        "account", "owner", "since", "until", "limit", "offset"}
+    assert not any("owner" in name and name != "owner_list" for name in tools)

@@ -1,8 +1,8 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
-Read tools: ``status``, ``account_list``, ``txn_list``, ``import_batch_list``, ``paths`` (no
-database needed). One write tool:
-``import_file``. Migrate, backup, restore, account add and ``--rebind-account`` stay CLI-only.
+Read tools: ``status``, ``owner_list``, ``account_list``, ``txn_list``, ``import_batch_list``,
+``paths`` (no database needed). One write tool: ``import_file``. Migrate, backup, restore,
+account add, account set-owner, owner add / rename and ``--rebind-account`` stay CLI-only.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -31,7 +31,9 @@ from . import __version__, config, db, importer
 from . import accounts as _accounts
 from . import ledger as _ledger
 
-READ_ONLY_TOOLS = ("status", "account_list", "txn_list", "import_batch_list", "paths")
+READ_ONLY_TOOLS = (
+    "status", "owner_list", "account_list", "txn_list", "import_batch_list", "paths",
+)
 WRITE_TOOLS = ("import_file",)
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
@@ -69,11 +71,19 @@ def status(conn: sqlite3.Connection) -> dict[str, Any]:
         raise ToolError(str(exc)) from exc
 
 
-def account_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """[read] All accounts. Mirrors ``pf account list --json``."""
+def owner_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """[read] All owners. Mirrors ``pf owner list --json``."""
     try:
-        return _accounts.list_accounts(conn)
+        return _accounts.list_owners(conn)
     except db.DbError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def account_list(conn: sqlite3.Connection, owner: str | None = None) -> list[dict[str, Any]]:
+    """[read] All accounts, or one owner's. Mirrors ``pf account list --json``."""
+    try:
+        return _accounts.list_accounts(conn, owner=owner)
+    except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
 
@@ -84,11 +94,13 @@ def txn_list(
     until: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    owner: str | None = None,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
         return _ledger.list_transactions(
-            conn, account=account, since=since, until=until, limit=limit, offset=offset
+            conn, account=account, owner=owner, since=since, until=until, limit=limit,
+            offset=offset,
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -204,9 +216,15 @@ def build_server():
     def status_tool() -> dict:
         return _run(status)
 
+    @server.tool(name="owner_list", annotations=ro)
+    def owner_list_tool() -> list[dict]:
+        """Owners (whose money an account holds), with account counts; one is the default."""
+        return _run(owner_list)
+
     @server.tool(name="account_list", annotations=ro)
-    def account_list_tool() -> list[dict]:
-        return _run(account_list)
+    def account_list_tool(owner: str | None = None) -> list[dict]:
+        """Accounts with their owner; pass owner (a name) to list only that owner's."""
+        return _run(lambda conn: account_list(conn, owner))
 
     @server.tool(name="txn_list", annotations=ro)
     def txn_list_tool(
@@ -215,9 +233,11 @@ def build_server():
         until: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        owner: str | None = None,
     ) -> list[dict]:
-        """Ledger transactions, newest first; amounts are integer minor units (cents)."""
-        return _run(lambda conn: txn_list(conn, account, since, until, limit, offset))
+        """Ledger transactions, newest first; amounts are integer minor units (cents).
+        Each row names its account and that account's owner; filter by either."""
+        return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner))
 
     @server.tool(name="import_batch_list", annotations=ro)
     def import_batch_list_tool() -> list[dict]:

@@ -15,6 +15,8 @@ re-inventing the logic on every request.
 
 - **One ledger for every account** — checking, savings, credit card, investment, retirement,
   loan, cash — with institutions and hierarchical income/expense/transfer categories.
+- **Owners** — every account belongs to one owner (default `Primary`), so money held for
+  someone else is tracked separately and listings can be filtered by owner.
 - **Import without double-counting** (OFX/QFX built; CSV not yet) — each downloaded
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
   account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
@@ -42,10 +44,11 @@ app follow [AGENTS.md](AGENTS.md).
 
 ## Status
 
-**Ingest core.** Package layout, `migrations/001_init.sql`, config resolution, CLI
-`pf migrate`, `pf status`, `pf account add|list`, `pf backup`, `pf restore`, `pf import`
-(OFX/QFX), `pf paths`, `pf txn list`, `pf batch list`; MCP read tools `status`,
-`account_list`, `txn_list`, `import_batch_list`, `paths` and one write tool, `import_file`
+**Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`), config resolution, CLI
+`pf migrate`, `pf status`, `pf owner add|list|rename`, `pf account add|list|set-owner`,
+`pf backup`, `pf restore`, `pf import` (OFX/QFX), `pf paths`, `pf txn list`, `pf batch list`;
+MCP read tools `status`, `owner_list`, `account_list`, `txn_list`, `import_batch_list`, `paths`
+and one write tool, `import_file`
 (inbox-confined); the `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: CSV import, categorisation, budgeting, reports, an undo verb, and all
 sibling-app integration code.
@@ -58,7 +61,9 @@ python -m venv .venv
 set PF_DB=C:\personalfinance-data\personalfinance.db
 pf migrate
 pf account add --name "Everyday checking" --type checking --institution "Example Bank"
-pf account list
+pf owner add --name "Alex"                     # someone else whose money you also track
+pf account add --name "Alex savings" --type savings --owner "Alex"
+pf account list --owner "Alex"
 pf status
 # or set [paths].backup_dir in config.toml
 set PF_BACKUP_DIR=D:\SyncedFolder\personalfinance-backups

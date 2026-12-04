@@ -22,6 +22,7 @@ def list_transactions(
     conn: sqlite3.Connection,
     *,
     account: str | None = None,
+    owner: str | None = None,
     since: str | None = None,
     until: str | None = None,
     limit: int = 100,
@@ -29,8 +30,9 @@ def list_transactions(
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
-    ``account`` is an account name (must exist); ``since`` / ``until`` are inclusive ISO dates;
-    ``limit`` is 1..1000 and ``offset`` at least 0. Each row has ``txn_id``, ``account``,
+    ``account`` is an account name and ``owner`` an owner name (each must exist; both may be
+    given); ``since`` / ``until`` are inclusive ISO dates; ``limit`` is 1..1000 and ``offset``
+    at least 0. Each row has ``txn_id``, ``account``, ``owner`` (the account's owner),
     ``posted_on``, ``amount_minor``, ``currency``, ``payee``, ``description``, ``category``
     (name or None) and ``import_batch_id``.
     """
@@ -49,6 +51,9 @@ def list_transactions(
             raise ValueError(f"no account named {name!r} - see `pf account list`")
         where.append("t.account_id = ?")
         params.append(row["account_id"])
+    if owner is not None:
+        where.append("a.owner_id = ?")
+        params.append(accounts.owner_id(conn, owner))
     if since:
         where.append("t.posted_on >= ?")
         params.append(since)
@@ -56,9 +61,10 @@ def list_transactions(
         where.append("t.posted_on <= ?")
         params.append(until)
     sql = (
-        "SELECT t.txn_id, a.name AS account, t.posted_on, t.amount_minor, t.currency, "
-        "t.payee, t.description, c.name AS category, t.import_batch_id FROM txn t "
+        "SELECT t.txn_id, a.name AS account, o.name AS owner, t.posted_on, t.amount_minor, "
+        "t.currency, t.payee, t.description, c.name AS category, t.import_batch_id FROM txn t "
         "JOIN account a ON a.account_id = t.account_id "
+        "JOIN owner o ON o.owner_id = a.owner_id "
         "LEFT JOIN category c ON c.category_id = t.category_id"
         + (" WHERE " + " AND ".join(where) if where else "")
         + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"

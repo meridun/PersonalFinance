@@ -22,15 +22,21 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | MCP tool | Kind | Purpose |
 |---|---|---|
 | `status` | read | schema version and row counts (`pf status`) |
-| `account_list` | read | all accounts (`pf account list`) |
-| `txn_list` | read | transactions, newest first, filter by account and dates (`pf txn list`) |
+| `owner_list` | read | owners (whose money an account holds), with account counts and the default (`pf owner list`) |
+| `account_list` | read | all accounts with their owner, optionally one owner's (`pf account list`) |
+| `txn_list` | read | transactions with account and owner, newest first, filter by account, owner and dates; filters are ANDed, so an account of another owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `paths` | read | where the database, inbox, backup and playbooks directories are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX file from the inbox directory into a named account (`pf import`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
-`pf backup`, `pf restore`, `pf account add`, and `pf import --rebind-account`. If a task needs
-one of them, stop and ask the owner to run it.
+`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf owner add`,
+`pf owner rename`, and `pf import --rebind-account`. If a task needs one of them, stop and ask
+the owner to run it.
+
+Totals are per owner: keep accounts of different owners apart unless the owner asks for a
+combined view, and never count money moved between two owners' accounts as income or spending
+for either.
 
 ## Import procedure
 

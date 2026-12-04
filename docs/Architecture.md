@@ -15,6 +15,7 @@ Hub doc for PersonalFinance. Subsystem pages:
 | Schema evolution | forward-only numbered `.sql` migrations |
 | Ingest | files the owner downloads (CSV, OFX/QFX; PDFs via FilingCabinet); no credentials, no aggregator API |
 | Integrations | one generic `external_ref` table, not a schema change per app |
+| Owners | first-class `owner` table; every account has exactly one owner; totals are per owner (see "Owners") |
 
 ## Layout
 
@@ -22,14 +23,15 @@ Hub doc for PersonalFinance. Subsystem pages:
 personalfinance/        Python package (the engine)
   config.py             config + database path resolution
   db.py                 connect (rw / read-only), migrations runner (sets WAL), gates, status
-  accounts.py           account/institution add + list
+  accounts.py           owner add|list|rename; account/institution add, list, set-owner
   backup.py             verified snapshots, retention pruning, restore
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
   ledger.py             read queries: transactions, import batches
-  cli.py                argparse entry: pf migrate | status | account add|list | backup | restore
-                        | import | txn list | batch list
+  cli.py                argparse entry: pf migrate | status | owner add|list|rename
+                        | account add|list|set-owner | backup | restore | import | txn list
+                        | batch list
   mcp_server.py         FastMCP wrapper (read tools + one confined write tool); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -74,22 +76,24 @@ config.example.toml     copy to config.toml (gitignored)
 - **A database is migrated** when `schema_migrations` records every file in `migrations/`. Any
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
-- **Read paths cannot write.** `pf status`, `pf account list`, `pf txn list`, `pf batch list`
-  and the MCP read tools check the database on a read-only connection (URI `mode=ro`) and read
-  through it; pointing them at the wrong file never converts or decorates it. Write commands
-  (`pf account add`, `pf import`) and the MCP write tool `import_file` run the same checks
+- **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list`, `pf txn list`,
+  `pf batch list` and the MCP read tools check the database on a read-only connection (URI
+  `mode=ro`) and read through it; pointing them at the wrong file never converts or decorates
+  it. Write commands (`pf owner add|rename`, `pf account add|set-owner`, `pf import`) and the
+  MCP write tool `import_file` run the same checks
   read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
 ## Data model
 
-`migrations/001_init.sql`:
+`migrations/001_init.sql`, `migrations/002_owner.sql`:
 
 | Table | Purpose |
 |---|---|
+| `owner` | whose money an account holds (unique non-blank name); at most one row has `is_default = 1` (partial unique index); 002 creates `Primary` as the default |
 | `institution` | bank, card issuer, broker (unique name) |
-| `account` | one account (unique name); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
+| `account` | one account (unique name); `owner_id` (required); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
 | `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer`; sibling names unique |
 | `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`; `UNIQUE(account_id, dedup_key)` |
@@ -98,6 +102,35 @@ config.example.toml     copy to config.toml (gitignored)
 
 Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits, transfer
 pairing, rules. Each arrives as a new migration when a need is discovered.
+
+## Owners
+
+One install may track accounts that hold money for someone other than the primary user (for
+example funds managed for a family member). Those accounts are tracked like any other but must
+stay out of the primary user's income and spending.
+
+- **Owners are a first-class table** (`owner`), not a text label on the account. Migration
+  `002_owner` creates one default owner, `Primary`, and assigns every existing account to it;
+  `pf owner rename` renames it. There is no delete verb.
+- **Every account has exactly one owner.** `account.owner_id` references `owner` and may never
+  be NULL. 002 adds the column in place and enforces "not NULL" with `BEFORE INSERT` /
+  `BEFORE UPDATE OF owner_id` triggers rather than a table rebuild: the runner applies each
+  migration in one transaction with foreign keys on, where SQLite cannot drop and recreate
+  `account` while `txn` references it (the migration header has the details).
+- **Owners are never created implicitly.** `pf account add --owner NAME` and every `--owner`
+  filter require an existing owner; an unknown name is an error (it lists no other owners), so
+  a typo cannot start a new owner. Omitting `--owner` on `account add` means the default owner.
+- **Listings span all owners unless filtered.** `pf account list`, `pf txn list` and their MCP
+  tools take an optional `owner` filter; account and transaction rows carry the account's
+  `owner`. On `txn list` the `owner` and `account` filters are combined with AND, so naming an
+  account that belongs to another owner returns no rows rather than an error. Totals and
+  reports (not built yet) are to be computed per owner.
+- **A transfer between accounts of different owners is still a transfer**, never income or
+  expense for either owner. It is identified as cross-owner by derivation, by comparing the two
+  accounts' owners, not by a stored flag. Pairing the two legs is the transfer-matching work
+  (issue #7).
+- **Owner writes are CLI-only.** `pf owner add|rename` and `pf account add|set-owner` are owner
+  decisions; the MCP surface only lists (`owner_list`) and filters.
 
 ## Conventions (enforced in the schema where SQLite can)
 
@@ -114,8 +147,8 @@ pairing, rules. Each arrives as a new migration when a need is discovered.
   `CHECK (date(x) IS NOT NULL AND date(x) = x)`, so only canonical `YYYY-MM-DD` values naming a
   real day pass (`2024-13-45` and `2024-02-30` fail); the Python layer validates the same way with
   a friendly error. `*_at` timestamps are UTC ISO-8601.
-- **Names are non-blank and trimmed**: `CHECK (length(trim(name)) > 0)` on `institution`,
-  `account` and `category`; the Python layer trims before writing.
+- **Names are non-blank and trimmed**: `CHECK (length(trim(name)) > 0)` on `owner`,
+  `institution`, `account` and `category`; the Python layer trims before writing.
 - **Currency codes are three upper-case letters**: `CHECK (currency GLOB '[A-Z][A-Z][A-Z]')`; the
   CLI upper-cases input and rejects anything else.
 - **Foreign keys are enforced**: `PRAGMA foreign_keys=ON` on every read-write connect.

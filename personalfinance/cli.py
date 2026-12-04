@@ -1,7 +1,7 @@
 """`pf` / `personalfinance` command-line entry point.
 
-Commands: migrate, status, account add|list, backup, restore, import, paths, txn list,
-batch list.
+Commands: migrate, status, owner add|list|rename, account add|list|set-owner, backup, restore,
+import, paths, txn list, batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -137,6 +137,7 @@ def _cmd_account_add(args: argparse.Namespace) -> int:
             conn,
             name=args.name,
             type=args.type,
+            owner=args.owner,
             institution=args.institution,
             currency=args.currency,
             opened_on=args.opened,
@@ -144,26 +145,79 @@ def _cmd_account_add(args: argparse.Namespace) -> int:
         )
     finally:
         conn.close()
-    print(f"added account #{account['account_id']}: {account['name']} ({account['type']})")
+    print(f"added account #{account['account_id']}: {account['name']} ({account['type']}), "
+          f"owner {sanitize_text(account['owner'])}")
     return 0
 
 
 def _cmd_account_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
-        rows = accounts.list_accounts(conn)
+        rows = accounts.list_accounts(conn, owner=args.owner)
     finally:
         conn.close()
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
     if not rows:
-        print("no accounts yet - `pf account add --name <name> --type <type>`")
+        if args.owner is not None:
+            print("no accounts for this owner")
+        else:
+            print("no accounts yet - `pf account add --name <name> --type <type>`")
         return 0
     for a in rows:
         inst = f"  @ {a['institution']}" if a["institution"] else ""
+        owner = f"  owner {sanitize_text(a['owner'])}"
         closed = f"  closed {a['closed_on']}" if a["closed_on"] else ""
-        print(f"#{a['account_id']}  {a['name']}  {a['type']}  {a['currency']}{inst}{closed}")
+        print(f"#{a['account_id']}  {a['name']}  {a['type']}  {a['currency']}{inst}{owner}"
+              f"{closed}")
+    return 0
+
+
+def _cmd_account_set_owner(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        account = accounts.set_account_owner(conn, account=args.account, owner=args.owner)
+    finally:
+        conn.close()
+    print(f"account #{account['account_id']}: {account['name']} now belongs to "
+          f"{sanitize_text(account['owner'])}")
+    return 0
+
+
+def _cmd_owner_add(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        owner = accounts.add_owner(conn, name=args.name)
+    finally:
+        conn.close()
+    print(f"added owner #{owner['owner_id']}: {sanitize_text(owner['name'])}")
+    return 0
+
+
+def _cmd_owner_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = accounts.list_owners(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for o in rows:
+        default = "  (default)" if o["is_default"] else ""
+        print(f"#{o['owner_id']}  {sanitize_text(o['name'])}  {o['account_count']} "
+              f"account(s){default}")
+    return 0
+
+
+def _cmd_owner_rename(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        owner = accounts.rename_owner(conn, name=args.name, to=args.to)
+    finally:
+        conn.close()
+    print(f"renamed owner #{owner['owner_id']} to {sanitize_text(owner['name'])}")
     return 0
 
 
@@ -297,7 +351,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
         rows = ledger.list_transactions(
-            conn, account=args.account, since=args.since, until=args.until,
+            conn, account=args.account, owner=args.owner, since=args.since, until=args.until,
             limit=args.limit, offset=args.offset,
         )
     finally:
@@ -397,12 +451,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_status)
 
+    p_owner = sub.add_parser("owner", help="manage owners (whose money an account holds)")
+    owner_sub = p_owner.add_subparsers(dest="owner_command", required=True)
+
+    p = owner_sub.add_parser("add", help="add an owner")
+    p.add_argument("--name", required=True, help="unique owner name, e.g. 'Alex'")
+    p.set_defaults(func=_cmd_owner_add)
+
+    p = owner_sub.add_parser("list", help="list owners")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_owner_list)
+
+    p = owner_sub.add_parser("rename", help="rename an owner (e.g. the default 'Primary')")
+    p.add_argument("--name", required=True, help="the owner's current name")
+    p.add_argument("--to", required=True, help="the new name")
+    p.set_defaults(func=_cmd_owner_rename)
+
     p_account = sub.add_parser("account", help="manage accounts")
     account_sub = p_account.add_subparsers(dest="account_command", required=True)
 
     p = account_sub.add_parser("add", help="add an account")
     p.add_argument("--name", required=True, help="unique label, e.g. 'Everyday checking'")
     p.add_argument("--type", required=True, choices=accounts.ACCOUNT_TYPES)
+    p.add_argument("--owner", help="name of an existing owner (default: the default owner)")
     p.add_argument("--institution", help="bank/broker name (created on first use)")
     p.add_argument("--currency", default="USD", help="ISO 4217 code (default USD)")
     p.add_argument("--opened", help="ISO date the account was opened, e.g. 2020-01-31")
@@ -410,8 +481,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_account_add)
 
     p = account_sub.add_parser("list", help="list accounts")
+    p.add_argument("--owner", help="only this owner's accounts (name)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_list)
+
+    p = account_sub.add_parser("set-owner", help="reassign an account to another owner")
+    p.add_argument("--account", required=True, help="name of the account")
+    p.add_argument("--owner", required=True, help="name of an existing owner")
+    p.set_defaults(func=_cmd_account_set_owner)
 
     p = sub.add_parser("backup", help="write a verified snapshot, then prune old snapshots")
     p.add_argument("--no-prune", action="store_true", help="keep every existing snapshot")
@@ -445,6 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     txn_sub = p_txn.add_subparsers(dest="txn_command", required=True)
     p = txn_sub.add_parser("list", help="list transactions, newest first")
     p.add_argument("--account", help="only this account (name)")
+    p.add_argument("--owner", help="only accounts of this owner (name); combined with "
+                                   "--account, both must match")
     p.add_argument("--since", help="ISO date, inclusive")
     p.add_argument("--until", help="ISO date, inclusive")
     p.add_argument("--limit", type=int, default=100, help="1..1000 (default 100)")
