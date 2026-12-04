@@ -318,6 +318,9 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert sorted(tools) == sorted(mcp_server.TOOL_NAMES)
     assert all(tools[name].annotations.readOnlyHint is True
                for name in mcp_server.READ_ONLY_TOOLS)
+    assert "paths" in mcp_server.READ_ONLY_TOOLS
+    assert tools["paths"].annotations.readOnlyHint is True
+    assert tools["paths"].inputSchema.get("properties", {}) == {}
     assert mcp_server.WRITE_TOOLS == ("import_file",)
     assert tools["import_file"].annotations.readOnlyHint is False
     # --rebind-account is a human-only CLI decision: never exposed to an agent.

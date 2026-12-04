@@ -22,7 +22,7 @@ def test_tools_mirror_engine(conn):
 
 def test_tool_names():
     assert set(mcp_server.READ_ONLY_TOOLS) == {
-        "status", "account_list", "txn_list", "import_batch_list"}
+        "status", "account_list", "txn_list", "import_batch_list", "paths"}
     assert mcp_server.WRITE_TOOLS == ("import_file",)
     assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {"import_file"}
 
@@ -256,3 +256,36 @@ def test_import_file_with_lost_key_is_always_refused(live):
             mcp_server.import_file("card.qfx", "Card", dry_run=dry_run)
     assert not (db_path.parent / "personalfinance.key").exists()
     assert _txn_count(db_path) == 3
+
+
+# --- paths ----------------------------------------------------------------------------------
+
+def test_paths_needs_no_database(tmp_path, monkeypatch):
+    missing = tmp_path / "nope.db"
+    monkeypatch.setenv("PF_DB", str(missing))
+    monkeypatch.setenv("PF_PLAYBOOKS_DIR", str(tmp_path))
+    got = mcp_server.paths()
+    assert got["db"] == {"path": str(missing), "exists": False}
+    assert got["playbooks_dir"] == {"path": str(tmp_path), "exists": True}
+    assert got["inbox_dir"] == got["backup_dir"] == {"path": None, "exists": False}
+    assert not missing.exists()
+
+
+def test_paths_never_lists_the_key_or_database_contents(live):
+    db_path, inbox = live
+    mcp_server.import_file("jan.ofx", "Checking")
+    key = (db_path.parent / "personalfinance.key").read_text("ascii").strip()
+    got = mcp_server.paths()
+    assert set(got) == {"db", "inbox_dir", "backup_dir", "playbooks_dir"}
+    assert got["inbox_dir"] == {"path": str(inbox), "exists": True}
+    text = repr(got)
+    assert key not in text and ".key" not in text and "Checking" not in text
+    assert FAKE_ACCTID not in text
+
+
+def test_paths_bad_config_is_tool_error(tmp_path, monkeypatch):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text("[paths\n", encoding="utf-8")
+    monkeypatch.setenv("PF_CONFIG", str(cfg))
+    with pytest.raises(mcp_server.ToolError, match="malformed"):
+        mcp_server.paths()

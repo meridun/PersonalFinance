@@ -1,6 +1,7 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
-Read tools: ``status``, ``account_list``, ``txn_list``, ``import_batch_list``. One write tool:
+Read tools: ``status``, ``account_list``, ``txn_list``, ``import_batch_list``, ``paths`` (no
+database needed). One write tool:
 ``import_file``. Migrate, backup, restore, account add and ``--rebind-account`` stay CLI-only.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
@@ -30,7 +31,7 @@ from . import __version__, config, db, importer
 from . import accounts as _accounts
 from . import ledger as _ledger
 
-READ_ONLY_TOOLS = ("status", "account_list", "txn_list", "import_batch_list")
+READ_ONLY_TOOLS = ("status", "account_list", "txn_list", "import_batch_list", "paths")
 WRITE_TOOLS = ("import_file",)
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
@@ -101,7 +102,18 @@ def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         raise ToolError(str(exc)) from exc
 
 
-_INBOX_HINT = "set PF_INBOX_DIR, or [paths].inbox_dir in the config.toml (see config.example.toml)"
+def paths() -> dict[str, Any]:
+    """[read] Where the database, inbox, backups and playbooks are. Mirrors ``pf paths --json``.
+
+    Needs no database (works before ``pf migrate``) and never lists the key file.
+    """
+    try:
+        return config.resolve_paths()
+    except config.ConfigError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+_INBOX_HINT ="set PF_INBOX_DIR, or [paths].inbox_dir in the config.toml (see config.example.toml)"
 
 
 def inbox_file(file: str, inbox_dir: str | Path) -> Path:
@@ -211,6 +223,12 @@ def build_server():
     def import_batch_list_tool() -> list[dict]:
         """Imported statement files, newest first, with their transaction counts."""
         return _run(import_batch_list)
+
+    @server.tool(name="paths", annotations=ro)
+    def paths_tool() -> dict:
+        """Resolved locations of the database, inbox, backup and playbooks directories, each
+        with whether it exists (path null when not configured). Opens no database."""
+        return paths()
 
     @server.tool(name="import_file", annotations={"readOnlyHint": False,
                                                   "destructiveHint": False,

@@ -51,6 +51,15 @@ config.example.toml     copy to config.toml (gitignored)
 - Inbox (the folder downloaded statement files are dropped into): `--inbox-dir` flag >
   `PF_INBOX_DIR` env var > `[paths].inbox_dir`, with the same relative-path rule as the backup
   directory. It lives outside the repository.
+- Playbooks (the owner's private notes on how retrieval works at each institution, one
+  `<slug>.md` per institution, read and updated by the `pf-fetch-records` skill):
+  `--playbooks-dir` flag > `PF_PLAYBOOKS_DIR` env var > `[paths].playbooks_dir`, with the same
+  relative-path rule. It lives outside the repository, typically in the owner's private data
+  repository; institution-specific knowledge never enters this repo.
+- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`, `backup_dir` and
+  `playbooks_dir` resolve to (an absolute path, or null when not configured) and whether each
+  exists. It opens no database, so it works before `pf migrate`, and it never lists the key
+  file.
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
@@ -181,6 +190,10 @@ amounts and the wrong account. Statement files are untrusted input. For `pf impo
 a directory part is used as given; a bare file name is taken from the current directory if it
 exists there, otherwise from the inbox directory (the same rule `pf restore` applies to the
 backup directory). For `import_file`, a relative name is always relative to the inbox.
+Statement files reach the inbox through owner-directed retrieval (the `pf-fetch-records` skill:
+the owner signs in, the agent finds the export, asks before each download, files it in the inbox,
+dry-runs, and imports only after the owner agrees); an agent learns the inbox and playbooks
+locations from `paths`.
 
 Pipeline (`importer.import_ofx`):
 

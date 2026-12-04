@@ -1,11 +1,14 @@
 """`pf` / `personalfinance` command-line entry point.
 
-Commands: migrate, status, account add|list, backup, restore, import, txn list, batch list.
+Commands: migrate, status, account add|list, backup, restore, import, paths, txn list,
+batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
-config.toml [paths].inbox_dir. Config path: --config flag > PF_CONFIG env var > ./config.toml
-(see :mod:`personalfinance.config`).
+config.toml [paths].inbox_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
+PF_PLAYBOOKS_DIR env var > config.toml [paths].playbooks_dir. Config path: --config flag >
+PF_CONFIG env var > ./config.toml (see :mod:`personalfinance.config`). `paths` reports these
+locations without opening the database.
 
 Expected failures (bad config, missing or foreign database, schema rejections) print one
 ``error: ...`` line to stderr and exit 1. Only `migrate` may create a database or change its
@@ -333,6 +336,21 @@ def _cmd_batch_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_paths(args: argparse.Namespace) -> int:
+    report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
+                                  args.playbooks_dir, args.config)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    for name, entry in report.items():
+        if entry["path"] is None:
+            print(f"{name:<14} not configured")
+        else:
+            state = "exists" if entry["exists"] else "missing"
+            print(f"{name:<14} {entry['path']} ({state})")
+    return 0
+
+
 def _cmd_restore(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
     result = backup.restore(_snapshot_path(args), db_path, force=args.force)
@@ -358,6 +376,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--inbox-dir", help="downloaded-statement folder (overrides PF_INBOX_DIR/config)"
+    )
+    parser.add_argument(
+        "--playbooks-dir",
+        help="private retrieval-playbook folder (overrides PF_PLAYBOOKS_DIR/config)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -413,6 +435,11 @@ def build_parser() -> argparse.ArgumentParser:
                    "account is bound to (e.g. a reissued card)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import)
+
+    p = sub.add_parser("paths", help="where the database, inbox, backups and playbooks are "
+                       "(opens no database)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_paths)
 
     p_txn = sub.add_parser("txn", help="ledger transactions")
     txn_sub = p_txn.add_subparsers(dest="txn_command", required=True)
