@@ -23,7 +23,7 @@ def test_tools_mirror_engine(conn):
 def test_tool_names():
     assert set(mcp_server.READ_ONLY_TOOLS) == {
         "status", "owner_list", "account_list", "account_owner_history", "category_list",
-        "txn_list", "import_batch_list", "paths"}
+        "txn_list", "import_batch_list", "transfer_candidates", "transfer_list", "paths"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "categorize", "txn_set_category")
     assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {
         "import_file", "categorize", "txn_set_category"}
