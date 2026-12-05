@@ -175,6 +175,33 @@ def test_playbooks_dir_wrong_type_rejected(tmp_path, body):
     assert not isinstance(info.value, config.NoPlaybooksDir)
 
 
+# --- CSV mapping profiles file ----------------------------------------------------------
+
+def test_profiles_file_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\nprofiles_file = '{tmp_path / 'cfg.toml'}'\n")
+    assert config.resolve_profiles_file(None, str(cfg)) == tmp_path / "cfg.toml"
+    monkeypatch.setenv("PF_PROFILES_FILE", str(tmp_path / "env.toml"))
+    assert config.resolve_profiles_file(None, str(cfg)) == tmp_path / "env.toml"
+    assert config.resolve_profiles_file(str(tmp_path / "flag.toml"), str(cfg)) == (
+        tmp_path / "flag.toml")
+
+
+def test_relative_profiles_file_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\nprofiles_file = 'p.toml'\n")
+    assert config.resolve_profiles_file(None, str(cfg)) == cfgdir / "p.toml"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\nprofiles_file = ''\n"])
+def test_no_profiles_file_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoProfilesFile, match="profiles_file"):
+        config.resolve_profiles_file(None, str(cfg))
+    assert issubclass(config.NoProfilesFile, config.ConfigError)
+
+
 # --- resolve_paths --------------------------------------------------------------------
 
 def test_resolve_paths_nothing_configured():

@@ -13,6 +13,9 @@ Playbooks (the owner's private per-institution retrieval notes, outside this rep
 the same way.
 Rules file (the owner's private categorization rules, outside this repository): ``--rules-file``
 flag > ``PF_RULES_FILE`` env var > ``[paths].rules_file``, resolved the same way.
+CSV mapping profiles (the owner's private per-institution CSV layouts, outside this repository):
+``--profiles-file`` flag > ``PF_PROFILES_FILE`` env var > ``[paths].profiles_file``, resolved the
+same way.
 """
 
 from __future__ import annotations
@@ -47,6 +50,10 @@ class NoPlaybooksDir(ConfigError):
 
 class NoRulesFile(ConfigError):
     """Nothing configured a rules file. Each front door words its own hint."""
+
+
+class NoProfilesFile(ConfigError):
+    """Nothing configured a CSV profiles file. Each front door words its own hint."""
 
 
 def resolve_config_path(config_arg: str | None = None) -> tuple[Path, bool]:
@@ -140,6 +147,14 @@ def resolve_rules_file(rules_arg: str | None = None, config_arg: str | None = No
                         config_arg)
 
 
+def resolve_profiles_file(profiles_arg: str | None = None,
+                          config_arg: str | None = None) -> Path:
+    """The private CSV mapping profiles file: flag > ``PF_PROFILES_FILE`` >
+    ``[paths].profiles_file``."""
+    return _resolve_dir(profiles_arg, "PF_PROFILES_FILE", "profiles_file", NoProfilesFile,
+                        "CSV profiles file", config_arg)
+
+
 def resolve_paths(db_arg: str | None = None, backup_arg: str | None = None,
                   inbox_arg: str | None = None, playbooks_arg: str | None = None,
                   config_arg: str | None = None, rules_arg: str | None = None) -> dict[str, dict]:
@@ -181,3 +196,4 @@ def resolve_keep_last(config_arg: str | None = None) -> int:
     if keep_last < 1:
         raise ConfigError(f"[backup].keep_last in {path} must be at least 1")
     return keep_last
+
