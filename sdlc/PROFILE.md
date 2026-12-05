@@ -63,8 +63,9 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 - **VP3 modules:** design UX track **off** (`DESIGN_ARTIFACTS` unbound — spec track only); PSI
   lane **off**; lessons loop **on** (`LESSONS_DIR` bound; the directory is created by the first
   entry).
-- **VP4 dispatcher:** trigger is **manual, focused runs only** (`focus.md`, one issue at a time) —
-  no scheduled task is registered for this repo. Machine lock `.git/sdlc-maint.lock`;
+- **VP4 dispatcher:** trigger is an **hourly scheduled task**, a thin pointer to `dispatch.md`
+  registered on the machine that runs it (not stored in this repo); focused runs (`focus.md`, one
+  issue at a time) stay available on request. Machine lock `.git/sdlc-maint.lock`;
   issue-scoped worktrees at `<WORKTREE_ROOT>/<issue#>`; lane tiers per `dispatch.md`'s table;
   shared dependency install not applicable (the Node side is zero-dependency, so the
   `node-modules` step is a no-op; each worktree needs its own `.venv` with `pip install -e ".[dev]"`, per `BUILD_CMD`; `.venv/`
