@@ -65,7 +65,7 @@ def test_status_counts(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "status", "--json")
     assert rc == 0
     result = json.loads(out)
-    assert result["schema_version"] == "004_category_source.sql"
+    assert result["schema_version"] == "005_transfer_link.sql"
     assert result["counts"]["account"] == 1
     assert result["counts"]["institution"] == 1
 

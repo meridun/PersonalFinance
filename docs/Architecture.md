@@ -28,6 +28,8 @@ personalfinance/        Python package (the engine)
                         owner history, unset-owner-change
   categories.py         category paths; category add|list|rename
   rules.py              the private rules file: load + validate, apply, categorize
+  transfers.py          transfer candidates (unambiguous / ambiguous), link, bulk link,
+                        unlink, list links
   backup.py             verified snapshots, retention pruning, restore
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
@@ -38,7 +40,7 @@ personalfinance/        Python package (the engine)
                         | account add|list|set-owner|owner-history|unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|set-owner|set-category
-                        | batch list
+                        | transfer candidates|confirm|unlink|list | batch list
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -88,11 +90,13 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf txn list`, `pf batch list` and the MCP read tools check the database
+  `pf category list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list` and the MCP
+  read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|unset-owner-change`, `pf category add|rename`, `pf categorize`,
-  `pf txn set-owner|set-category`, `pf import`) and the MCP write tools (`import_file`,
+  `pf txn set-owner|set-category`, `pf transfer confirm|unlink`, `pf import`) and the MCP write
+  tools (`import_file`,
   `categorize`, `txn_set_category`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
@@ -100,7 +104,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 ## Data model
 
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
-`migrations/004_category_source.sql`:
+`migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -112,12 +116,12 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
+| `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
-Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits, transfer
-pairing. Each arrives as a new migration when a need is discovered. Categorization rules are
+Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
 not in the database at all: they live in the owner's private rules file.
 
 ## Owners
@@ -184,11 +188,39 @@ stay out of the primary user's income and spending.
   reports (not built yet) are to be computed per owner.
 - **A transfer between accounts of different owners is still a transfer**, never income or
   expense for either owner. It is identified as cross-owner by derivation, by comparing the two
-  legs' derived owners, not by a stored flag. Pairing the two legs is the transfer-matching work
-  (issue #7).
+  legs' derived owners, not by a stored flag. Pairing the two legs is described under
+  "Transfers"; each pair reports `cross_owner`.
 - **Owner writes are CLI-only.** `pf owner add|rename`, `pf account
   add|set-owner|unset-owner-change` and `pf txn set-owner` are owner decisions; the MCP surface
   only lists (`owner_list`, `account_owner_history`) and filters.
+
+## Transfers
+
+A movement between two tracked accounts is two transactions, one per account. Counted naively
+it inflates both spending and income, so the owner links the two legs (`transfers.py`,
+migration `005_transfer_link`); excluding linked transfers from reports is issue #12.
+
+- **Candidates** (`pf transfer candidates [--window-days N]`, MCP `transfer_candidates`): an out
+  leg and an in leg, neither linked, with `amount_minor` summing to zero (out negative; zero
+  never pairs), the same currency, different accounts, and posting dates at most N days apart
+  (default 3, 0..31). Cross-owner pairs are candidates too, flagged `cross_owner`.
+- **Ambiguity is reported, never guessed.** Candidate pairs form a bipartite graph; a component
+  with exactly one pair is unambiguous, any other is reported whole as an ambiguous group with
+  every leg and every possible pair. `pf transfer confirm --all-unambiguous` links only
+  unambiguous pairs, recomputed inside its own write transaction; an ambiguous leg is linked only
+  by an explicit `pf transfer confirm --txn A --txn B`.
+- **Explicit confirm ignores the window**, which only filters suggestions; it refuses a missing
+  or already-linked transaction, the same account on both legs, differing currencies, and
+  amounts that are not opposite.
+- **One-sided transfers stay visible.** When the other account is not tracked there is no
+  candidate and no link; the transaction is an ordinary row in `pf txn list`.
+- **Reversible; transactions are never changed.** A link is one `transfer_link` row;
+  `pf transfer unlink --txn ID` (either leg) deletes it, which restores the prior state exactly.
+  Triggers refuse invalid or duplicate links (including `REPLACE` and upserts), any update of a
+  link, and changing the account, amount or currency of a linked transaction; `posted_on` stays
+  editable. `pf transfer list` lists the links.
+- **Transfer writes are CLI-only**, like owner writes: the MCP surface only lists
+  (`transfer_candidates`, `transfer_list`).
 
 ## Categories and rules
 
