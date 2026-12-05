@@ -12,7 +12,7 @@ pointing a read command at the wrong file never converts or decorates it.
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Repo-relative default; callers (CLI, tests) may pass any directory.
@@ -39,7 +39,7 @@ class NotMigratedError(DbError):
 
 def utc_now() -> str:
     """ISO-8601 UTC timestamp, the format every ``*_at`` column stores."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def database_exists(db_path: str | Path) -> bool:

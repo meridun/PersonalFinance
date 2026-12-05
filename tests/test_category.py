@@ -15,8 +15,8 @@ import tomllib
 from pathlib import Path
 
 import pytest
-
 from conftest import build_ofx, txn
+
 from personalfinance import accounts, categories, cli, config, db, ledger, mcp_server, rules
 
 NOW = "2026-01-01T00:00:00+00:00"
@@ -585,7 +585,7 @@ def test_cli_categorize_needs_a_valid_rules_file(pf, rules_path, monkeypatch):
     assert rc == 1 and out == "" and err.startswith("error: rules file ")
     assert "rule 1" in err and err.count("\n") == 1
     assert_clean(err)
-    rules_path(text=f"[[rule]]\nlabel = 'x'\nmatch = '\\u001b[2J'\ncategory = 'Food'\n"
+    rules_path(text="[[rule]]\nlabel = 'x'\nmatch = '\\u001b[2J'\ncategory = 'Food'\n"
                     "\"\\u001b\" = 1\n")
     rc, _, err = pf("categorize")
     assert rc == 1 and "rule 1 ('x')" in err

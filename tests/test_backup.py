@@ -8,7 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -17,7 +17,7 @@ from personalfinance import backup, cli, db
 NOW = "2026-01-01T00:00:00+00:00"
 ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "004_category_source.sql"]
-PINNED = datetime(2026, 3, 15, 12, 0, 0, tzinfo=timezone.utc)
+PINNED = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
 
 
 def run(capsys, *argv):
@@ -303,7 +303,7 @@ def test_prune_never_deletes_the_protected_new_snapshot(bdir, live, monkeypatch)
         _touch(bdir, f"personalfinance-202603{day:02d}T000000Z.db")
     # A clock set backwards dates the new snapshot before the others, in the same month.
     monkeypatch.setattr(backup, "_utcnow",
-                        lambda: datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc))
+                        lambda: datetime(2026, 3, 1, 0, 0, 0, tzinfo=UTC))
     new = backup.create_backup(live, bdir)
     assert backup.list_snapshots(bdir)[-1] == new
     deleted = backup.prune(bdir, keep_last=1, protect=new)

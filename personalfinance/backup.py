@@ -21,7 +21,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import db
@@ -36,7 +36,7 @@ _MAX_SUFFIX = 1000
 
 def _utcnow() -> datetime:
     """Current UTC time; a seam so tests can pin the clock."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _parse_name(name: str) -> tuple[datetime, int] | None:
@@ -45,7 +45,7 @@ def _parse_name(name: str) -> tuple[datetime, int] | None:
     if not match:
         return None
     try:
-        stamp = datetime.strptime(match.group(1), _STAMP).replace(tzinfo=timezone.utc)
+        stamp = datetime.strptime(match.group(1), _STAMP).replace(tzinfo=UTC)
     except ValueError:  # matches the shape but is not a real time, e.g. month 13
         return None
     return stamp, int(match.group(2) or 0)

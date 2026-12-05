@@ -14,7 +14,10 @@ jobs:
         with:
           python-version: "3.12"
       # [mcp] so the build_server test exercises the real FastMCP registration.
-      - run: pip install -e ".[mcp]" pytest
+      # [dev] brings pytest and ruff.
+      - run: pip install -e ".[mcp,dev]"
+      # Lint gate (`LINT_CMD` in sdlc/PROFILE.md); rules in pyproject.toml [tool.ruff].
+      - run: ruff check .
       - run: pytest
 
   checks:

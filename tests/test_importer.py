@@ -9,8 +9,8 @@ import stat
 from pathlib import Path
 
 import pytest
-
 from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+
 from personalfinance import accounts, db, importer, ledger, ofx
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -444,7 +444,7 @@ def test_lost_key_refuses_bound_accounts_until_rebind(books, fx, write_ofx, loss
     expected = ("is missing although accounts are already bound" if loss == "missing"
                 else "bound to a different")
     for dry_run in (True, False):
-        msg = refused(books, lambda: imp(books, overlap, account="Checking", dry_run=dry_run),
+        msg = refused(books, lambda d=dry_run: imp(books, overlap, account="Checking", dry_run=d),
                       expected)
         assert "personalfinance.key" in msg and "--rebind-account" in msg
         if loss == "replaced":
@@ -561,7 +561,7 @@ def test_lost_key_cannot_bypass_the_cross_account_guard(books, fx, write_ofx):
     # Checking's statement account into the unbound Savings account: refused, dry or real.
     same = write_ofx("same.ofx", build_ofx([txn("G1")]))
     for dry_run in (True, False):
-        refused(books, lambda: imp(books, same, account="Savings", dry_run=dry_run),
+        refused(books, lambda d=dry_run: imp(books, same, account="Savings", dry_run=d),
                 "is missing although accounts are already bound")
     assert not key_path(books).exists()
     # Even a card statement into the unbound Card account waits for the key or a rebind.

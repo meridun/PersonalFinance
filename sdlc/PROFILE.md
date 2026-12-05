@@ -22,10 +22,10 @@ Required:
 | `DEFAULT_BRANCH` | `dev` | integration branch — PRs target it, branches cut from it |
 | `PROD_BRANCH` | `main` | release branch — **off-limits** to all workers |
 | `WORKTREE_ROOT` | `../PersonalFinance-wt` (i.e. `C:/Claude/PersonalFinance-wt`) | where issue-scoped worktrees live: issue N's worktree is `<WORKTREE_ROOT>/<N>`. With `gh-issue` it must equal `../<repo>-wt`: `sdlc.mjs` derives the root that way and takes no override |
-| `BUILD_CMD` | n/a — interpreted Python; `pip install -e .` (plus `pytest`) is the only setup | build/compile/launch the software for a real run |
+| `BUILD_CMD` | n/a — interpreted Python; `pip install -e ".[dev]"` (pytest and ruff) is the only setup | build/compile/launch the software for a real run |
 | `TEST_CMD` | `pytest <targeted paths>` for the engine; `node --test test/<file>.test.mjs` for the Node tooling | targeted test run (build stage) |
-| `FULL_SUITE_CMD` | `pytest && npm run sync:claude-config:check && npm run check:meta-drift && npm test` — CI's steps minus the network-bound `check:doc-issue-refs` | full test suite (verify stage) |
-| `LINT_CMD` | **unbound** — no Python lint/type gate declared yet; bind one (e.g. ruff) before enabling a scheduled dispatcher | lint/format/type gate; on a repo with a lint backlog bind the ratchet (`<LINT_RATCHET_CMD>`) |
+| `FULL_SUITE_CMD` | `ruff check . && pytest && npm run sync:claude-config:check && npm run check:meta-drift && npm test` — CI's steps minus the network-bound `check:doc-issue-refs` | full test suite (verify stage) |
+| `LINT_CMD` | `ruff check .` — rules and line length in `pyproject.toml` (`[tool.ruff]`); clean on `dev`, so no ratchet. Lint only: `ruff format` is not a gate | lint/format/type gate; on a repo with a lint backlog bind the ratchet (`<LINT_RATCHET_CMD>`) |
 | `SMOKE_CMD` | with a scratch path outside the repo: `pf --db <tmp>/pf.db migrate`, then `pf --db <tmp>/pf.db account add --name Smoke --type cash`, `pf --db <tmp>/pf.db account list`, `pf --db <tmp>/pf.db status` | repeatable real-run / e2e / smoke spec (verify stage) |
 | `LANG_CONVENTIONS` | Python ≥ 3.11, stdlib-only engine (argparse CLI; `mcp` an optional extra imported lazily), pytest in `tests/`; Node 22 ESM zero-dependency tooling with `node:test`; follow existing patterns; conventional commits; Markdown wrapped at ~100 columns | the lint/format/test bar in one line |
 | `INVARIANTS` | (1) **No personal or financial data in the repo** — public, framework-only; databases, statements, exports, backups and `config.toml` live outside the tree; only fabricated fixtures under `tests/fixtures/`. (2) **Money is INTEGER minor units** — never REAL; positive = into the account, negative = out; dates ISO-8601 TEXT (`docs/Architecture.md`). (3) **Migrations are forward-only** — never edit an applied `migrations/NNN_*.sql`; add the next number. (4) **`.claude/skills/` and `.claude/agents/` are generated mirrors** — edit the `.github/` source and run `npm run sync:claude-config`. (5) **Doc tiers hold** — L1 `.github/copilot-instructions.md` ≤100 lines, L2 `SKILL.md` ≤400 lines, the Caveman-mode hook text matches L1 verbatim | project rules that are ACs on **every** change — list them; the key that most repays effort |
@@ -57,8 +57,8 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 ## Variation points (`docs/Development_SdlcComposability.md`)
 
 - **Spine:** `intake → design → queued → build → verify → audit → ship` with the collapsed tail.
-- **VP1 tracker:** exactly as `bindings/gh-issue/BINDING.md`; labels per its `labels.md` (not
-  yet created on the GitHub repo — run the `labels.md` script before the first dispatch).
+- **VP1 tracker:** exactly as `bindings/gh-issue/BINDING.md`; labels per its `labels.md`
+  (created on the GitHub repo).
 - **VP2 topology:** single repo.
 - **VP3 modules:** design UX track **off** (`DESIGN_ARTIFACTS` unbound — spec track only); PSI
   lane **off**; lessons loop **on** (`LESSONS_DIR` bound; the directory is created by the first
@@ -67,8 +67,8 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
   no scheduled task is registered for this repo. Machine lock `.git/sdlc-maint.lock`;
   issue-scoped worktrees at `<WORKTREE_ROOT>/<issue#>`; lane tiers per `dispatch.md`'s table;
   shared dependency install not applicable (the Node side is zero-dependency, so the
-  `node-modules` step is a no-op; each worktree needs its own `pip install -e .`).
-- **VP5 quality bars:** the commands above; no lint gate bound yet (`LINT_CMD` unbound);
+  `node-modules` step is a no-op; each worktree needs its own `pip install -e ".[dev]"`).
+- **VP5 quality bars:** the commands above; lint gate is `ruff check .`, run in CI;
   `KNOWN_ENV_LIMITS` declares the prompt-only substitute for the real run.
 - **Deterministic core:** `<SDLC_CLI>` owns every operation `BINDING.md` marks **CLI**.
 

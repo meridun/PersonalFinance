@@ -7,8 +7,8 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from conftest import FAKE_ACCTID, FAKE_BANKID
+
 from personalfinance import accounts, backup, db, ledger, mcp_server
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"

@@ -30,7 +30,8 @@ def test_bad_account_type_rejected(conn):
 
 def test_account_currency_defaults_to_usd(conn):
     aid = _account(conn)
-    assert conn.execute("SELECT currency FROM account WHERE account_id=?", (aid,)).fetchone()[0] == "USD"
+    row = conn.execute("SELECT currency FROM account WHERE account_id=?", (aid,)).fetchone()
+    assert row[0] == "USD"
 
 
 def test_duplicate_dedup_key_rejected_per_account(conn):
