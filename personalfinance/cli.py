@@ -34,7 +34,19 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, accounts, backup, categories, config, db, importer, ledger, money, rules
+from . import (
+    __version__,
+    accounts,
+    backup,
+    categories,
+    config,
+    csvfile,
+    db,
+    importer,
+    ledger,
+    money,
+    rules,
+)
 from .text import sanitize_text
 
 
@@ -338,15 +350,37 @@ def _rules_file(args: argparse.Namespace, *, required: bool) -> Path | None:
         return None
 
 
+_PROFILES_FILE_HINT = (
+    "pass --profiles-file, set PF_PROFILES_FILE, or set [paths].profiles_file in config.toml "
+    "(--config / PF_CONFIG; see config.example.toml and profiles.example.toml)"
+)
+
+
+def _csv_profile(args: argparse.Namespace) -> csvfile.Profile | None:
+    """The CSV mapping profile named by ``--profile``; None without one."""
+    if args.profile is None:
+        return None
+    try:
+        path = config.resolve_profiles_file(args.profiles_file, args.config)
+    except config.NoProfilesFile as exc:
+        raise CliError(f"{exc} - {_PROFILES_FILE_HINT}") from exc
+    try:
+        return csvfile.load_profile(path, args.profile)
+    except csvfile.ProfileError as exc:
+        raise CliError(str(exc)) from exc
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
     file_path = _import_path(args)
     rules_file = _rules_file(args, required=False)
+    profile = _csv_profile(args)
     conn = db.open_existing(db_path, readonly=False)
     try:
-        result = importer.import_ofx(
+        result = importer.import_statement(
             conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
-            dry_run=args.dry_run, rebind_account=args.rebind_account, rules_file=rules_file,
+            profile=profile, dry_run=args.dry_run, rebind_account=args.rebind_account,
+            rules_file=rules_file,
         )
     finally:
         conn.close()
@@ -404,6 +438,8 @@ def _print_import(result: dict) -> None:
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
         print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
+    if result["binding"] == "unbound":
+        print(f"  {importer.UNBOUND_NOTICE}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
 
@@ -715,7 +751,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move an existing database aside (*.replaced-<timestamp>) and restore")
     p.set_defaults(func=_cmd_restore)
 
-    p = sub.add_parser("import", help="import one OFX/QFX statement file into an account")
+    p = sub.add_parser("import", help="import one OFX/QFX or CSV statement file into an "
+                       "account")
     p.add_argument("file", help="statement path; a bare file name not in the current "
                    "directory is looked up in the inbox directory")
     p.add_argument("--account", required=True, help="name of the account to import into")
@@ -724,6 +761,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rebind-account", action="store_true",
                    help="accept a statement whose account number differs from the one this "
                    "account is bound to (e.g. a reissued card)")
+    p.add_argument("--profile", metavar="NAME",
+                   help="CSV mapping profile (required for a .csv file, refused for others)")
+    p.add_argument("--profiles-file", metavar="PATH",
+                   help="the private CSV profiles file (else PF_PROFILES_FILE or "
+                   "[paths].profiles_file)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import)
 

@@ -15,8 +15,9 @@ rename and ``--rebind-account`` stay CLI-only, and nothing here edits the rules 
   (symlinks and ``..`` resolved) to a path inside the configured inbox directory, opens the
   database read-write only after the same "exists and fully migrated" gate, never rebinds an
   account, and snapshots after an import that inserted rows, as ``pf import`` does (warnings
-  are returned in the payload). ``categorize`` only reads the configured rules file;
-  ``txn_set_category`` takes at most 500 ids and is all or nothing.
+  are returned in the payload). A ``.csv`` file needs a ``profile`` name, looked up in the
+  configured profiles file only (never a path from the caller). ``categorize`` only reads the
+  configured rules file; ``txn_set_category`` takes at most 500 ids and is all or nothing.
 * **The ``mcp`` SDK is optional** (``pip install personalfinance[mcp]``). The tool functions
   take a caller-managed connection and import nothing from ``mcp``, so most tests run without
   it; only :func:`build_server` / :func:`main` import it, lazily.
@@ -35,7 +36,7 @@ try:  # pydantic arrives with the optional `mcp` extra; strict types stop FastMC
 except ModuleNotFoundError:  # pragma: no cover - only the tool functions are usable then
     StrictBool, StrictInt, StrictStr = bool, int, str
 
-from . import __version__, config, db, importer
+from . import __version__, config, csvfile, db, importer
 from . import accounts as _accounts
 from . import categories as _categories
 from . import ledger as _ledger
@@ -199,11 +200,14 @@ def inbox_file(file: str, inbox_dir: str | Path) -> Path:
     return real
 
 
-def import_file(file: str, account: str, dry_run: bool = False) -> dict[str, Any]:
+def import_file(file: str, account: str, dry_run: bool = False,
+                profile: str | None = None) -> dict[str, Any]:
     """[write] Import one statement file from the inbox. Mirrors ``pf import --json``.
 
-    Never rebinds an account (that is the CLI-only ``--rebind-account``). After an import that
-    inserted rows it snapshots like the CLI; problems with that are listed in ``warnings``.
+    ``profile`` names the CSV mapping profile (required for a ``.csv`` file, refused for any
+    other), read from the configured profiles file. Never rebinds an account (that is the
+    CLI-only ``--rebind-account``). After an import that inserted rows it snapshots like the
+    CLI; problems with that, and an unbound CSV import, are listed in ``warnings``.
     """
     try:
         inbox_dir = config.resolve_inbox_dir()
@@ -213,12 +217,14 @@ def import_file(file: str, account: str, dry_run: bool = False) -> dict[str, Any
         raise ToolError(str(exc)) from exc
     path = inbox_file(file, inbox_dir)
     rules_file = _rules_file(required=False)
+    csv_profile = _csv_profile(profile)
     db_path = _db_path()
     conn = _connect(readonly=False)
     try:
-        result = importer.import_ofx(conn, path, account=account,
-                                     key_path=importer.key_path_for(db_path),
-                                     dry_run=bool(dry_run), rules_file=rules_file)
+        result = importer.import_statement(conn, path, account=account,
+                                           key_path=importer.key_path_for(db_path),
+                                           profile=csv_profile, dry_run=bool(dry_run),
+                                           rules_file=rules_file)
     except (ValueError, OSError, db.DbError, sqlite3.Error) as exc:
         raise ToolError(str(exc)) from exc
     finally:
@@ -227,7 +233,24 @@ def import_file(file: str, account: str, dry_run: bool = False) -> dict[str, Any
     if result["status"] == "imported" and result["counts"]["new"] > 0:
         result["snapshot"], warnings = importer.snapshot_after_import(db_path)
         result["warnings"].extend(warnings)
+    if result["binding"] == "unbound":
+        result["warnings"].append(importer.UNBOUND_NOTICE)
     return result
+
+
+_PROFILES_HINT = ("set PF_PROFILES_FILE, or [paths].profiles_file in the config.toml (see "
+                  "config.example.toml and profiles.example.toml)")
+
+
+def _csv_profile(name: str | None) -> csvfile.Profile | None:
+    if name is None:
+        return None
+    try:
+        return csvfile.load_profile(config.resolve_profiles_file(), name)
+    except config.NoProfilesFile as exc:
+        raise ToolError(f"{exc} - {_PROFILES_HINT}") from exc
+    except (config.ConfigError, csvfile.ProfileError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 _RULES_HINT = ("set PF_RULES_FILE, or [paths].rules_file in the config.toml (see "
@@ -362,13 +385,16 @@ def build_server():
     @server.tool(name="import_file", annotations={"readOnlyHint": False,
                                                   "destructiveHint": False,
                                                   "idempotentHint": True})
-    def import_file_tool(file: str, account: str, dry_run: bool = False) -> dict:
-        """Import one OFX/QFX statement file from the inbox directory into a named account.
+    def import_file_tool(file: str, account: str, dry_run: bool = False,
+                         profile: str | None = None) -> dict:
+        """Import one OFX/QFX or CSV statement file from the inbox directory into a named
+        account. A .csv file needs profile (the owner's CSV mapping profile name).
 
         Run with dry_run=true first and show the owner the counts. Conflicts are reported,
-        never resolved; report them to the owner verbatim.
+        never resolved; report them to the owner verbatim, and report any warnings (such as
+        an unbound CSV import).
         """
-        return import_file(file, account, dry_run)
+        return import_file(file, account, dry_run, profile)
 
     @server.tool(name="categorize", annotations={"readOnlyHint": False,
                                                  "destructiveHint": False,
