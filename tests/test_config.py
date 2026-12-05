@@ -38,7 +38,8 @@ def test_config_path_flag_beats_env_beats_cwd(tmp_path, monkeypatch):
     assert config.resolve_db_path() == tmp_path / "cwd" / "personalfinance.db"
     monkeypatch.setenv("PF_CONFIG", str(env_cfg))
     assert config.resolve_db_path() == tmp_path / "envcfg" / "personalfinance.db"
-    assert config.resolve_db_path(None, str(flag_cfg)) == tmp_path / "flagcfg" / "personalfinance.db"
+    flag_db = tmp_path / "flagcfg" / "personalfinance.db"
+    assert config.resolve_db_path(None, str(flag_cfg)) == flag_db
 
 
 def test_nothing_configured_raises(tmp_path):

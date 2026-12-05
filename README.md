@@ -145,5 +145,5 @@ generated from the template, no release tag yet). Declined rows are deliberate a
 | Caveman mode hook | adopted | f1410c2 | L1 canonical; hook drift-checked |
 | graphify nudge hook + vtk notes | adopted | f1410c2 (vtk fc4b1a5) | vtk in transparent-wrapper mode |
 | Role-based model routing | adopted | pilotfish v1.1.2 via f1410c2 | pin in `docs/Development_ModelRouting.md` |
-| Agentic SDLC pipeline | partial | f1410c2 | core + `gh-issue` binding + CLI adopted; `sdlc/tools/` lint ratchet **declined** (ESLint-only; no lint command bound); ADO bindings + ADO profile examples **declined** (no Azure DevOps); deviations in `sdlc/PROFILE.md` |
+| Agentic SDLC pipeline | partial | f1410c2 | core + `gh-issue` binding + CLI adopted; `sdlc/tools/` lint ratchet **declined** (ESLint-only; `LINT_CMD` is `ruff check .` instead); ADO bindings + ADO profile examples **declined** (no Azure DevOps); deviations in `sdlc/PROFILE.md` |
 | Upstream sync procedure | adopted | f1410c2 | `pf-upstream-sync` |

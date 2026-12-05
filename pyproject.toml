@@ -13,6 +13,9 @@ requires-python = ">=3.11"
 # tool functions/tests need none of it; only the stdio server does. Imported lazily.
 # Capped below 2: mcp 2.x renamed FastMCP (mcp.server.fastmcp) to MCPServer.
 mcp = ["mcp>=1.0,<2"]
+# Test runner and lint gate (CI and `LINT_CMD` in sdlc/PROFILE.md). Ruff is held to one minor
+# series because new minors can add or change rules.
+dev = ["pytest", "ruff>=0.17,<0.18"]
 
 [project.scripts]
 personalfinance = "personalfinance.cli:main"
@@ -26,3 +29,11 @@ packages = ["personalfinance"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# Explicit set so the gate does not shift when ruff's defaults change.
+select = ["E", "F", "W", "I", "B", "UP"]

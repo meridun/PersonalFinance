@@ -77,7 +77,7 @@ def account_fingerprint(key: bytes, bank_id: str | None, acct_id: str) -> str:
     """Hex HMAC-SHA256 of ``BANKID|ACCTID`` (``BANKID`` empty when absent) under ``key``."""
     if not isinstance(key, bytes) or len(key) != KEY_BYTES:
         raise KeyFileError(f"fingerprint key must be {KEY_BYTES} bytes")
-    message = f"{bank_id or ''}|{acct_id}".encode("utf-8")
+    message = f"{bank_id or ''}|{acct_id}".encode()
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 

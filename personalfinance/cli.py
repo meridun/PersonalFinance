@@ -34,8 +34,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import __version__, accounts, backup, categories, config, db, importer, ledger, money
-from . import rules
+from . import __version__, accounts, backup, categories, config, db, importer, ledger, money, rules
 from .text import sanitize_text
 
 

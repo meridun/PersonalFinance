@@ -10,8 +10,8 @@ import subprocess
 import sys
 
 import pytest
-
 from conftest import build_ofx, txn
+
 from personalfinance import accounts, cli, db
 
 CJK = chr(0x4E2D) + chr(0x6587)

@@ -3,8 +3,8 @@
 from pathlib import Path
 
 import pytest
-
 from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+
 from personalfinance import ofx
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"

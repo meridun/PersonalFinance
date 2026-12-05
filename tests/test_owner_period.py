@@ -10,8 +10,8 @@ import sqlite3
 from datetime import date, timedelta
 
 import pytest
-
 from conftest import build_ofx, txn
+
 from personalfinance import accounts, cli, db, importer, ledger, mcp_server
 
 NOW = "2026-01-01T00:00:00+00:00"
