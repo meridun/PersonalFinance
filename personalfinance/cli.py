@@ -3,7 +3,8 @@
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
 unset-owner-change|binding-history, category add|list|rename, categorize, backup, restore,
 import, import-extraction, paths, txn list|set-owner|set-category,
-transfer candidates|confirm|unlink|list, batch list, report spending|cashflow|owner-ledger.
+transfer candidates|confirm|unlink|list, batch list|lookup|record-filed,
+report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -841,6 +842,38 @@ def _cmd_batch_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_batch_record_filed(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.record_filed(conn, batch_id=args.batch, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = ("recorded FilingCabinet reference for" if result["recorded"]
+            else "already recorded:")
+    print(f"{verb} batch #{result['import_batch_id']} "
+          f"({sanitize_text(result['original_filename'] or '')}): "
+          f"{result['filingcabinet_sha256']}")
+    return 0
+
+
+def _cmd_batch_lookup(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        b = ledger.lookup_import_batch(conn, batch_id=args.batch, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(b, indent=2))
+        return 0
+    print(f"#{b['import_batch_id']}  {b['imported_at']}  {b['format']}  "
+          f"{sanitize_text(b['original_filename'] or '')}  "
+          f"filingcabinet: {b['filingcabinet_sha256'] or 'not recorded'}")
+    return 0
+
+
 def _cmd_paths(args: argparse.Namespace) -> int:
     report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
                                   args.playbooks_dir, args.config, args.rules_file,
@@ -1136,6 +1169,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = batch_sub.add_parser("list", help="list import batches, newest first")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_list)
+    p = batch_sub.add_parser(
+        "record-filed",
+        help="record that a batch's source file is filed in FilingCabinet (by sha256)")
+    p.add_argument("--batch", required=True, type=int, help="import batch id")
+    p.add_argument("--sha256", required=True,
+                   help="the document's sha256 as FilingCabinet reports it")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_record_filed)
+    p = batch_sub.add_parser(
+        "lookup", help="a batch and its FilingCabinet reference, by batch id or by sha256")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--batch", type=int, help="import batch id")
+    which.add_argument("--sha256", help="a FilingCabinet document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_lookup)
 
     p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
     report_sub = p_report.add_subparsers(dest="report_command", required=True)

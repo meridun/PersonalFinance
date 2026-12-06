@@ -1,0 +1,240 @@
+"""FilingCabinet references on import batches (#10): record, both lookups, refusals.
+
+Every batch here comes from fabricated OFX (``conftest.build_ofx``); every hash is computed
+from those bytes, never a real document's.
+"""
+
+import hashlib
+import inspect
+import json
+
+import pytest
+from conftest import build_ofx, txn
+
+from personalfinance import accounts, cli, importer, ledger, mcp_server
+
+
+def _imp(conn, path):
+    key = importer.key_path_for(conn.execute("PRAGMA database_list").fetchone()["file"])
+    return importer.import_ofx(conn, path, account="Checking", key_path=key)
+
+
+@pytest.fixture()
+def batch(conn, write_ofx):
+    """One imported batch: (conn, batch id, its source sha256)."""
+    accounts.add_account(conn, name="Checking", type="checking")
+    path = write_ofx("stmt.ofx", build_ofx([txn("F1"), txn("F2", amt="-2.00")]))
+    result = _imp(conn, path)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return conn, result["import_batch_id"], sha
+
+
+def ref_count(conn):
+    return conn.execute("SELECT COUNT(*) FROM external_ref WHERE entity_type = 'import_batch'"
+                        ).fetchone()[0]
+
+
+# --- engine -------------------------------------------------------------------------------
+
+def test_record_inserts_one_ref_and_lookup_by_batch_returns_it(batch):
+    conn, bid, sha = batch
+    result = ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    assert result["recorded"] is True
+    assert result["import_batch_id"] == bid
+    assert result["filingcabinet_sha256"] == sha
+    rows = conn.execute(
+        "SELECT entity_type, entity_id, system, ref_kind, ref_value FROM external_ref "
+        "WHERE entity_type = 'import_batch'").fetchall()
+    assert [tuple(r) for r in rows] == [("import_batch", bid, "filingcabinet", "sha256", sha)]
+    found = ledger.lookup_import_batch(conn, batch_id=bid)
+    assert found["filingcabinet_sha256"] == sha
+    assert found["source_sha256"] == sha
+    assert found["original_filename"] == "stmt.ofx"
+
+
+def test_lookup_by_sha256_returns_the_batch(batch):
+    conn, bid, sha = batch
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    found = ledger.lookup_import_batch(conn, sha256=sha)
+    assert found["import_batch_id"] == bid
+    assert found["filingcabinet_sha256"] == sha
+    assert ledger.lookup_import_batch(conn, sha256=sha.upper())["import_batch_id"] == bid
+
+
+def test_uppercase_hash_is_accepted_and_stored_lowercase(batch):
+    conn, bid, sha = batch
+    result = ledger.record_filed(conn, batch_id=bid, sha256=sha.upper())
+    assert result["recorded"] is True
+    assert conn.execute("SELECT ref_value FROM external_ref WHERE entity_type = "
+                        "'import_batch'").fetchone()[0] == sha
+
+
+def test_recording_twice_leaves_one_row(batch):
+    conn, bid, sha = batch
+    assert ledger.record_filed(conn, batch_id=bid, sha256=sha)["recorded"] is True
+    again = ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    assert again["recorded"] is False
+    assert again["filingcabinet_sha256"] == sha
+    assert ref_count(conn) == 1
+
+
+def test_lookup_by_batch_before_recording_has_null_ref(batch):
+    conn, bid, sha = batch
+    found = ledger.lookup_import_batch(conn, batch_id=bid)
+    assert found["import_batch_id"] == bid
+    assert found["filingcabinet_sha256"] is None
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"batch_id": 999}, "no import batch #999 - nothing recorded"),
+    ({"sha256": "a" * 63}, "malformed sha256"),
+    ({"sha256": "g" * 64}, "malformed sha256"),
+    ({"sha256": " " + "a" * 64}, "malformed sha256"),
+    ({"sha256": "a" * 64 + "\n"}, "malformed sha256"),
+    ({"sha256": 12345}, "malformed sha256"),
+    ({"sha256": "b" * 64}, "not batch #1's file"),
+    ({"batch_id": True}, "batch id"),
+    ({"batch_id": "1"}, "batch id"),
+])
+def test_record_refusals_write_nothing(batch, kwargs, match):
+    conn, bid, sha = batch
+    args = {"batch_id": bid, "sha256": sha, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        ledger.record_filed(conn, **args)
+    assert ref_count(conn) == 0
+
+
+def test_lookup_needs_exactly_one_key(batch):
+    conn, bid, sha = batch
+    with pytest.raises(ValueError, match="exactly one"):
+        ledger.lookup_import_batch(conn)
+    with pytest.raises(ValueError, match="exactly one"):
+        ledger.lookup_import_batch(conn, batch_id=bid, sha256=sha)
+
+
+def test_lookup_refusals(batch):
+    conn, bid, sha = batch
+    with pytest.raises(ValueError, match="no import batch #999"):
+        ledger.lookup_import_batch(conn, batch_id=999)
+    with pytest.raises(ValueError, match="malformed sha256"):
+        ledger.lookup_import_batch(conn, sha256="xyz")
+
+
+def test_lookup_by_sha256_without_ref_is_not_linked_and_names_the_batch(batch):
+    conn, bid, sha = batch
+    with pytest.raises(ValueError, match="no import batch is linked") as exc:
+        ledger.lookup_import_batch(conn, sha256="c" * 64)
+    assert "has this file's hash" not in str(exc.value)
+    with pytest.raises(ValueError, match="no import batch is linked") as exc:
+        ledger.lookup_import_batch(conn, sha256=sha)
+    assert f"batch #{bid} has this file's hash but no FilingCabinet reference yet" in str(
+        exc.value)
+
+
+def test_no_file_or_path_parameters():
+    # AC4: nothing in this feature reads, moves or deletes inbox files.
+    for fn in (ledger.record_filed, ledger.lookup_import_batch,
+               mcp_server.import_batch_record_filed, mcp_server.import_batch_lookup):
+        params = set(inspect.signature(fn).parameters) - {"conn"}
+        assert params == {"batch_id", "sha256"}
+
+
+# --- CLI ----------------------------------------------------------------------------------
+
+def run(capsys, *argv):
+    rc = cli.main([str(a) for a in argv])
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+def test_cli_record_and_lookup_text(batch, db_path, capsys):
+    conn, bid, sha = batch
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "record-filed", "--batch", bid,
+                     "--sha256", sha)
+    assert rc == 0
+    assert out.strip() == f"recorded FilingCabinet reference for batch #{bid} (stmt.ofx): {sha}"
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "record-filed", "--batch", bid,
+                     "--sha256", sha)
+    assert rc == 0 and out.startswith("already recorded: ")
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "lookup", "--sha256", sha)
+    assert rc == 0
+    assert f"#{bid}  " in out and "stmt.ofx" in out and f"filingcabinet: {sha}" in out
+    assert ref_count(conn) == 1
+
+
+def test_cli_lookup_not_recorded_text(batch, db_path, capsys):
+    conn, bid, sha = batch
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "lookup", "--batch", bid)
+    assert rc == 0 and "filingcabinet: not recorded" in out
+
+
+def test_cli_json_equals_engine(batch, db_path, capsys):
+    conn, bid, sha = batch
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "record-filed", "--batch", bid,
+                     "--sha256", sha, "--json")
+    assert rc == 0
+    assert json.loads(out) == {**ledger.lookup_import_batch(conn, batch_id=bid),
+                               "recorded": True}
+    for flag, value in (("--batch", bid), ("--sha256", sha)):
+        rc, out, _ = run(capsys, "--db", db_path, "batch", "lookup", flag, value, "--json")
+        assert rc == 0
+        assert json.loads(out) == ledger.lookup_import_batch(conn, batch_id=bid)
+
+
+def test_cli_refusal_exits_1(batch, db_path, capsys):
+    conn, bid, sha = batch
+    rc, _, err = run(capsys, "--db", db_path, "batch", "record-filed", "--batch", bid,
+                     "--sha256", "f" * 64)
+    assert rc == 1 and err.startswith("error: ") and "nothing recorded" in err
+    rc, _, err = run(capsys, "--db", db_path, "batch", "lookup", "--batch", 999)
+    assert rc == 1 and "error: no import batch #999" in err
+    assert ref_count(conn) == 0
+
+
+def test_cli_lookup_is_read_only(capsys, tmp_path):
+    missing = tmp_path / "nope.db"
+    rc, _, err = run(capsys, "--db", missing, "batch", "lookup", "--batch", 1)
+    assert rc == 1 and "no database" in err
+    assert not missing.exists()
+
+
+# --- MCP ----------------------------------------------------------------------------------
+
+def test_mcp_lookup_mirrors_engine(batch):
+    conn, bid, sha = batch
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    assert mcp_server.import_batch_lookup(conn, batch_id=bid) == ledger.lookup_import_batch(
+        conn, batch_id=bid)
+    assert mcp_server.import_batch_lookup(conn, sha256=sha) == ledger.lookup_import_batch(
+        conn, sha256=sha)
+    with pytest.raises(mcp_server.ToolError, match="no import batch #999"):
+        mcp_server.import_batch_lookup(conn, batch_id=999)
+
+
+def test_mcp_record_writes_and_maps_refusals(batch, db_path, monkeypatch):
+    conn, bid, sha = batch
+    monkeypatch.setenv("PF_DB", str(db_path))
+    result = mcp_server.import_batch_record_filed(bid, sha)
+    assert result == {**ledger.lookup_import_batch(conn, batch_id=bid), "recorded": True}
+    assert mcp_server.import_batch_record_filed(bid, sha)["recorded"] is False
+    with pytest.raises(mcp_server.ToolError, match="malformed sha256"):
+        mcp_server.import_batch_record_filed(bid, "nope")
+    with pytest.raises(mcp_server.ToolError, match="no import batch #999"):
+        mcp_server.import_batch_record_filed(999, sha)
+    assert ref_count(conn) == 1
+
+
+def test_mcp_tool_schemas_and_annotations():
+    pytest.importorskip("mcp.server.fastmcp")
+    import asyncio
+
+    tools = {t.name: t for t in asyncio.run(mcp_server.build_server().list_tools())}
+    lookup, record = tools["import_batch_lookup"], tools["import_batch_record_filed"]
+    assert set(lookup.inputSchema["properties"]) == {"batch_id", "sha256"}
+    assert set(record.inputSchema["properties"]) == {"batch_id", "sha256"}
+    assert lookup.annotations.readOnlyHint is True
+    assert record.annotations.readOnlyHint is False
+    assert record.annotations.destructiveHint is False
+    assert record.annotations.idempotentHint is True
+    assert "import_batch_lookup" in mcp_server.READ_ONLY_TOOLS
+    assert mcp_server.WRITE_TOOLS[-1] == "import_batch_record_filed"

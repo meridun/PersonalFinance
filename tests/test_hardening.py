@@ -323,7 +323,7 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["paths"].annotations.readOnlyHint is True
     assert tools["paths"].inputSchema.get("properties", {}) == {}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category")
+                                      "txn_set_category", "import_batch_record_filed")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile
@@ -335,6 +335,12 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["import_extraction"].inputSchema["properties"]) == {
         "document", "account", "rows", "dry_run", "currency", "period_start", "period_end",
         "opening_balance", "closing_balance", "period_total"}
+    # A FilingCabinet reference is recorded and looked up by batch id and sha256 only: no
+    # file or path parameter, so the tools never read, move or delete an inbox file.
+    assert set(tools["import_batch_record_filed"].inputSchema["properties"]) == {
+        "batch_id", "sha256"}
+    assert set(tools["import_batch_lookup"].inputSchema["properties"]) == {
+        "batch_id", "sha256"}
     # Owners are read-only over MCP: listing, owner history, filtering and read-only owner
     # reporting, never adding, renaming, reassigning, owner changes or overrides (those stay
     # CLI-only, like account add).

@@ -210,3 +210,96 @@ def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
     for batch in batches:
         batch["accounts"] = names.get(batch["import_batch_id"], [])
     return batches
+
+
+# A filed statement file's reference (docs/Architecture_Integrations.md, FilingCabinet): an
+# external_ref row on its import_batch whose value is the document's sha256 - the same bytes
+# the batch was imported from. This app records the link only; it never stores, reads, moves
+# or deletes the document itself.
+FILINGCABINET_SYSTEM = "filingcabinet"
+FILINGCABINET_REF_KIND = "sha256"
+_HEX = frozenset("0123456789abcdef")
+
+
+def _normalize_sha256(value: object, suffix: str = "") -> str:
+    """``value`` as a lowercase sha256 hex digest; ValueError unless exactly 64 hex chars."""
+    if isinstance(value, str) and len(value) == 64 and set(value.lower()) <= _HEX:
+        return value.lower()
+    shown = repr(value) if len(repr(value)) <= 80 else repr(value)[:77] + "..."
+    raise ValueError(f"malformed sha256 {shown}: expected 64 hexadecimal characters{suffix}")
+
+
+def _batch_id(value: object, suffix: str = "") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"batch id must be an integer{suffix}")
+    return value
+
+
+def _batch_ref_row(conn: sqlite3.Connection, batch_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
+        "b.source_sha256, r.ref_value AS filingcabinet_sha256 FROM import_batch b "
+        "LEFT JOIN external_ref r ON r.entity_type = 'import_batch' "
+        "AND r.entity_id = b.import_batch_id AND r.system = ? AND r.ref_kind = ? "
+        "WHERE b.import_batch_id = ? ORDER BY r.external_ref_id LIMIT 1",
+        (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, batch_id),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def record_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dict:
+    """Record that import batch ``batch_id``'s source file is filed in FilingCabinet.
+
+    ``sha256`` is the document hash FilingCabinet reports; it must equal the batch's own
+    ``source_sha256`` (same bytes). Idempotent: ``recorded`` is true only when this call
+    added the reference. Call it only after FilingCabinet confirmed the document.
+    """
+    db.require_migrated(conn)
+    nothing = " - nothing recorded"
+    batch_id = _batch_id(batch_id, nothing)
+    sha = _normalize_sha256(sha256, nothing)
+    row = _batch_ref_row(conn, batch_id)
+    if row is None:
+        raise ValueError(f"no import batch #{batch_id}{nothing}")
+    if row["source_sha256"] != sha:
+        raise ValueError(f"sha256 {sha} is not batch #{batch_id}'s file (its source file "
+                         f"hashes to {row['source_sha256']}){nothing}")
+    with conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO external_ref "
+            "(entity_type, entity_id, system, ref_kind, ref_value, created_at) "
+            "VALUES ('import_batch', ?, ?, ?, ?, ?)",
+            (batch_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha, db.utc_now()),
+        )
+    return {**_batch_ref_row(conn, batch_id), "recorded": cur.rowcount == 1}
+
+
+def lookup_import_batch(conn: sqlite3.Connection, *, batch_id: int | None = None,
+                        sha256: str | None = None) -> dict:
+    """An import batch and its FilingCabinet reference, by batch id or by document sha256
+    (exactly one). By sha256 only a recorded reference matches, never the bare file hash."""
+    db.require_migrated(conn)
+    if (batch_id is None) == (sha256 is None):
+        raise ValueError("look up by exactly one of batch id or sha256")
+    if batch_id is not None:
+        batch_id = _batch_id(batch_id)
+        row = _batch_ref_row(conn, batch_id)
+        if row is None:
+            raise ValueError(f"no import batch #{batch_id} - see `pf batch list`")
+        return row
+    sha = _normalize_sha256(sha256)
+    ref = conn.execute(
+        "SELECT entity_id FROM external_ref WHERE system = ? AND ref_kind = ? "
+        "AND ref_value = ? AND entity_type = 'import_batch' ORDER BY external_ref_id LIMIT 1",
+        (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha),
+    ).fetchone()
+    row = _batch_ref_row(conn, ref["entity_id"]) if ref is not None else None
+    if row is None:
+        message = f"no import batch is linked to FilingCabinet document {sha}"
+        same = conn.execute("SELECT import_batch_id FROM import_batch WHERE source_sha256 = ?",
+                            (sha,)).fetchone()
+        if same is not None:
+            message += (f"; batch #{same['import_batch_id']} has this file's hash but no "
+                        "FilingCabinet reference yet")
+        raise ValueError(message)
+    return row

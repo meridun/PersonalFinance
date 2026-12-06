@@ -1,10 +1,11 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
-``category_list``, ``txn_list``, ``import_batch_list``, ``transfer_candidates``,
-``transfer_list``, ``report_spending``, ``report_cashflow``, ``report_owner_ledger``, ``paths``
-(no database needed). Write tools: ``import_file``, ``import_extraction``,
-``categorize`` and ``txn_set_category``. Migrate, backup, restore, account add / set-owner /
+``category_list``, ``txn_list``, ``import_batch_list``, ``import_batch_lookup``,
+``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
+``report_owner_ledger``, ``paths`` (no database needed). Write tools: ``import_file``,
+``import_extraction``, ``categorize``, ``txn_set_category`` and
+``import_batch_record_filed``. Migrate, backup, restore, account add / set-owner /
 unset-owner-change, txn set-owner, owner add / rename, category add / rename, transfer confirm /
 unlink and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
@@ -50,10 +51,11 @@ from . import transfers as _transfers
 
 READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
-    "txn_list", "import_batch_list", "transfer_candidates", "transfer_list",
-    "report_spending", "report_cashflow", "report_owner_ledger", "paths",
+    "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
+    "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
 )
-WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category")
+WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
+               "import_batch_record_filed")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -157,6 +159,16 @@ def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         return _ledger.list_import_batches(conn)
     except db.DbError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def import_batch_lookup(conn: sqlite3.Connection, batch_id: int | None = None,
+                        sha256: str | None = None) -> dict[str, Any]:
+    """[read] An import batch and its FilingCabinet reference, by batch id or by document
+    sha256. Mirrors ``pf batch lookup --json``."""
+    try:
+        return _ledger.lookup_import_batch(conn, batch_id=batch_id, sha256=sha256)
+    except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
 
@@ -402,6 +414,21 @@ def txn_set_category(txn_ids: list[int], category: str | None = None) -> list[di
         conn.close()
 
 
+def import_batch_record_filed(batch_id: int, sha256: str) -> dict[str, Any]:
+    """[write] Record that a batch's source file is filed in FilingCabinet; the sha256 must
+    be the batch's own file hash. Idempotent. Mirrors ``pf batch record-filed --json``.
+
+    One reference row, re-recordable, so no snapshot is taken. Touches no file.
+    """
+    conn = _connect(readonly=False)
+    try:
+        return _ledger.record_filed(conn, batch_id=batch_id, sha256=sha256)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def build_server():
     """The FastMCP server with every tool registered under its public name."""
     try:
@@ -476,6 +503,14 @@ def build_server():
     def import_batch_list_tool() -> list[dict]:
         """Imported statement files, newest first, with their transaction counts."""
         return _run(import_batch_list)
+
+    @server.tool(name="import_batch_lookup", annotations=ro)
+    def import_batch_lookup_tool(batch_id: StrictInt | None = None,
+                                 sha256: StrictStr | None = None) -> dict:
+        """One imported statement file and its FilingCabinet reference: pass exactly one of
+        batch_id or sha256 (a FilingCabinet document's hash). filingcabinet_sha256 is null
+        until the file is recorded as filed; a sha256 matches only a recorded reference."""
+        return _run(lambda conn: import_batch_lookup(conn, batch_id, sha256))
 
     @server.tool(name="transfer_candidates", annotations=ro)
     def transfer_candidates_tool(window_days: StrictInt = 3) -> dict:
@@ -589,6 +624,17 @@ def build_server():
         or clear it with category=null; all or nothing. Only for assignments the owner
         approved."""
         return txn_set_category(txn_ids, category)
+
+    @server.tool(name="import_batch_record_filed", annotations={"readOnlyHint": False,
+                                                                "destructiveHint": False,
+                                                                "idempotentHint": True})
+    def import_batch_record_filed_tool(batch_id: StrictInt, sha256: StrictStr) -> dict:
+        """Record that an import batch's statement file is filed in FilingCabinet. Call it
+        only after FilingCabinet confirms it holds a document with this exact sha256; the
+        sha256 must equal the batch's source_sha256. Records a reference only: it never
+        reads, moves or deletes a file. Remove the file from the inbox only after this
+        succeeds and import_batch_lookup shows the reference."""
+        return import_batch_record_filed(batch_id, sha256)
 
     return server
 

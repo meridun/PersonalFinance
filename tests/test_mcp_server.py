@@ -23,12 +23,13 @@ def test_tools_mirror_engine(conn):
 def test_tool_names():
     assert set(mcp_server.READ_ONLY_TOOLS) == {
         "status", "owner_list", "account_list", "account_owner_history", "category_list",
-        "txn_list", "import_batch_list", "transfer_candidates", "transfer_list",
-        "report_spending", "report_cashflow", "report_owner_ledger", "paths"}
+        "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
+        "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category")
+                                      "txn_set_category", "import_batch_record_filed")
     assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {
-        "import_file", "import_extraction", "categorize", "txn_set_category"}
+        "import_file", "import_extraction", "categorize", "txn_set_category",
+        "import_batch_record_filed"}
 
 
 def test_connect_refuses_missing_db(tmp_path, monkeypatch):
