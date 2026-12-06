@@ -7,6 +7,7 @@
 #   * inbox:       --inbox-dir flag > PF_INBOX_DIR env var > [paths].inbox_dir
 #   * playbooks:   --playbooks-dir flag > PF_PLAYBOOKS_DIR env var > [paths].playbooks_dir
 #   * rules file:  --rules-file flag > PF_RULES_FILE env var > [paths].rules_file
+#   * CSV profiles: --profiles-file flag > PF_PROFILES_FILE env var > [paths].profiles_file
 #   `pf paths` (MCP tool `paths`) shows what these resolve to, without opening the database.
 #
 # Path policy:
@@ -41,6 +42,10 @@ data_dir = 'C:\personalfinance-data'
 # typically in your private data repository. Optional: without it nothing is categorized by
 # rules and `pf categorize` refuses. A relative path resolves against this file's directory.
 # rules_file = 'C:\personalfinance-private\rules.toml'
+# Private CSV mapping profiles (TOML; format in profiles.example.toml), one per institution's
+# CSV export, chosen with `pf import <file>.csv --profile <name>`. OUTSIDE this repository.
+# Needed only for CSV imports. A relative path resolves against this file's directory.
+# profiles_file = 'C:\personalfinance-private\profiles.toml'
 
 [backup]
 # Pruning after each backup keeps the newest keep_last snapshots, plus the newest snapshot of
