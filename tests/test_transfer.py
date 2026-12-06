@@ -504,3 +504,28 @@ def test_mcp_server_registers_transfer_tools_read_only():
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
     for name in ("transfer_candidates", "transfer_list"):
         assert tools[name].annotations.readOnlyHint is True
+
+
+# --- investment contributions (#42) ---------------------------------------------------------
+
+def test_investment_contribution_pairs_with_its_checking_leg(books, tmp_path):
+    from pathlib import Path
+
+    from conftest import build_ofx, txn
+
+    from personalfinance import importer
+
+    accounts.add_account(books, name="Brokerage", type="investment")
+    key = importer.key_path_for(tmp_path / "pf.db")
+    bank = tmp_path / "bank.ofx"
+    bank.write_text(build_ofx([txn("K1", "-500.00", "20260105", name="To brokerage")]),
+                    encoding="cp1252")
+    importer.import_ofx(books, bank, account="Checking", key_path=key)
+    inv = tmp_path / "inv.qfx"
+    inv.write_bytes((Path(__file__).resolve().parent / "fixtures" / "invest_v2.qfx")
+                    .read_bytes())
+    importer.import_ofx(books, inv, account="Brokerage", key_path=key)
+    ids = {r["dedup_key"]: r["txn_id"] for r in books.execute(
+        "SELECT txn_id, dedup_key FROM txn")}
+    pairs = _pairs(transfers.find_candidates(books))
+    assert (ids["ofx:K1"], ids["ofx:SYN-I-0001"]) in pairs

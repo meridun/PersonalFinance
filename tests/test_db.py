@@ -122,3 +122,61 @@ def test_account_rebind_table_checks_its_note(conn):
     conn.execute(insert, (ref, "moved", "2026-01-08"))
     with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
         conn.execute(insert, (ref, "again", None))
+
+
+def test_txn_investment_table_is_strict_and_immutable(conn):
+    # 009_investment (#42): kept out of db.CORE_TABLES; STRICT; rows never change.
+    assert "txn_investment" not in db.CORE_TABLES
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'txn_investment'").fetchone()[0]
+    assert sql.rstrip().endswith("STRICT")
+    accounts.add_account(conn, name="A", type="investment")
+    conn.execute("INSERT INTO txn (account_id, posted_on, amount_minor, dedup_key, created_at) "
+                 "VALUES (1, '2026-01-05', -100, 'k1', 'now')")
+    insert = ("INSERT INTO txn_investment (txn_id, action, internal, units_text, "
+              "unit_price_text, created_at) VALUES (?, ?, ?, ?, ?, 'now')")
+    for row in ((1, " ", 1, None, None), (1, "buy", 2, None, None),
+                (1, "buy", "x", None, None)):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(insert, row)
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        conn.execute(insert, (99, "buy", 1, None, None))
+    conn.execute(insert, (1, "buy", 1, "1.5", "2.00"))
+    with pytest.raises(sqlite3.IntegrityError, match="never changes"):
+        conn.execute("UPDATE txn_investment SET internal = 0")
+    assert tuple(conn.execute("SELECT action, internal, units_text, unit_price_text "
+                              "FROM txn_investment").fetchone()) == ("buy", 1, "1.5", "2.00")
+
+
+def test_migration_009_on_a_populated_008_database(tmp_path, db_path):
+    import shutil
+
+    migs = tmp_path / "migs008"
+    migs.mkdir()
+    for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("00[1-8]_*.sql")):
+        shutil.copy(path, migs)
+    conn = db.connect(db_path)
+    try:
+        assert len(db.migrate(conn, migs)) == 8
+        conn.execute("INSERT INTO account (owner_id, name, type, created_at) "
+                     "VALUES (1, 'Checking', 'checking', 'now')")
+        conn.execute("INSERT INTO txn (account_id, posted_on, amount_minor, dedup_key, "
+                     "created_at) VALUES (1, '2026-01-05', -100, 'k1', 'now')")
+        conn.commit()
+        txns_before = [tuple(r) for r in conn.execute("SELECT * FROM txn")]
+        objects = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+
+        assert db.migrate(conn) == ["009_investment.sql"]
+
+        assert [tuple(r) for r in conn.execute("SELECT * FROM txn")] == txns_before
+        after = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        assert {k: after[k] for k in objects} == objects
+        assert set(after) - set(objects) == {("table", "txn_investment"),
+                                              ("trigger", "txn_investment_immutable")}
+        assert conn.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()

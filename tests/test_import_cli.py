@@ -497,3 +497,27 @@ def test_rebind_label_without_rebind_account_writes_nothing(pf, inbox):
     assert rc == 1 and out == "" and "need --rebind-account" in err
     rc, out, _ = pf("batch", "list", "--json")
     assert len(json.loads(out)) == 1
+
+
+# --- investment statements (#42) ------------------------------------------------------------
+
+def test_investment_import_output(pf, tmp_path):
+    from conftest import FAKE_BROKERID, FAKE_INV_ACCTID
+
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    path = tmp_path / "inv.qfx"
+    shutil.copyfile(FIXTURES / "invest_v2.qfx", path)
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--dry-run")
+    assert rc == 0 and out.startswith("dry run: inv.qfx into 'Brokerage'")
+    assert "new 6, duplicate 0, conflict 0" in out
+    rc, out, err = pf("import", path, "--account", "Brokerage")
+    assert rc == 0 and "new 6, duplicate 0, conflict 0" in out
+    assert "ledger balance 619.68 USD as of 2026-01-31" in out
+    rc, out, err = pf("import", path, "--account", "Checking")
+    assert rc == 0 and "already imported" in out
+    path2 = tmp_path / "inv2.ofx"
+    path2.write_bytes(path.read_bytes().replace(b"SYN-I-", b"SYN-J-"))
+    rc, out, err = pf("import", path2, "--account", "Checking")
+    assert rc != 0 and "this is an investment statement" in err
+    for text in (out, err):
+        assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text

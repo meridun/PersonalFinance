@@ -339,3 +339,26 @@ def test_import_file_csv_profile_needs_a_configured_profiles_file(live):
     params = inspect.signature(mcp_server.import_file).parameters
     assert "rebind_account" not in params and "profiles_file" not in params
     assert _txn_count(db_path) == 0
+
+
+# --- investment statements (#42) ------------------------------------------------------------
+
+def test_import_file_imports_an_investment_statement(live):
+    from conftest import FAKE_BROKERID, FAKE_INV_ACCTID
+
+    db_path, inbox = live
+    conn = db.connect(db_path)
+    try:
+        accounts.add_account(conn, name="Brokerage", type="investment")
+    finally:
+        conn.close()
+    shutil.copyfile(FIXTURES / "invest_v2.qfx", inbox / "inv.qfx")
+    dry = mcp_server.import_file("inv.qfx", "Brokerage", dry_run=True)
+    assert dry["status"] == "dry_run" and dry["counts"]["new"] == 6
+    assert _txn_count(db_path) == 0
+    result = mcp_server.import_file("inv.qfx", "Brokerage")
+    assert result["status"] == "imported" and result["counts"]["new"] == 6
+    assert result["ledger_balance"] == {"amount_minor": 61968, "as_of": "2026-01-31"}
+    assert _txn_count(db_path) == 6
+    text = repr([dry, result])
+    assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text
