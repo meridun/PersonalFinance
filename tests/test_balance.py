@@ -87,7 +87,7 @@ def test_table_is_strict_and_not_a_core_table(conn):
                        ).fetchone()[0]
     assert "STRICT" in sql
     assert "balance_snapshot" not in db.CORE_TABLES
-    assert db.applied_versions(conn)[-1] == "008_balance.sql"
+    assert db.applied_versions(conn)[-1] == "009_investment.sql"
 
 
 def test_migration_008_on_a_populated_007_database(tmp_path, db_path):
@@ -107,7 +107,7 @@ def test_migration_008_on_a_populated_007_database(tmp_path, db_path):
         objects = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
-        assert db.migrate(conn) == ["008_balance.sql"]
+        assert db.migrate(conn) == ["008_balance.sql", "009_investment.sql"]
 
         assert txns(conn) == before
         after = {(r["type"], r["name"]): r["sql"] for r in conn.execute(

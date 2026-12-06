@@ -3,7 +3,18 @@
 from pathlib import Path
 
 import pytest
-from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+from conftest import (
+    FAKE_ACCTID,
+    FAKE_BANKID,
+    FAKE_BROKERID,
+    FAKE_CARD,
+    FAKE_CUSIP,
+    FAKE_INV_ACCTID,
+    build_inv_ofx,
+    build_ofx,
+    inv_entry,
+    txn,
+)
 
 from personalfinance import ofx
 
@@ -264,11 +275,13 @@ def test_nesting_depth_cap():
         parse_text(text)
 
 
-def test_investment_statements_refused():
+def test_investment_statement_without_account_refused():
+    # The blanket refusal is gone (#42): an investment statement is read like any other, so
+    # one that names no account is refused for that.
     text = build_ofx([txn("A")]).replace(
         "</OFX>", "<INVSTMTMSGSRSV1>\n<INVSTMTTRNRS>\n<INVSTMTRS>\n<CURDEF>USD\n</INVSTMTRS>\n"
                   "</INVSTMTTRNRS>\n</INVSTMTMSGSRSV1>\n</OFX>")
-    with pytest.raises(ofx.OfxError, match="investment statements are not supported yet"):
+    with pytest.raises(ofx.OfxError, match="statement 2: missing required ACCTID"):
         parse_text(text)
 
 
@@ -470,3 +483,198 @@ def test_legitimate_document_shapes_still_parse():
     assert ofx.parse(xml.replace(b"\n", b"\r\n")).statements == expected
     commented = xml.replace(b"<OFX>", b"<!-- exported -->\n<OFX>", 1) + b"<!-- end -->\n"
     assert ofx.parse(commented).statements == expected
+
+
+# --- investment statements (#42) ----------------------------------------------------------
+
+def inv(entries, **kwargs):
+    return only(parse_text(build_inv_ofx(entries, **kwargs)))
+
+
+def test_investment_statement_parses_to_the_investment_kind():
+    st = inv([inv_entry("BUYMF", "B1", "-500.00", units="25.000", price="20.00")])
+    assert st.kind == "investment" and st.currency == "USD"
+    assert (st.bank_id, st.acct_id) == (FAKE_BROKERID, FAKE_INV_ACCTID)
+    assert (st.start, st.end, st.as_of) == ("2026-01-01", "2026-01-31", "2026-01-31")
+    assert st.cash_balance_text == "25.00"
+    assert st.position_values == ("1000.00", "500.50")
+    assert (st.ledger_balance_text, st.ledger_as_of) == (None, None)
+    assert FAKE_INV_ACCTID not in repr(st) and FAKE_BROKERID not in repr(st)
+    assert st.account_tail == "****3210"
+
+
+@pytest.mark.parametrize("kind,total,action,internal", [
+    ("BUYMF", "-500.00", "buy", True),
+    ("BUYSTOCK", "-1.00", "buy", True),
+    ("BUYDEBT", "-1.00", "buy", True),
+    ("BUYOPT", "-1.00", "buy", True),
+    ("BUYOTHER", "-1.00", "buy", True),
+    ("SELLMF", "250.00", "sell", True),
+    ("SELLSTOCK", "1.00", "sell", True),
+    ("SELLDEBT", "1.00", "sell", True),
+    ("SELLOPT", "1.00", "sell", True),
+    ("SELLOTHER", "1.00", "sell", True),
+    ("REINVEST", "-12.34", "reinvest", True),
+    ("INCOME", "12.34", "income", False),
+    ("RETOFCAP", "3.00", "income", False),
+    ("INVEXPENSE", "-5.00", "expense", False),
+    ("MARGININTEREST", "-2.00", "expense", False),
+])
+def test_each_supported_entry_maps_to_its_action(kind, total, action, internal):
+    (t,) = inv([inv_entry(kind, "F1", total, units="1.5", price="2,25", incometype="DIV")]
+               ).transactions
+    assert (t.action, t.internal, t.amount_text, t.ofx_type) == (action, internal, total, kind)
+    assert (t.fitid, t.posted_on, t.ordinal) == ("F1", "2026-01-10", 1)
+    assert (t.units_text, t.unit_price_text) == ("1.5", "2,25")
+
+
+def test_investment_bank_transaction_reads_its_stmttrn():
+    (t,) = inv([inv_entry("INVBANKTRAN", "C1", "500.00", memo="From checking")]).transactions
+    assert (t.action, t.internal, t.amount_text, t.fitid) == ("cash", False, "500.00", "C1")
+    assert (t.name, t.memo, t.posted_on) == ("Synthetic contribution", "From checking",
+                                             "2026-01-10")
+
+
+def test_security_name_resolves_into_the_payee():
+    a, b, c, d = inv([
+        inv_entry("INCOME", "I1", "1.00", incometype="DIV", memo="Quarterly dividend"),
+        inv_entry("INCOME", "I2", "1.00", secid="000000BB2"),
+        inv_entry("INCOME", "I3", "1.00", secid="000000ZZ9"),
+        inv_entry("INVEXPENSE", "E1", "-1.00", secid=None),
+    ]).transactions
+    assert a.name == "Synthetic Index Fund (SYNIX)" and a.income_type == "DIV"
+    assert a.memo == "Quarterly dividend"
+    assert b.name == "Synthetic Bond Fund"
+    assert c.name == "000000ZZ9"  # not in the SECLIST: the identifier text
+    assert d.name is None
+    assert inv([inv_entry("INCOME", "I1", "1.00")], seclist=None).transactions[0].name \
+        == FAKE_CUSIP
+
+
+def test_investment_xml_fixture_parses():
+    doc = ofx.parse(fixture("invest_v2.qfx"))
+    st = only(doc)
+    assert doc.version == 2 and st.kind == "investment"
+    assert [t.action for t in st.transactions] == ["cash", "buy", "income", "reinvest",
+                                                  "expense"]
+    assert [t.amount_text for t in st.transactions] == ["500.00", "-500.00", "12.34",
+                                                       "-12.34", "-5.00"]
+    assert st.transactions[1].posted_on == "2026-01-06"  # DTTRADE, not DTSETTLE
+    assert (st.as_of, st.cash_balance_text, st.position_values) == (
+        "2026-01-31", "7.34", ("512.34", "100.00"))
+
+
+def inv_refused(entries, match, **kwargs):
+    with pytest.raises(ofx.OfxError, match=match) as info:
+        parse_text(build_inv_ofx(entries, **kwargs))
+    text = str(info.value)
+    assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text
+    return text
+
+
+def test_investment_missing_fields_refused():
+    inv_refused([inv_entry("INCOME", None, "1.00")],
+                r"statement 1, transaction 1: missing required FITID")
+    inv_refused([inv_entry("INCOME", "A", "1.00"), inv_entry("INCOME", "B", None)],
+                r"statement 1, transaction 2: missing required TOTAL")
+    inv_refused([inv_entry("BUYMF", "A", None)],
+                r"statement 1, transaction 1: missing required TOTAL")
+    inv_refused([inv_entry("INCOME", "A", "1.00", dt=None)],
+                r"statement 1, transaction 1: missing required DTTRADE")
+    inv_refused([inv_entry("INVBANKTRAN", "A", None)],
+                r"statement 1, transaction 1: missing required TRNAMT")
+    inv_refused([], r"statement 1: missing required ACCTID", acctid=None)
+
+
+def test_investment_duplicate_singly_read_elements_refused():
+    inv_refused([inv_entry("INCOME", "A", "1.00", extra=["<TOTAL>2.00"])],
+                r"transaction 1: <TOTAL> occurs more than once")
+    inv_refused([inv_entry("BUYMF", "A", "-1.00", units="1", extra=["<UNITS>2"])],
+                r"transaction 1: <UNITS> occurs more than once")
+    inv_refused([inv_entry("INCOME", "A", "1.00", extra=[
+        "<INVTRAN>", "<FITID>Z", "<DTTRADE>20260110", "</INVTRAN>"])],
+        r"transaction 1: <INVTRAN> occurs more than once")
+    text = build_inv_ofx([]).replace("<INVBAL>", "<INVBAL>\n<AVAILCASH>1.00", 1)
+    with pytest.raises(ofx.OfxError, match="<AVAILCASH> occurs more than once"):
+        parse_text(text)
+    text = build_inv_ofx([]).replace("</INVTRANLIST>", "</INVTRANLIST>\n<INVTRANLIST>\n"
+                                     "</INVTRANLIST>", 1)
+    with pytest.raises(ofx.OfxError, match="<INVTRANLIST> occurs more than once"):
+        parse_text(text)
+
+
+def test_investment_entries_outside_the_list_refused():
+    stray = "\n".join(inv_entry("INCOME", "S", "1.00"))
+    text = build_inv_ofx([inv_entry("INCOME", "A", "1.00")]).replace(
+        "</INVTRANLIST>", "</INVTRANLIST>\n" + stray, 1)
+    with pytest.raises(ofx.OfxError, match=r"statement 1: <INVTRAN> outside the statement's "
+                                           r"<INVTRANLIST>"):
+        parse_text(text)
+    stray = "<STMTTRN>\n<TRNTYPE>DEBIT\n<DTPOSTED>20260105\n<TRNAMT>-1.00\n<FITID>S\n</STMTTRN>"
+    text = build_inv_ofx([]).replace("</INVTRANLIST>", stray + "\n</INVTRANLIST>", 1)
+    with pytest.raises(ofx.OfxError, match=r"statement 1: <STMTTRN> outside"):
+        parse_text(text)
+
+
+@pytest.mark.parametrize("kind", ["TRANSFER", "SPLIT", "JRNLSEC", "JRNLFUND", "CLOSUREOPT"])
+def test_entries_without_a_cash_total_refused(kind):
+    inv_refused([inv_entry("INCOME", "A", "1.00"), inv_entry(kind, "B", "1.00")],
+                rf"statement 1, transaction 2: <{kind}> carries no cash amount - not "
+                r"supported in a cash-level import")
+
+
+def test_unknown_entry_refused():
+    inv_refused([inv_entry("FUTUREENTRY", "B", "1.00")],
+                r"statement 1, transaction 1: <FUTUREENTRY> is not a supported")
+
+
+def test_buy_and_sell_sign_sanity():
+    inv_refused([inv_entry("BUYSTOCK", "A", "500.00")],
+                r"transaction 1: BUYSTOCK TOTAL 500.00 is positive")
+    inv_refused([inv_entry("SELLMF", "A", "-5")], r"transaction 1: SELLMF TOTAL -5 is negative")
+    assert inv([inv_entry("BUYMF", "A", "+0.00")]).transactions[0].amount_text == "+0.00"
+    assert inv([inv_entry("SELLMF", "A", "-0")]).transactions[0].amount_text == "-0"
+
+
+@pytest.mark.parametrize("bad", ["1e5", "1,000.00", "abc", "1." + "0" * 45, "--1"])
+def test_malformed_units_or_price_refused(bad):
+    inv_refused([inv_entry("BUYMF", "A", "-1.00", units=bad)], r"transaction 1: UNITS")
+    inv_refused([inv_entry("BUYMF", "A", "-1.00", price=bad)], r"transaction 1: UNITPRICE")
+
+
+def test_investment_foreign_currency_refused():
+    inv_refused([inv_entry("INCOME", "A", "1.00", extra=[
+        "<CURRENCY>", "<CURRATE>1.1", "<CURSYM>EUR", "</CURRENCY>"])],
+        r"transaction 1: amount is in another currency")
+    inv_refused([inv_entry("BUYMF", "A", "-1.00", extra=[
+        "<ORIGCURRENCY>", "<CURRATE>1.1", "<CURSYM>EUR", "</ORIGCURRENCY>"])],
+        r"transaction 1: amount is in another currency")
+    ok = inv([inv_entry("INCOME", "A", "1.00", extra=[
+        "<CURRENCY>", "<CURRATE>1", "<CURSYM>USD", "</CURRENCY>"])])
+    assert ok.transactions[0].amount_text == "1.00"
+
+
+def test_duplicate_security_list_key_refused():
+    with pytest.raises(ofx.OfxError, match="SECLIST lists one security more than once"):
+        parse_text(build_inv_ofx([], seclist=(("000000AA1", "A", None),
+                                              ("000000AA1", "B", None))))
+
+
+def test_transaction_cap_counts_investment_entries(monkeypatch):
+    monkeypatch.setattr(ofx, "MAX_TRANSACTIONS", 3)
+    entries = [inv_entry("INCOME", str(n), "1.00") for n in range(3)]
+    assert len(inv(entries).transactions) == 3
+    with pytest.raises(ofx.OfxError, match="more than 3 transactions"):
+        parse_text(build_inv_ofx(entries + [inv_entry("BUYMF", "X", "-1.00")]))
+    with pytest.raises(ofx.OfxError, match="more than 3 transactions"):
+        parse_text(build_inv_ofx(entries + [inv_entry("INVBANKTRAN", "X", "1.00")]))
+
+
+def test_bank_and_investment_statements_in_one_file():
+    bank = build_ofx([txn("A")])
+    invest = build_inv_ofx([inv_entry("INVBANKTRAN", "C", "1.00"),
+                            inv_entry("INCOME", "D", "2.00")])
+    body = invest[invest.index("<INVSTMTMSGSRSV1>"):invest.index("</OFX>")]
+    doc = parse_text(bank.replace("</OFX>", body + "</OFX>"))
+    assert [s.kind for s in doc.statements] == ["bank", "investment"]
+    assert [len(s.transactions) for s in doc.statements] == [1, 2]

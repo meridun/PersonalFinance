@@ -14,20 +14,27 @@ Statement files are untrusted input, so the parser is deliberately small and str
   in the file, otherwise an empty leaf. Unbalanced or unterminated structure is an error, so a
   truncated download is refused rather than half-read.
 * **Bounded.** Input over :data:`MAX_FILE_BYTES`, more than :data:`MAX_TRANSACTIONS`
-  ``STMTTRN`` elements or :data:`MAX_ELEMENTS` elements in all, or nesting deeper than
-  :data:`MAX_DEPTH` is refused while scanning.
+  transactions (``STMTTRN`` elements plus investment entries) or :data:`MAX_ELEMENTS` elements
+  in all, or nesting deeper than :data:`MAX_DEPTH` is refused while scanning.
 * **Decoding.** Bytes that are valid UTF-8 and contain any non-ASCII byte are UTF-8, whatever
   the header says (a multi-byte UTF-8 sequence is not plausible cp1252 text, and institutions
   often mislabel). Otherwise the header's charset (1.x ``CHARSET``/``ENCODING``, 2.x XML
   ``encoding``) is tried when it names a known encoding, then UTF-8, then cp1252, all strict.
-* **Scope.** Bank (``BANKMSGSRSV1``/``STMTRS``) and credit-card (``CREDITCARDMSGSRSV1``/
-  ``CCSTMTRS``) statements. Investment statements are refused explicitly.
-* **One of each.** An element the model reads singly (``TRNAMT``, ``CURDEF``, the account
-  block, ``BANKTRANLIST``, ...) that occurs more than once in its parent is an error, as is a
-  ``STMTTRN`` outside a statement's ``BANKTRANLIST``: the parser never guesses which to use.
+* **Scope.** Bank (``BANKMSGSRSV1``/``STMTRS``), credit-card (``CREDITCARDMSGSRSV1``/
+  ``CCSTMTRS``) and, at cash level, investment (``INVSTMTMSGSRSV1``/``INVSTMTRS``) statements.
+  Each ``INVTRANLIST`` entry is one :class:`Transaction` with its cash ``TOTAL`` and its kind
+  (:data:`INVESTMENT_TYPES`); an entry with no cash total (:data:`UNSUPPORTED_INVESTMENT_TYPES`)
+  or of an unknown kind refuses the file. The ``SECLIST`` is read only to name securities;
+  ``INVPOSLIST`` market values and ``INVBAL`` ``AVAILCASH`` are kept as text.
+* **One of each.** An element the model reads singly (``TRNAMT``, ``TOTAL``, ``CURDEF``, the
+  account block, ``BANKTRANLIST``, ``INVTRANLIST``, ...) that occurs more than once in its
+  parent is an error, as is a ``STMTTRN`` outside a statement's ``BANKTRANLIST`` (or an
+  investment statement's ``INVBANKTRAN``) and an ``INVTRAN`` outside an ``INVTRANLIST`` entry:
+  the parser never guesses which to use.
 * **Safe text.** Control, format (bidi, zero-width), surrogate, private-use and unassigned
   characters in text become spaces (:func:`sanitize_text`); other scripts are kept.
-* **No account numbers in messages.** Errors and reprs never contain ``ACCTID``/``BANKID``;
+* **No account numbers in messages.** Errors and reprs never contain ``ACCTID``/``BANKID``
+  (or ``BROKERID``);
   :func:`mask_account` shows at most the last four characters.
 
 Amounts are kept as the file's text (``amount_text``); converting them exactly is
@@ -38,7 +45,7 @@ digits of an OFX datetime), validated, with no timezone conversion.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 
 from .text import sanitize_text
@@ -74,6 +81,28 @@ _SGML_HEADER_RE = re.compile(r"([A-Z]+)\s*:\s*([^\s<]*)")
 _XML_ENCODING_RE = re.compile(r"""encoding\s*=\s*["']([A-Za-z0-9._-]+)["']""")
 _DATE_RE = re.compile(r"([0-9]{8})(?:[0-9]{4,6}(?:\.[0-9]{1,6})?)?\s*(?:\[[^\[\]]*\])?")
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
+# UNITS / UNITPRICE: the plain decimal shape of money.parse_amount (optional sign, digits, at
+# most one '.' or ',' separator), kept as text and never converted.
+_DECIMAL_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)")
+_MAX_DECIMAL_TEXT = 40
+
+# Investment-statement entries (INVTRANLIST children) with a cash total: element name ->
+# (action, internal, total_parent). total_parent is the sub-aggregate holding INVTRAN, SECID,
+# UNITS, UNITPRICE and TOTAL (None: the entry itself). INVBANKTRAN carries a bank STMTTRN.
+INVESTMENT_TYPES = {
+    **{f"BUY{s}": ("buy", True, "INVBUY") for s in ("DEBT", "MF", "OPT", "OTHER", "STOCK")},
+    **{f"SELL{s}": ("sell", True, "INVSELL") for s in ("DEBT", "MF", "OPT", "OTHER", "STOCK")},
+    "REINVEST": ("reinvest", True, None),
+    "INCOME": ("income", False, None),
+    "RETOFCAP": ("income", False, None),
+    "INVEXPENSE": ("expense", False, None),
+    "MARGININTEREST": ("expense", False, None),
+    "INVBANKTRAN": ("cash", False, None),
+}
+# Entries with no cash total (share movements, splits, journal entries): refused, never guessed.
+UNSUPPORTED_INVESTMENT_TYPES = ("TRANSFER", "SPLIT", "JRNLSEC", "JRNLFUND", "CLOSUREOPT")
+# Entries counted against MAX_TRANSACTIONS while scanning (INVBANKTRAN's STMTTRN counts itself).
+_COUNTED_ENTRIES = frozenset(INVESTMENT_TYPES) - {"INVBANKTRAN"}
 
 
 class OfxError(ValueError):
@@ -88,7 +117,16 @@ def mask_account(acct_id: str | None) -> str:
 
 @dataclass(frozen=True)
 class Transaction:
-    """One ``STMTTRN``. ``ordinal`` is its 1-based position in the statement."""
+    """One ``STMTTRN``, or one ``INVTRANLIST`` entry. ``ordinal`` is its 1-based position in
+    the statement.
+
+    For an investment entry ``amount_text`` is its cash ``TOTAL`` (or the ``TRNAMT`` of an
+    ``INVBANKTRAN``), ``action`` is its kind (:data:`INVESTMENT_TYPES`), ``internal`` says
+    whether it only moves money between cash and holdings inside the account, ``ofx_type`` is
+    the entry's element name and ``income_type`` its ``INCOMETYPE``. ``units_text`` and
+    ``unit_price_text`` are sanitised decimal text, never converted. ``name`` is the security's
+    name and ``memo`` the ``INVTRAN`` ``MEMO``. All None/False for bank and card statements.
+    """
 
     ordinal: int
     trntype: str | None
@@ -97,13 +135,25 @@ class Transaction:
     fitid: str
     name: str | None
     memo: str | None
+    action: str | None = None
+    internal: bool = False
+    units_text: str | None = None
+    unit_price_text: str | None = None
+    ofx_type: str | None = None
+    income_type: str | None = None
 
 
 @dataclass(frozen=True)
 class Statement:
-    """One bank or credit-card statement. Account identifiers are kept out of ``repr``."""
+    """One bank, credit-card or investment statement. Account identifiers are kept out of
+    ``repr``.
 
-    kind: str  # 'bank' | 'credit_card'
+    For ``kind == 'investment'``, ``bank_id`` holds ``BROKERID``, ``as_of`` is ``DTASOF``,
+    ``cash_balance_text`` the ``INVBAL`` ``AVAILCASH`` and ``position_values`` the ``MKTVAL``
+    text of each ``INVPOSLIST`` position (``""`` for a position that states none).
+    """
+
+    kind: str  # 'bank' | 'credit_card' | 'investment'
     currency: str
     bank_id: str | None = field(repr=False)
     acct_id: str = field(repr=False)
@@ -112,6 +162,9 @@ class Statement:
     ledger_balance_text: str | None
     ledger_as_of: str | None
     transactions: tuple[Transaction, ...]
+    as_of: str | None = None
+    cash_balance_text: str | None = None
+    position_values: tuple[str, ...] = ()
 
     @property
     def account_tail(self) -> str:
@@ -280,7 +333,7 @@ def _build_tree(text: str) -> _Node:
                 raise OfxError(f"unexpected text {where}")
             continue
         if kind == "open":
-            if value == "STMTTRN":
+            if value == "STMTTRN" or value in _COUNTED_ENTRIES:
                 transactions += 1
                 if transactions > MAX_TRANSACTIONS:
                     raise OfxError(f"more than {MAX_TRANSACTIONS} transactions in one file")
@@ -383,14 +436,19 @@ def _transaction(node: _Node, ordinal: int, where: str, curdef: str) -> Transact
     )
 
 
-def _statement(node: _Node, kind: str, number: int) -> Statement:
-    where = f"statement {number}"
+def _curdef(node: _Node, where: str) -> str:
     curdef = _clean(node.leaf("CURDEF", where))
     if curdef is None:
         raise OfxError(f"{where}: missing required CURDEF")
     curdef = curdef.upper()
     if not _CURRENCY_RE.fullmatch(curdef):
         raise OfxError(f"{where}: CURDEF {curdef[:10]!r} is not a three-letter currency code")
+    return curdef
+
+
+def _statement(node: _Node, kind: str, number: int) -> Statement:
+    where = f"statement {number}"
+    curdef = _curdef(node, where)
     acct = node.child("BANKACCTFROM" if kind == "bank" else "CCACCTFROM", where)
     acct_id = _clean(acct.leaf("ACCTID", where)) if acct is not None else None
     if acct_id is None:
@@ -431,6 +489,189 @@ def _statement(node: _Node, kind: str, number: int) -> Statement:
     )
 
 
+def _security_key(secid: _Node, where: str) -> tuple[str, str] | None:
+    """``(UNIQUEIDTYPE, UNIQUEID)`` of a ``SECID`` aggregate, or None when it names none."""
+    uid = _clean(secid.leaf("UNIQUEID", where))
+    if uid is None:
+        return None
+    return ((_clean(secid.leaf("UNIQUEIDTYPE", where)) or "").upper(), uid)
+
+
+def _securities(ofx_node: _Node) -> dict[tuple[str, str], str]:
+    """Each ``SECLIST`` security's display name (``SECNAME`` plus `` (TICKER)``), keyed by
+    :func:`_security_key`; read only to name securities in transactions (no security table)."""
+    found: dict[tuple[str, str], str] = {}
+    for msgs in ofx_node.descendants("SECLISTMSGSRSV1"):
+        for seclist in msgs.descendants("SECLIST"):
+            for info in seclist.descendants("SECINFO"):
+                where = "SECLIST"
+                secid = info.child("SECID", where)
+                key = _security_key(secid, where) if secid is not None else None
+                if key is None:
+                    continue
+                name = _clean(info.leaf("SECNAME", where))
+                ticker = _clean(info.leaf("TICKER", where))
+                label = f"{name} ({ticker})" if name and ticker else (name or ticker or key[1])
+                if key in found:
+                    raise OfxError(f"SECLIST lists one security more than once ({key[0]} "
+                                   f"{key[1][:40]!r})")
+                found[key] = label
+    return found
+
+
+def _decimal_text(node: _Node, name: str, here: str) -> str | None:
+    """A ``UNITS`` / ``UNITPRICE`` leaf as sanitised decimal text (never converted), or None."""
+    value = _clean(node.leaf(name, here))
+    if value is None:
+        return None
+    if len(value) > _MAX_DECIMAL_TEXT or not _DECIMAL_TEXT_RE.fullmatch(value):
+        raise OfxError(f"{here}: {name} {value[:20]!r} is not a plain decimal number (optional "
+                       "sign, digits, at most one '.' or ',')")
+    return value
+
+
+def _text_sign(text: str) -> int:
+    """-1, 0 or 1 for decimal text, read from the text alone (no arithmetic)."""
+    if not any(c in "123456789" for c in text):
+        return 0
+    return -1 if text.startswith("-") else 1
+
+
+def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
+                      securities: dict[tuple[str, str], str]) -> Transaction:
+    """One ``INVTRANLIST`` entry; an entry with no cash total, or of an unknown kind, is an
+    error (the whole file is refused, nothing guessed)."""
+    here = f"{where}, transaction {ordinal}"
+    kind = node.name
+    if kind in UNSUPPORTED_INVESTMENT_TYPES:
+        raise OfxError(f"{here}: <{kind}> carries no cash amount - not supported in a "
+                       "cash-level import")
+    if kind not in INVESTMENT_TYPES:
+        raise OfxError(f"{here}: <{kind}> is not a supported investment transaction")
+    action, internal, total_parent = INVESTMENT_TYPES[kind]
+    if kind == "INVBANKTRAN":
+        stmttrn = node.child("STMTTRN", here)
+        if stmttrn is None:
+            raise OfxError(f"{here}: missing required STMTTRN")
+        bank = _transaction(stmttrn, ordinal, where, curdef)
+        return replace(bank, action=action, internal=internal, ofx_type=kind)
+    base = node
+    if total_parent is not None:
+        base = node.child(total_parent, here)
+        if base is None:
+            raise OfxError(f"{here}: missing required {total_parent}")
+
+    def required(parent: _Node, name: str) -> str:
+        value = _clean(parent.leaf(name, here))
+        if value is None:
+            raise OfxError(f"{here}: missing required {name}")
+        return value
+
+    for aggregate in ("CURRENCY", "ORIGCURRENCY"):
+        currency = base.child(aggregate, here)
+        if currency is not None:
+            cursym = _clean(currency.leaf("CURSYM", here))
+            if cursym is None or cursym.upper() != curdef:
+                raise OfxError(f"{here}: amount is in another currency (<{aggregate}> "
+                               "aggregate) - not supported")
+    invtran = base.child("INVTRAN", here)
+    if invtran is None:
+        raise OfxError(f"{here}: missing required INVTRAN")
+    fitid = required(invtran, "FITID")
+    if len(fitid) > MAX_FITID_LENGTH:
+        raise OfxError(f"{here}: FITID is longer than {MAX_FITID_LENGTH} characters")
+    posted_on = parse_date(required(invtran, "DTTRADE"), f"{here}: DTTRADE")
+    total = required(base, "TOTAL")
+    if _DECIMAL_TEXT_RE.fullmatch(total):  # a malformed total is refused on conversion
+        sign = _text_sign(total)
+        if action == "buy" and sign > 0:
+            raise OfxError(f"{here}: {kind} TOTAL {total[:40]} is positive - a purchase is "
+                           "money out of the account, so the file's sign cannot be trusted")
+        if action == "sell" and sign < 0:
+            raise OfxError(f"{here}: {kind} TOTAL {total[:40]} is negative - a sale is money "
+                           "into the account, so the file's sign cannot be trusted")
+    units = _decimal_text(base, "UNITS", here)
+    unit_price = _decimal_text(base, "UNITPRICE", here)
+    payee = None
+    secid = base.child("SECID", here)
+    if secid is not None:
+        key = _security_key(secid, here)
+        if key is not None:
+            payee = securities.get(key, key[1])
+    return Transaction(
+        ordinal=ordinal,
+        trntype=None,
+        posted_on=posted_on,
+        amount_text=total,
+        fitid=fitid,
+        name=payee,
+        memo=_clean(invtran.leaf("MEMO", here)),
+        action=action,
+        internal=internal,
+        units_text=units,
+        unit_price_text=unit_price,
+        ofx_type=kind,
+        income_type=_clean(base.leaf("INCOMETYPE", here)),
+    )
+
+
+def _investment_statement(node: _Node, number: int,
+                          securities: dict[tuple[str, str], str]) -> Statement:
+    where = f"statement {number}"
+    curdef = _curdef(node, where)
+    acct = node.child("INVACCTFROM", where)
+    acct_id = _clean(acct.leaf("ACCTID", where)) if acct is not None else None
+    if acct_id is None:
+        raise OfxError(f"{where}: missing required ACCTID")
+    broker_id = _clean(acct.leaf("BROKERID", where))
+    as_of = _optional_date(node.leaf("DTASOF", where), f"{where}: DTASOF")
+
+    start = end = None
+    tranlist = node.child("INVTRANLIST", where)
+    listed = ([c for c in tranlist.children if c.name not in ("DTSTART", "DTEND")]
+              if tranlist is not None else [])
+    in_entries = sum(len(e.descendants("INVTRAN")) for e in listed if e.name != "INVBANKTRAN")
+    if len(node.descendants("INVTRAN")) != in_entries:
+        raise OfxError(f"{where}: <INVTRAN> outside the statement's <INVTRANLIST>")
+    in_bank = sum(len(e.descendants("STMTTRN")) for e in listed if e.name == "INVBANKTRAN")
+    if len(node.descendants("STMTTRN")) != in_bank:
+        raise OfxError(f"{where}: <STMTTRN> outside an <INVBANKTRAN> of the statement's "
+                       "<INVTRANLIST>")
+    transactions: list[Transaction] = []
+    if tranlist is not None:
+        start = _optional_date(tranlist.leaf("DTSTART", where), f"{where}: DTSTART")
+        end = _optional_date(tranlist.leaf("DTEND", where), f"{where}: DTEND")
+        for ordinal, entry in enumerate(listed, start=1):
+            transactions.append(_investment_entry(entry, ordinal, where, curdef, securities))
+
+    cash = None
+    invbal = node.child("INVBAL", where)
+    if invbal is not None:
+        cash = _clean(invbal.leaf("AVAILCASH", where))
+    positions: list[str] = []
+    poslist = node.child("INVPOSLIST", where)
+    if poslist is not None:
+        for position in poslist.children:
+            invpos = position.child("INVPOS", where)
+            value = _clean(invpos.leaf("MKTVAL", where)) if invpos is not None else None
+            positions.append(value or "")
+
+    return Statement(
+        kind="investment",
+        currency=curdef,
+        bank_id=broker_id,
+        acct_id=acct_id,
+        start=start,
+        end=end,
+        ledger_balance_text=None,
+        ledger_as_of=None,
+        transactions=tuple(transactions),
+        as_of=as_of,
+        cash_balance_text=cash,
+        position_values=tuple(positions),
+    )
+
+
 def parse(data: bytes) -> OfxDocument:
     """Parse OFX 1.x or 2.x bytes into an :class:`OfxDocument`; raises :class:`OfxError`."""
     version, text = _split_header(data)
@@ -442,20 +683,29 @@ def parse(data: bytes) -> OfxDocument:
     if stray:
         raise OfxError(f"<{stray[0]}> outside the <OFX> element - the file must hold one <OFX> "
                        "element and nothing else")
-    if ofx.descendants("INVSTMTMSGSRSV1") or ofx.descendants("INVSTMTRS"):
-        raise OfxError("investment statements are not supported yet")
     found: list[tuple[str, _Node]] = []
     for msgset, aggregate, kind in (
         ("BANKMSGSRSV1", "STMTRS", "bank"),
         ("CREDITCARDMSGSRSV1", "CCSTMTRS", "credit_card"),
+        ("INVSTMTMSGSRSV1", "INVSTMTRS", "investment"),
     ):
         for msgs in ofx.descendants(msgset):
             found.extend((kind, node) for node in msgs.descendants(aggregate))
     if not found:
-        raise OfxError("no bank or credit card statement found in the file")
+        raise OfxError("no bank or credit card statement (or investment statement) found in "
+                       "the file")
+    securities = _securities(ofx) if any(k == "investment" for k, _ in found) else {}
     statements = tuple(
-        _statement(node, kind, number) for number, (kind, node) in enumerate(found, start=1)
+        _investment_statement(node, number, securities) if kind == "investment"
+        else _statement(node, kind, number)
+        for number, (kind, node) in enumerate(found, start=1)
     )
-    if len(ofx.descendants("STMTTRN")) != sum(len(s.transactions) for s in statements):
+    bank_rows = sum(1 for s in statements for t in s.transactions
+                    if s.kind != "investment" or t.action == "cash")
+    if len(ofx.descendants("STMTTRN")) != bank_rows:
         raise OfxError("<STMTTRN> outside a bank or credit card statement's <BANKTRANLIST>")
+    entry_rows = sum(1 for s in statements for t in s.transactions
+                     if s.kind == "investment" and t.action != "cash")
+    if len(ofx.descendants("INVTRAN")) != entry_rows:
+        raise OfxError("<INVTRAN> outside an investment statement's <INVTRANLIST>")
     return OfxDocument(version=version, statements=statements)

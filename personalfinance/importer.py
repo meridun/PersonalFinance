@@ -8,11 +8,12 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 1. **File identity.** The sha256 of the file's bytes; a hash already in
    ``import_batch.source_sha256`` returns ``already_imported`` and writes nothing.
 2. **Parse** with :mod:`personalfinance.ofx` (untrusted input; bounded and strict). The file
-   must hold exactly one statement.
+   must hold exactly one statement: bank, credit card or investment.
 3. **Guards, all before any write:** the statement currency equals the account's; a
    credit-card statement goes only into a ``credit_card`` account and a bank statement never
-   into one; no FITID repeats inside the file; every amount converts exactly
-   (:func:`money.parse_amount`).
+   into one; an investment statement goes only into an ``investment`` or ``retirement``
+   account and a bank or credit-card statement never into one; no FITID repeats inside the
+   file; every amount converts exactly (:func:`money.parse_amount`).
 4. **Account binding.** ``HMAC-SHA256(key, BANKID + "|" + ACCTID)`` is stored as an
    ``external_ref`` (``account`` / ``ofx`` / ``acct_fingerprint``) on the first import into an
    account. Later files must carry the same fingerprint, and a fingerprint bound to one account
@@ -45,10 +46,16 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 8. **Categories.** With a rules file (:mod:`personalfinance.rules`), the new rows are
    categorized inside that same transaction. A rules file that is missing or invalid does not
    stop the import: the rows stay uncategorized and ``warnings`` says why.
-9. **Statement balance.** A ledger balance with an amount and a date is recorded as a
+9. **Statement balance.** A ledger balance with an amount and a date (for an investment
+   statement, its market value: :func:`_market_value`) is recorded as a
    ``statement`` balance snapshot (:mod:`personalfinance.balances`) in that same transaction.
    A different balance already stored for the account and date is kept (first wins) and
    ``warnings`` says so; the same balance is a silent no-op.
+
+**Investment statements** import at cash level: each entry is a row with its ``TOTAL`` (an
+``INVBANKTRAN`` its ``TRNAMT``), plus one ``txn_investment`` row (action, the internal flag
+reports use to leave buys, sells and reinvestments out, and units and unit price as text). A
+reinvestment becomes two rows, income and the internal reinvestment (:func:`_investment_rows`).
 
 Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the account (a
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
@@ -225,11 +232,27 @@ def _only_statement(document: ofx.OfxDocument) -> ofx.Statement:
     )
 
 
+INVESTMENT_ACCOUNT_TYPES = ("investment", "retirement")
+# txn_investment.action values (checked here, not by a CHECK list: migrations/009_investment.sql)
+INVESTMENT_ACTIONS = ("buy", "sell", "reinvest", "income", "expense", "cash")
+
+
 def _check_account_matches(statement: ofx.Statement, acct: sqlite3.Row) -> None:
     if statement.currency != acct["currency"]:
         raise ValueError(
             f"statement currency {statement.currency} does not match account "
             f"{acct['name']!r} ({acct['currency']}) - nothing imported"
+        )
+    if statement.kind == "investment" and acct["type"] not in INVESTMENT_ACCOUNT_TYPES:
+        raise ValueError(
+            f"this is an investment statement ({statement.account_tail}) but account "
+            f"{acct['name']!r} is a {acct['type']} account - nothing imported"
+        )
+    if statement.kind != "investment" and acct["type"] in INVESTMENT_ACCOUNT_TYPES:
+        what = "credit card" if statement.kind == "credit_card" else "bank"
+        raise ValueError(
+            f"this is a {what} statement ({statement.account_tail}) but account "
+            f"{acct['name']!r} is a {acct['type']} account - nothing imported"
         )
     if statement.kind == "credit_card" and acct["type"] != "credit_card":
         raise ValueError(
@@ -257,22 +280,59 @@ def _check_unique_fitids(statement: ofx.Statement) -> None:
 
 
 def _rows(statement: ofx.Statement) -> list[dict]:
-    """Validated rows for every transaction; any bad amount refuses the whole file."""
+    """Validated rows for every transaction; any bad amount refuses the whole file.
+
+    An investment statement's rows also carry ``investment`` {action, internal, units_text,
+    unit_price_text}, and a reinvestment becomes two rows (see :func:`_investment_rows`)."""
     rows = []
+    investment = statement.kind == "investment"
     for t in statement.transactions:
+        field = "TOTAL" if investment and t.action != "cash" else "TRNAMT"
         try:
             amount_minor = money.parse_amount(t.amount_text, statement.currency)
         except money.MoneyError as exc:
-            raise ofx.OfxError(f"statement 1, transaction {t.ordinal}: TRNAMT: {exc}") from None
-        rows.append({
+            raise ofx.OfxError(
+                f"statement 1, transaction {t.ordinal}: {field}: {exc}") from None
+        row = {
             "ordinal": t.ordinal,
             "posted_on": t.posted_on,
             "amount_minor": amount_minor,
             "payee": t.name,
             "description": t.memo,
             "dedup_key": "ofx:" + t.fitid,
-        })
+        }
+        rows.extend(_investment_rows(t, row) if investment else [row])
     return rows
+
+
+def _investment_rows(t: ofx.Transaction, row: dict) -> list[dict]:
+    """The row(s) for one investment entry. The description is the entry type, its
+    ``INCOMETYPE`` and ``": " + MEMO`` (an ``INVBANKTRAN`` keeps its ``STMTTRN`` memo). A
+    ``REINVEST`` is income paid and spent inside the account: an income row of ``+|TOTAL|``
+    (key ``ofx:<FITID>#income``, counted) and then the internal reinvestment of ``-|TOTAL|``
+    (key ``ofx:<FITID>``), whatever sign the file wrote."""
+    def described(kind: str, suffix: str = "") -> str:
+        text = kind + (f" {t.income_type}" if t.income_type else "") + suffix
+        return text + (f": {t.memo}" if t.memo else "")
+
+    def investment(action: str, internal: bool, units: str | None,
+                   price: str | None) -> dict:
+        return {"action": action, "internal": internal, "units_text": units,
+                "unit_price_text": price}
+
+    if t.action == "cash":
+        return [{**row, "investment": investment("cash", False, None, None)}]
+    if t.action != "reinvest":
+        return [{**row, "description": described(t.ofx_type),
+                 "investment": investment(t.action, t.internal, t.units_text,
+                                          t.unit_price_text)}]
+    amount = abs(row["amount_minor"])
+    income = {**row, "amount_minor": amount, "description": described("INCOME", " (reinvested)"),
+              "dedup_key": row["dedup_key"] + "#income",
+              "investment": investment("income", False, None, None)}
+    reinvest = {**row, "amount_minor": -amount, "description": described(t.ofx_type),
+                "investment": investment("reinvest", True, t.units_text, t.unit_price_text)}
+    return [income, reinvest]
 
 
 def _ledger_balance(statement: ofx.Statement) -> dict | None:
@@ -283,6 +343,36 @@ def _ledger_balance(statement: ofx.Statement) -> dict | None:
     except money.MoneyError as exc:
         raise ofx.OfxError(f"statement 1: LEDGERBAL BALAMT: {exc}") from None
     return {"amount_minor": amount, "as_of": statement.ledger_as_of}
+
+
+def _market_value(statement: ofx.Statement) -> tuple[dict | None, str | None]:
+    """An investment statement's total market value as of ``DTASOF``: ``INVBAL`` ``AVAILCASH``
+    (0 when absent) plus every ``INVPOSLIST`` position's ``MKTVAL``. Returns
+    ``({"amount_minor", "as_of"}, None)``, or ``(None, warning)`` when there is no usable value.
+    The value is derived, so an amount that does not convert exactly records nothing (a partial
+    sum would be wrong) rather than refusing the file."""
+    def nothing(why: str) -> tuple[None, str]:
+        return None, f"no balance snapshot recorded for this investment statement: {why}"
+
+    if statement.as_of is None:
+        return nothing("it states no DTASOF date")
+    if statement.cash_balance_text is None and not statement.position_values:
+        return nothing("it lists no positions or cash balance")
+    parts = [("INVBAL AVAILCASH", statement.cash_balance_text)] if \
+        statement.cash_balance_text is not None else []
+    parts += [(f"position {n} MKTVAL", text)
+              for n, text in enumerate(statement.position_values, start=1)]
+    total = 0
+    for what, text in parts:
+        if not text:
+            return nothing(f"{what} is missing")
+        try:
+            total += money.parse_amount(text, statement.currency)
+        except money.MoneyError as exc:
+            return nothing(f"{what} does not convert exactly ({exc})")
+    if abs(total) >= money.MAX_ABS_MINOR:
+        return nothing("the total market value is out of range")
+    return {"amount_minor": total, "as_of": statement.as_of}, None
 
 
 def _bind_account(
@@ -454,7 +544,9 @@ def import_ofx(
     ``account``, ``format``, ``original_filename``, ``source_sha256``, ``currency``,
     ``binding`` (``new`` | ``match`` | ``added``), ``counts`` {new, duplicate, conflict},
     ``conflicts`` [{ordinal, txn_id, existing {posted_on, amount_minor}, incoming {...}}],
-    ``date_range`` {start, end} or None, ``ledger_balance`` {amount_minor, as_of} or None,
+    ``date_range`` {start, end} or None, ``ledger_balance`` {amount_minor, as_of} or None
+    (for an investment statement, its total market value; when it has none usable,
+    ``warnings`` says why),
     ``first_posted_on`` and ``last_posted_on``, ``batch_accounts`` (sorted names of the
     accounts holding rows of this batch; for ``already_imported`` this is where the earlier
     import went, possibly empty) and ``account_matches`` (False when an ``already_imported``
@@ -487,10 +579,16 @@ def import_ofx(
     _check_unique_fitids(statement)
     rows = _rows(statement)
     dates = sorted(r["posted_on"] for r in rows)
+    if statement.kind == "investment":
+        ledger_balance, warning = _market_value(statement)
+        if warning is not None:
+            result["warnings"].append(warning)
+    else:
+        ledger_balance = _ledger_balance(statement)
     result.update(
         currency=statement.currency,
         account_tail=statement.account_tail,
-        ledger_balance=_ledger_balance(statement),
+        ledger_balance=ledger_balance,
         date_range=({"start": statement.start, "end": statement.end}
                     if statement.start or statement.end else None),
         first_posted_on=dates[0] if dates else None,
@@ -597,14 +695,16 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
                 (acct["account_id"], row["dedup_key"]),
             ).fetchone()
             if existing is None:
-                conn.execute(
+                txn_id = conn.execute(
                     "INSERT INTO txn (account_id, posted_on, amount_minor, currency, "
                     "description, payee, import_batch_id, dedup_key, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (acct["account_id"], row["posted_on"], row["amount_minor"],
                      currency, row["description"], row["payee"], batch_id,
                      row["dedup_key"], now),
-                )
+                ).lastrowid
+                if row.get("investment") is not None:
+                    _insert_investment(conn, txn_id, row["investment"], now)
                 counts["new"] += 1
                 rows_new.append(row)
             elif (existing["posted_on"], existing["amount_minor"]) == (
@@ -648,6 +748,18 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
         conn.rollback()
         raise
     return result
+
+
+def _insert_investment(conn: sqlite3.Connection, txn_id: int, inv: dict, now: str) -> None:
+    """The ``txn_investment`` row of a newly inserted investment-statement txn."""
+    if inv["action"] not in INVESTMENT_ACTIONS:
+        raise ValueError(f"unknown investment action {inv['action']!r} - nothing imported")
+    conn.execute(
+        "INSERT INTO txn_investment (txn_id, action, internal, units_text, unit_price_text, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (txn_id, inv["action"], 1 if inv["internal"] else 0, inv["units_text"],
+         inv["unit_price_text"], now),
+    )
 
 
 def _record_statement_balance(conn: sqlite3.Connection, acct: sqlite3.Row, batch_id: int,

@@ -121,7 +121,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
 `migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
 `migrations/006_account_rebind.sql`, `migrations/007_tag.sql`,
-`migrations/008_balance.sql`:
+`migrations/008_balance.sql`, `migrations/009_investment.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -138,11 +138,12 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
 | `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status` |
+| `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
-Deliberately absent for now: holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
+Deliberately absent for now: securities, positions, holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
 not in the database at all: they live in the owner's private rules file.
 
 ## Balance snapshots
@@ -150,8 +151,10 @@ not in the database at all: they live in the owner's private rules file.
 A snapshot records what an account held at the end of a date. It is a stored fact, never derived
 from transactions, and it never creates or changes one.
 
-- **Sources.** `statement`: the ledger balance an import stated (OFX/QFX `LEDGERBAL`, or the
-  closing balance and period end of an agent extraction passed to `import_extraction`), recorded
+- **Sources.** `statement`: the ledger balance an import stated (OFX/QFX `LEDGERBAL`; for an
+  investment statement, its total market value as of `DTASOF`: `INVBAL` `AVAILCASH` plus every
+  `INVPOSLIST` position's `MKTVAL`; or the closing balance and period end of an agent extraction
+  passed to `import_extraction`), recorded
   inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
   record none. `manual`: `pf balance add --account --date --amount` (amount in the account's
   currency, ledger sign, date not in the future). `backfill` is reserved for a later historical
@@ -285,6 +288,10 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   per-transaction overrides count) and needs an existing owner.
 - **Linked transfers are excluded** (both legs) from spending and cash flow. An unlinked
   one-sided transfer stays an ordinary row.
+- **Internal investment movements are excluded** from spending and cash flow, whatever their
+  category: the buys, sells and reinvestments an investment statement imported
+  (`txn_investment.internal = 1`), which only move money between cash and holdings inside the
+  account. Its contributions, withdrawals, income and fees stay ordinary rows.
 - **`--tag NAME`** (spending and cash flow; MCP `tag`) keeps only the transactions carrying
   that existing tag (any case); the inclusion rules are otherwise unchanged.
 - **`pf report spending --by category`** (the default): per exact category path (no
@@ -539,16 +546,17 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    outside a statement's `BANKTRANLIST`, is refused rather than guessed at. Control, format
    (bidi overrides, zero-width), surrogate, private-use and unassigned characters in text
    become spaces, so a payee cannot disguise what a terminal shows; other scripts are kept.
-   Bank (`STMTRS`) and credit-card (`CCSTMTRS`) statements
-   are read; investment statements are refused explicitly. Missing `FITID`, `DTPOSTED`,
-   `TRNAMT`, `ACCTID` or `CURDEF` is an error naming the field and the transaction's position.
+   Bank (`STMTRS`), credit-card (`CCSTMTRS`) and investment (`INVSTMTRS`, see below)
+   statements are read. Missing `FITID`, `DTPOSTED`, `TRNAMT`, `ACCTID` or `CURDEF` is an
+   error naming the field and the transaction's position.
    Dates are the calendar date as written (first eight digits), validated, never converted
    between timezones. A transaction carrying its own `<CURRENCY>` aggregate is refused when
    that currency differs from the statement's `CURDEF` (its amount would be in another
    currency); one that repeats `CURDEF` is accepted.
 3. **Guards, before any write.** Exactly one statement per file; statement `CURDEF` equals the
    account's currency; a credit-card statement goes only into a `credit_card` account and a
-   bank statement never into one; no `FITID` occurs twice in the file (some institutions emit
+   bank statement never into one; an investment statement goes only into an `investment` or
+   `retirement` account, and a bank or credit-card statement never into one; no `FITID` occurs twice in the file (some institutions emit
    bad ids, and merging or doubling would both be wrong); every amount converts exactly
    (`money.parse_amount`: `Decimal`, `.` or `,` separator, no rounding, no exponents, bounded
    magnitude).
@@ -582,8 +590,8 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    `posted_on`, `amount_minor`, the matching `txn_ids`) with one warning giving the count, the
    date span and a `pf txn list` command to review them. The rows are still inserted (a dry
    run reports the same); nothing is dropped or merged. CSV imports share the check.
-6. **One transaction.** The binding, the `import_batch` row and the `txn` rows commit together
-   or not at all (`BEGIN IMMEDIATE`). A file whose rows are all duplicates still records its
+6. **One transaction.** The binding, the `import_batch` row, the `txn` rows (with their
+   `txn_investment` rows) and the statement balance snapshot commit together or not at all (`BEGIN IMMEDIATE`). A file whose rows are all duplicates still records its
    batch, so its hash is remembered. `--dry-run` runs every step and rolls back.
 
 **The fingerprint key.** Account and routing numbers have little entropy, so a plain hash
@@ -616,6 +624,45 @@ this.
 Sign: OFX `TRNAMT` is already account-relative for bank and credit-card statements alike
 (negative = money out, e.g. a purchase or card charge; positive = money in, e.g. a deposit or
 card payment), so amounts are stored as written.
+
+**Investment statements** (`INVSTMTMSGSRSV1`/`INVSTMTRS`) are imported at cash level, through
+the same pipeline and guarantees (sha256, binding, dedup, conflicts, one transaction, dry run,
+CLI and MCP alike); securities, positions and holdings are not stored yet.
+
+- **Account.** `INVACCTFROM` `BROKERID` + `ACCTID` stand in for `BANKID` + `ACCTID` in the
+  fingerprint; neither is ever stored or shown.
+- **Entries.** Each `INVTRANLIST` entry becomes one `txn` with its cash `TOTAL` as written
+  (account-relative like `TRNAMT`), dated by `INVTRAN` `DTTRADE`, keyed `ofx:` + `FITID`:
+  `BUY*` (`buy`), `SELL*` (`sell`), `REINVEST`, `INCOME` and `RETOFCAP` (`income`),
+  `INVEXPENSE` and `MARGININTEREST` (`expense`), and `INVBANKTRAN`, whose `STMTTRN` is read as
+  in a bank statement (`cash`: contributions and withdrawals). A `BUY*` total above zero or a
+  `SELL*` total below zero is refused. Each new row also gets a `txn_investment` row with its
+  action, whether it is internal, and `UNITS` / `UNITPRICE` as text (plain decimal shape, else
+  refused).
+- **Reinvestment** is income paid and spent inside the account, so it becomes two rows netting
+  to zero: income of `+|TOTAL|` (key `ofx:<FITID>#income`, counted) and the internal
+  reinvestment of `-|TOTAL|` (key `ofx:<FITID>`), whatever sign the file wrote.
+- **Refused entry types.** `TRANSFER` (shares in or out), `SPLIT`, `JRNLSEC`, `JRNLFUND` and
+  `CLOSUREOPT` carry no cash amount (or none with a net effect on the account), and an unknown
+  entry type cannot be read safely: either refuses the whole file, naming the entry and its
+  position. Such a statement cannot be imported until positions are modelled.
+- **Text.** The payee is the security's `SECLIST` `SECNAME` (with its ticker) when the entry's
+  `SECID` resolves, else the identifier; the description is the entry type, its `INCOMETYPE`
+  and `": "` + the `INVTRAN` `MEMO` (`BUYMF: Purchase`, `INCOME DIV: Quarterly dividend`,
+  `INCOME DIV (reinvested)`), stable so rules files can match it. Contributions, withdrawals,
+  income and fees categorize through the rules file as usual; a contribution's leg in a bank
+  account pairs with it through the usual transfer candidates. Employer money with no bank leg
+  is ordinary positive income to the account.
+- **Market value.** The statement's total market value (`INVBAL` `AVAILCASH`, 0 when absent,
+  plus each position's `MKTVAL`) as of `DTASOF` is the import's `ledger_balance` (the CLI's
+  "ledger balance" line) and is recorded as a `statement` balance snapshot. With no `DTASOF`,
+  no positions and no cash balance, or an amount that does not convert exactly, no snapshot is
+  recorded and `warnings` says why; the file is still imported. Market movement is never a
+  `txn`: it shows only as the difference between snapshots.
+- **Known limitations.** An internal buy can still appear as a transfer candidate against an
+  unrelated equal inflow elsewhere; a plan that reports payroll contributions only as `BUY*`
+  entries shows internal buys and no contribution income; a file holding both an `INCOME` and
+  a `REINVEST` for one dividend counts the income twice (recategorize one).
 
 After an import that inserted at least one row, the CLI and the MCP tool take a snapshot and
 prune (as `pf backup` does). The import is already committed at that point, so a missing
