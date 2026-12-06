@@ -30,7 +30,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
-| `paths` | read | where the database, inbox, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
+| `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
@@ -113,6 +113,12 @@ repository. These rules apply to any browser session:
 - Retrieval is read-only: never initiate transfers, payments, trades, bill pay, or any change
   to settings, contact details or alerts.
 - Save downloads to the inbox directory, never into this repository.
+- Statement PDFs and other account documents (tax forms, notices, agreements): ask the owner
+  before each document download or clearly stated batch, and save them to the documents
+  directory (`[paths].documents_dir` / `PF_DOCUMENTS_DIR`; see `paths`) as
+  `<institution-slug>-<account-slug>-<kind>-<period-end>.pdf` (the skill's naming scheme),
+  never into this repository or the inbox.
+- Never import a PDF as transactions; documents are kept, not passed to `import_file`.
 
 ## Privacy
 

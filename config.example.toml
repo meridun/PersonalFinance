@@ -5,6 +5,7 @@
 #   * database:    --db flag > PF_DB env var > [paths].data_dir + /personalfinance.db
 #   * backups:     --backup-dir flag > PF_BACKUP_DIR env var > [paths].backup_dir
 #   * inbox:       --inbox-dir flag > PF_INBOX_DIR env var > [paths].inbox_dir
+#   * documents:   --documents-dir flag > PF_DOCUMENTS_DIR env var > [paths].documents_dir
 #   * playbooks:   --playbooks-dir flag > PF_PLAYBOOKS_DIR env var > [paths].playbooks_dir
 #   * rules file:  --rules-file flag > PF_RULES_FILE env var > [paths].rules_file
 #   * CSV profiles: --profiles-file flag > PF_PROFILES_FILE env var > [paths].profiles_file
@@ -14,10 +15,12 @@
 #   * data_dir is LOCAL-ONLY and OUTSIDE this repository - never inside OneDrive/Google
 #     Drive/Dropbox. The live SQLite DB runs in WAL mode; cloud sync corrupts the -wal/-shm
 #     sidecars mid-write.
-#   * Statement files you download (CSV, OFX/QFX, PDF) also live outside the repo: drop them
-#     in inbox_dir. `pf import <name>` takes a bare file name (no directory part) from the
-#     current directory if it exists there, otherwise from inbox_dir (as `pf restore` does
-#     with backup_dir). The MCP `import_file` tool can read ONLY files inside inbox_dir.
+#   * Importable statement files you download (CSV, OFX/QFX) also live outside the repo: drop
+#     them in inbox_dir. Statement PDFs and other account documents (tax forms, notices,
+#     agreements) go in documents_dir instead: they are kept, never imported.
+#     `pf import <name>` takes a bare file name (no directory part) from the current
+#     directory if it exists there, otherwise from inbox_dir (as `pf restore` does with
+#     backup_dir). The MCP `import_file` tool can read ONLY files inside inbox_dir.
 #   * backup_dir receives `pf backup` snapshots (and the automatic snapshots `pf migrate` takes
 #     before applying pending migrations and `pf import` takes after adding rows). It is typically a cloud-synced folder: snapshots are
 #     single, finished, verified files, so syncing them is safe. It must not be data_dir, and
@@ -34,6 +37,9 @@ data_dir = 'C:\personalfinance-data'
 # Local folder that downloaded statement files are dropped into, outside this repository. A
 # relative path resolves against this file's directory.
 # inbox_dir = 'C:\personalfinance-inbox'
+# Local folder for statement PDFs and other account documents, outside this repository. Never
+# imported as transactions. A relative path resolves against this file's directory.
+# documents_dir = 'C:\personalfinance-documents'
 # Private folder of retrieval playbooks: one Markdown file per institution (<slug>.md) that the
 # pf-fetch-records skill reads and updates. OUTSIDE this repository - typically a checkout of
 # your private data repository. A relative path resolves against this file's directory.

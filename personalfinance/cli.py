@@ -6,7 +6,9 @@ txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch 
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
-config.toml [paths].inbox_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
+config.toml [paths].inbox_dir. Documents (statement PDFs and other account documents, never
+imported): --documents-dir flag > PF_DOCUMENTS_DIR env var > config.toml
+[paths].documents_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
 PF_PLAYBOOKS_DIR env var > config.toml [paths].playbooks_dir. Rules file (private
 categorization rules): --rules-file flag > PF_RULES_FILE env var > config.toml
 [paths].rules_file. Config path: --config flag >
@@ -688,7 +690,8 @@ def _cmd_batch_list(args: argparse.Namespace) -> int:
 
 def _cmd_paths(args: argparse.Namespace) -> int:
     report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
-                                  args.playbooks_dir, args.config, args.rules_file)
+                                  args.playbooks_dir, args.config, args.rules_file,
+                                  documents_arg=args.documents_dir)
     if args.json:
         print(json.dumps(report, indent=2))
         return 0
@@ -726,6 +729,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--inbox-dir", help="downloaded-statement folder (overrides PF_INBOX_DIR/config)"
+    )
+    parser.add_argument(
+        "--documents-dir",
+        help="statement PDF and account-document folder (overrides PF_DOCUMENTS_DIR/config)",
     )
     parser.add_argument(
         "--playbooks-dir",
@@ -873,7 +880,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import)
 
-    p = sub.add_parser("paths", help="where the database, inbox, backups and playbooks are "
+    p = sub.add_parser("paths", help="where the database, inbox, documents, backups and "
+                       "playbooks are "
                        "(opens no database)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_paths)

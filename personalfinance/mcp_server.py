@@ -174,8 +174,8 @@ def transfer_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def paths() -> dict[str, Any]:
-    """[read] Where the database, inbox, backups, playbooks and rules file are. Mirrors
-    ``pf paths --json``.
+    """[read] Where the database, inbox, documents, backups, playbooks and rules file are.
+    Mirrors ``pf paths --json``.
 
     Needs no database (works before ``pf migrate``) and never lists the key file.
     """
@@ -412,9 +412,9 @@ def build_server():
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:
-        """Resolved locations of the database, inbox, backup and playbooks directories and
-        the rules file, each with whether it exists (path null when not configured). Opens
-        no database."""
+        """Resolved locations of the database, inbox, documents, backup and playbooks
+        directories and the rules file, each with whether it exists (path null when not
+        configured). Opens no database."""
         return paths()
 
     @server.tool(name="import_file", annotations={"readOnlyHint": False,

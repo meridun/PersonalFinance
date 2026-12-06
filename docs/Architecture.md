@@ -63,6 +63,11 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - Inbox (the folder downloaded statement files are dropped into): `--inbox-dir` flag >
   `PF_INBOX_DIR` env var > `[paths].inbox_dir`, with the same relative-path rule as the backup
   directory. It lives outside the repository.
+- Documents (statement PDFs and other account documents kept as the institution's record):
+  `--documents-dir` flag > `PF_DOCUMENTS_DIR` env var > `[paths].documents_dir`, with the same
+  relative-path rule. It lives outside the repository and is separate from the inbox: nothing
+  in it is ever imported, and no engine command reads it; unset, resolving it raises an error
+  naming all three sources.
 - Playbooks (the owner's private notes on how retrieval works at each institution, one
   `<slug>.md` per institution, read and updated by the `pf-fetch-records` skill):
   `--playbooks-dir` flag > `PF_PLAYBOOKS_DIR` env var > `[paths].playbooks_dir`, with the same
@@ -75,10 +80,10 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   `--profiles-file` flag > `PF_PROFILES_FILE` env var > `[paths].profiles_file`, with the same
   relative-path rule. Needed only for CSV imports; it lives outside the repository, and the repo
   ships only the fabricated `profiles.example.toml`.
-- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`, `backup_dir`,
-  `playbooks_dir` and `rules_file` resolve to (an absolute path, or null when not configured)
-  and whether each exists. It opens no database, so it works before `pf migrate`, and it never
-  lists the key file.
+- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`,
+  `documents_dir`, `backup_dir`, `playbooks_dir` and `rules_file` resolve to (an absolute
+  path, or null when not configured) and whether each exists. It opens no database, so it
+  works before `pf migrate`, and it never lists the key file.
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
@@ -407,8 +412,9 @@ exists there, otherwise from the inbox directory (the same rule `pf restore` app
 backup directory). For `import_file`, a relative name is always relative to the inbox.
 Statement files reach the inbox through owner-directed retrieval (the `pf-fetch-records` skill:
 the owner signs in, the agent finds the export, asks before each download, files it in the inbox,
-dry-runs, and imports only after the owner agrees); an agent learns the inbox and playbooks
-locations from `paths`.
+dry-runs, and imports only after the owner agrees); an agent learns the inbox, documents and
+playbooks locations from `paths`. The same skill keeps statement PDFs and other account
+documents, with the owner's approval, in the documents directory; they are never imported.
 
 `importer.import_statement` picks the format: a `.csv` file (any case) must come with a
 `--profile` and is read by `import_csv`; any other file must not, and is read by `import_ofx`.
