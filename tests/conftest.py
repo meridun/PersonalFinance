@@ -1,7 +1,7 @@
 """Shared test fixtures.
 
 Every test runs with ``PF_DB`` / ``PF_CONFIG`` / ``PF_BACKUP_DIR`` / ``PF_INBOX_DIR`` /
-``PF_PLAYBOOKS_DIR`` / ``PF_RULES_FILE`` unset
+``PF_DOCUMENTS_DIR`` / ``PF_PLAYBOOKS_DIR`` / ``PF_RULES_FILE`` / ``PF_PROFILES_FILE`` unset
 and the working directory set to a fresh temp dir, so neither the developer's environment nor
 a real ``./config.toml`` can leak into resolution - and no test can touch a real database.
 """
@@ -19,8 +19,10 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.delenv("PF_CONFIG", raising=False)
     monkeypatch.delenv("PF_BACKUP_DIR", raising=False)
     monkeypatch.delenv("PF_INBOX_DIR", raising=False)
+    monkeypatch.delenv("PF_DOCUMENTS_DIR", raising=False)
     monkeypatch.delenv("PF_PLAYBOOKS_DIR", raising=False)
     monkeypatch.delenv("PF_RULES_FILE", raising=False)
+    monkeypatch.delenv("PF_PROFILES_FILE", raising=False)
     monkeypatch.chdir(tmp_path)
 
 
@@ -88,6 +90,16 @@ def build_ofx(txns, *, kind="bank", acctid=FAKE_ACCTID, bankid=FAKE_BANKID, curr
 def write_ofx(tmp_path):
     """Write OFX text (cp1252) to tmp_path/<name>; returns the path."""
     def write(name, text, encoding="cp1252"):
+        path = tmp_path / name
+        path.write_bytes(text.encode(encoding))
+        return path
+    return write
+
+
+@pytest.fixture()
+def write_csv(tmp_path):
+    """Write CSV text to tmp_path/<name> (bytes as given, no newline translation)."""
+    def write(name, text, encoding="utf-8"):
         path = tmp_path / name
         path.write_bytes(text.encode(encoding))
         return path

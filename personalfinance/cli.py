@@ -2,11 +2,14 @@
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
 unset-owner-change|binding-history, category add|list|rename, categorize, backup, restore,
-import, paths, txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch list.
+import, paths, txn list|set-owner|set-category, transfer candidates|confirm|unlink|list,
+batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
-config.toml [paths].inbox_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
+config.toml [paths].inbox_dir. Documents (statement PDFs and other account documents, never
+imported): --documents-dir flag > PF_DOCUMENTS_DIR env var > config.toml
+[paths].documents_dir. Playbooks (private retrieval notes): --playbooks-dir flag >
 PF_PLAYBOOKS_DIR env var > config.toml [paths].playbooks_dir. Rules file (private
 categorization rules): --rules-file flag > PF_RULES_FILE env var > config.toml
 [paths].rules_file. Config path: --config flag >
@@ -40,6 +43,7 @@ from . import (
     backup,
     categories,
     config,
+    csvfile,
     db,
     importer,
     ledger,
@@ -237,7 +241,7 @@ def _cmd_account_binding_history(args: argparse.Namespace) -> int:
         print(json.dumps(rows, indent=2))
         return 0
     for b in rows:
-        parts = [b["bound_at"], f"{b['kind']:<6}"]
+        parts = [b["bound_at"], b["system"], f"{b['kind']:<6}"]
         if b["effective_from"]:
             parts.append(f"from {b['effective_from']}")
         if b["label"]:
@@ -253,8 +257,14 @@ def _cmd_account_unset_owner_change(args: argparse.Namespace) -> int:
                                               effective_from=args.from_date)
     finally:
         conn.close()
+    if args.json:
+        print(json.dumps(account, indent=2))
+        return 0
+    merged = account["merged_boundary"]
+    also = ("" if merged is None else f"; the change on {merged} was removed too, since the "
+            "owner before and after was the same")
     print(f"account #{account['account_id']}: {sanitize_text(account['name'])} - owner change on "
-          f"{args.from_date} removed (current owner {sanitize_text(account['owner'])})")
+          f"{args.from_date} removed{also} (current owner {sanitize_text(account['owner'])})")
     return 0
 
 
@@ -369,16 +379,37 @@ def _rules_file(args: argparse.Namespace, *, required: bool) -> Path | None:
         return None
 
 
+_PROFILES_FILE_HINT = (
+    "pass --profiles-file, set PF_PROFILES_FILE, or set [paths].profiles_file in config.toml "
+    "(--config / PF_CONFIG; see config.example.toml and profiles.example.toml)"
+)
+
+
+def _csv_profile(args: argparse.Namespace) -> csvfile.Profile | None:
+    """The CSV mapping profile named by ``--profile``; None without one."""
+    if args.profile is None:
+        return None
+    try:
+        path = config.resolve_profiles_file(args.profiles_file, args.config)
+    except config.NoProfilesFile as exc:
+        raise CliError(f"{exc} - {_PROFILES_FILE_HINT}") from exc
+    try:
+        return csvfile.load_profile(path, args.profile)
+    except csvfile.ProfileError as exc:
+        raise CliError(str(exc)) from exc
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
     file_path = _import_path(args)
     rules_file = _rules_file(args, required=False)
+    profile = _csv_profile(args)
     conn = db.open_existing(db_path, readonly=False)
     try:
-        result = importer.import_ofx(
+        result = importer.import_statement(
             conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
-            dry_run=args.dry_run, rebind_account=args.rebind_account, rules_file=rules_file,
-            rebind_label=args.rebind_label, rebind_from=args.rebind_from,
+            profile=profile, dry_run=args.dry_run, rebind_account=args.rebind_account,
+            rules_file=rules_file, rebind_label=args.rebind_label, rebind_from=args.rebind_from,
         )
     finally:
         conn.close()
@@ -441,6 +472,8 @@ def _print_import(result: dict) -> None:
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
         print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
+    if result["binding"] == "unbound":
+        print(f"  {importer.UNBOUND_NOTICE}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
 
@@ -682,7 +715,8 @@ def _cmd_batch_list(args: argparse.Namespace) -> int:
 
 def _cmd_paths(args: argparse.Namespace) -> int:
     report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
-                                  args.playbooks_dir, args.config, args.rules_file)
+                                  args.playbooks_dir, args.config, args.rules_file,
+                                  documents_arg=args.documents_dir)
     if args.json:
         print(json.dumps(report, indent=2))
         return 0
@@ -720,6 +754,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--inbox-dir", help="downloaded-statement folder (overrides PF_INBOX_DIR/config)"
+    )
+    parser.add_argument(
+        "--documents-dir",
+        help="statement PDF and account-document folder (overrides PF_DOCUMENTS_DIR/config)",
     )
     parser.add_argument(
         "--playbooks-dir",
@@ -811,6 +849,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", required=True, help="name of the account")
     p.add_argument("--from", dest="from_date", metavar="YYYY-MM-DD", required=True,
                    help="ISO date of the owner change to remove")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_unset_owner_change)
 
     p_category = sub.add_parser("category", help="manage categories")
@@ -855,7 +894,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="move an existing database aside (*.replaced-<timestamp>) and restore")
     p.set_defaults(func=_cmd_restore)
 
-    p = sub.add_parser("import", help="import one OFX/QFX statement file into an account")
+    p = sub.add_parser("import", help="import one OFX/QFX or CSV statement file into an "
+                       "account")
     p.add_argument("file", help="statement path; a bare file name not in the current "
                    "directory is looked up in the inbox directory")
     p.add_argument("--account", required=True, help="name of the account to import into")
@@ -868,10 +908,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --rebind-account: note why, e.g. an institution change")
     p.add_argument("--rebind-from", metavar="YYYY-MM-DD",
                    help="with --rebind-account: note from when, e.g. the conversion date")
+    p.add_argument("--profile", metavar="NAME",
+                   help="CSV mapping profile (required for a .csv file, refused for others)")
+    p.add_argument("--profiles-file", metavar="PATH",
+                   help="the private CSV profiles file (else PF_PROFILES_FILE or "
+                   "[paths].profiles_file)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import)
 
-    p = sub.add_parser("paths", help="where the database, inbox, backups and playbooks are "
+    p = sub.add_parser("paths", help="where the database, inbox, documents, backups and "
+                       "playbooks are "
                        "(opens no database)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_paths)
@@ -971,18 +1017,20 @@ def _never_fail_on_output() -> None:
 
 
 class _OutputGuard:
-    """Stand-in for stdout that never raises on writing or flushing.
+    """Stand-in for stdout or stderr that never raises on writing or flushing.
 
     After the first failure (a closed pipe, a full disk, ...) it discards all further output
     and points the stream's file descriptor at the null device, so neither a later print nor
-    the interpreter's exit-time flush can fail (the documented BrokenPipe pattern). A committed
-    write (import, account add, migrate, backup, restore) is therefore never reported as a
-    failure because its report could not be printed; read commands just stop quietly.
+    the interpreter's exit-time flush can fail (the documented BrokenPipe pattern). A stream
+    that is None (its descriptor was closed before the interpreter started) counts as failed
+    from the start: everything is discarded and no descriptor is touched. A committed write
+    (import, account add, migrate, backup, restore) is therefore never reported as a failure
+    because its report could not be printed; read commands just stop quietly.
     """
 
     def __init__(self, stream):
         self._stream = stream
-        self.failed = False
+        self.failed = stream is None
 
     def write(self, text: str) -> int:
         if not self.failed:
@@ -1011,13 +1059,16 @@ class _OutputGuard:
             pass  # no real descriptor (e.g. a captured stream): discarding is enough
 
     def __getattr__(self, name):
+        if self._stream is None:
+            raise AttributeError(name)
         return getattr(self._stream, name)
 
 
 def main(argv: list[str] | None = None) -> int:
     _never_fail_on_output()
-    original = sys.stdout
+    original, original_err = sys.stdout, sys.stderr
     guard = sys.stdout = _OutputGuard(original)
+    err_guard = sys.stderr = _OutputGuard(original_err)
     try:
         args = build_parser().parse_args(argv)
         try:
@@ -1027,10 +1078,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)
             rc = 1
         guard.flush()
-        return rc
+        err_guard.flush()
+        return rc  # the command's outcome only: an unwritable stream never changes it
     finally:
-        if not guard.failed:  # after a failure the guard stays, so exit-time flushes are safe
+        # After a failure a guard stays in place, so exit-time flushes are safe.
+        if not guard.failed:
             sys.stdout = original
+        if not err_guard.failed:
+            sys.stderr = original_err
 
 
 if __name__ == "__main__":

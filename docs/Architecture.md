@@ -63,6 +63,11 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - Inbox (the folder downloaded statement files are dropped into): `--inbox-dir` flag >
   `PF_INBOX_DIR` env var > `[paths].inbox_dir`, with the same relative-path rule as the backup
   directory. It lives outside the repository.
+- Documents (statement PDFs and other account documents kept as the institution's record):
+  `--documents-dir` flag > `PF_DOCUMENTS_DIR` env var > `[paths].documents_dir`, with the same
+  relative-path rule. It lives outside the repository and is separate from the inbox: nothing
+  in it is ever imported, and no engine command reads it; unset, resolving it raises an error
+  naming all three sources.
 - Playbooks (the owner's private notes on how retrieval works at each institution, one
   `<slug>.md` per institution, read and updated by the `pf-fetch-records` skill):
   `--playbooks-dir` flag > `PF_PLAYBOOKS_DIR` env var > `[paths].playbooks_dir`, with the same
@@ -71,13 +76,20 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - Rules file (the owner's private categorization rules; see "Categories and rules"):
   `--rules-file` flag > `PF_RULES_FILE` env var > `[paths].rules_file`, with the same
   relative-path rule. Optional; it lives outside the repository.
-- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`, `backup_dir`,
-  `playbooks_dir` and `rules_file` resolve to (an absolute path, or null when not configured)
-  and whether each exists. It opens no database, so it works before `pf migrate`, and it never
-  lists the key file.
+- CSV profiles file (the owner's private CSV mapping profiles; see "Ingest", CSV):
+  `--profiles-file` flag > `PF_PROFILES_FILE` env var > `[paths].profiles_file`, with the same
+  relative-path rule. Needed only for CSV imports; it lives outside the repository, and the repo
+  ships only the fabricated `profiles.example.toml`.
+- `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`,
+  `documents_dir`, `backup_dir`, `playbooks_dir` and `rules_file` resolve to (an absolute
+  path, or null when not configured) and whether each exists. It opens no database, so it
+  works before `pf migrate`, and it never lists the key file.
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
+- An unwritable stdout or stderr (closed, absent, or a broken pipe) never changes a command's
+  exit status: the output is discarded, a committed write still exits 0 and a real error still
+  exits 1, with no traceback.
 
 ## Database access
 
@@ -104,7 +116,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 ## Data model
 
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
-`migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`:
+`migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
+`migrations/006_account_rebind.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -117,6 +130,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
+| `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
@@ -172,8 +186,11 @@ stay out of the primary user's income and spending.
   redundant boundary (the same owner as the period just before or just after; the message
   names the `pf account unset-owner-change` to run instead). `pf account unset-owner-change
   --account A --from DATE` removes a mistaken change; the initial period cannot be removed.
-  `pf txn set-owner` likewise refuses setting the override a transaction already has, and
-  clearing one it does not have.
+  When the periods either side of the removed one name the same owner, the later boundary is
+  removed too, in the same transaction, so the history never holds a redundant boundary; the
+  output says so (`merged_boundary` in `--json`, beside `removed`). `pf txn set-owner`
+  likewise refuses setting the override a transaction already has, and clearing one it does not
+  have.
 - **Carried balance (decided; for reports, issue #12, to implement).** The account balance
   carried across an owner-change boundary is treated as a cross-owner transfer from the old
   owner to the new owner, unless it is zero. It is derived in reports, never stored as a row.
@@ -389,18 +406,23 @@ private repository, so the snapshots are not the only copy of the source data.
 
 ## Ingest
 
-`pf import <file> --account <name>` (and the MCP tool `import_file`) turns one OFX/QFX
-statement file into ledger rows: deterministically, idempotently, and with guards against wrong
+`pf import <file> --account <name> [--profile <name>]` (and the MCP tool `import_file`) turns
+one OFX/QFX or CSV statement file into ledger rows: deterministically, idempotently, and with guards against wrong
 amounts and the wrong account. Statement files are untrusted input. For `pf import`, a path with
 a directory part is used as given; a bare file name is taken from the current directory if it
 exists there, otherwise from the inbox directory (the same rule `pf restore` applies to the
 backup directory). For `import_file`, a relative name is always relative to the inbox.
 Statement files reach the inbox through owner-directed retrieval (the `pf-fetch-records` skill:
 the owner signs in, the agent finds the export, asks before each download, files it in the inbox,
-dry-runs, and imports only after the owner agrees); an agent learns the inbox and playbooks
-locations from `paths`.
+dry-runs, and imports only after the owner agrees); an agent learns the inbox, documents and
+playbooks locations from `paths`. The same skill keeps statement PDFs and other account
+documents, with the owner's approval, in the documents directory; they are never imported.
 
-Pipeline (`importer.import_ofx`):
+`importer.import_statement` picks the format: a `.csv` file (any case) must come with a
+`--profile` and is read by `import_csv`; any other file must not, and is read by `import_ofx`.
+A CSV is never handed to the OFX parser or the reverse.
+
+Pipeline (`importer.import_ofx`; CSV differences below):
 
 1. **Read and hash.** The file must be a regular file of at most 20 MB. Its sha256 is the
    batch identity: a hash already in `import_batch.source_sha256` returns `already_imported`
@@ -441,12 +463,29 @@ Pipeline (`importer.import_ofx`):
    every other. The CLI-only `--rebind-account` (an owner decision, e.g. after a card is
    reissued) adds the new fingerprint to the account; while the key is intact it never binds a
    fingerprint to a second account (see the key paragraph below for what a lost key changes). Raw account and routing numbers are never stored, and messages show at most the
-   last four characters.
+   last four characters. A rebind never removes or overwrites an earlier fingerprint, so the
+   account's fingerprints (both systems) are its **binding history** and a file matching any of
+   them imports without another rebind. An institution change (a merger, acquisition or
+   platform conversion) is recorded as a rebind with the owner's note: `--rebind-label TEXT`
+   (why) and `--rebind-from YYYY-MM-DD` (from when, not in the future), stored in
+   `account_rebind` against the fingerprint row the rebind added. A note is accepted only with
+   `--rebind-account` and only when the import actually adds a fingerprint (`added`); on a
+   first binding, a match, or an unbound CSV import it is refused with nothing written. The
+   import result carries it as `rebind_note`; `pf account binding-history --account NAME
+   [--json]` lists each binding's date, system, `first`/`rebind` and note, never the
+   fingerprint. The note is CLI-only, like the rebind.
 5. **Dedup and conflicts.** Each transaction is keyed by `(account_id, 'ofx:' + FITID)`. An
    absent key is inserted (`new`); a present key with the same date and amount is a
    `duplicate` and skipped; a present key with a different date or amount is a `conflict`:
    skipped, never overwritten, and reported with the existing row's id and both versions for
-   the owner to decide.
+   the owner to decide. **Possible duplicates across platforms:** the old and new platform's
+   exports of the same period can carry different FITIDs, so they cannot be deduplicated by id.
+   When the import adds a fingerprint (a rebind) or the account has more than one fingerprint,
+   each row inserted as `new` is compared with the account's rows from other batches on
+   `(posted_on, amount_minor)`; matches are listed in `possible_duplicates` (`ordinal`,
+   `posted_on`, `amount_minor`, the matching `txn_ids`) with one warning giving the count, the
+   date span and a `pf txn list` command to review them. The rows are still inserted (a dry
+   run reports the same); nothing is dropped or merged. CSV imports share the check.
 6. **One transaction.** The binding, the `import_batch` row and the `txn` rows commit together
    or not at all (`BEGIN IMMEDIATE`). A file whose rows are all duplicates still records its
    batch, so its hash is remembered. `--dry-run` runs every step and rolls back.
@@ -493,7 +532,56 @@ junctions and `..`, lies inside the configured inbox directory; with no inbox co
 refuses. It opens the database read-write only after the "exists and fully migrated" gate, and
 does not expose `--rebind-account`.
 
-Not built yet: CSV and other formats, an undo verb (recovery from a wrong import is
+### CSV
+
+A CSV export has no standard columns, sign convention or transaction id, so `import_csv` reads
+every file through a named **mapping profile** (`csvfile.py`) from the owner's private profiles
+file (see "Configuration"; the keys are documented in `profiles.example.toml`). A profile names
+the date column and `strptime` format, either one signed `amount` column with `positive_means`
+(`in` or `out`, no default) or `debit` and `credit` columns of unsigned magnitudes (debit
+stored negative), the description and optional payee and id columns, an optional currency
+(which must equal the account's; the account's currency is used), and the encoding (decoded
+strictly, no fallback), delimiter, skipped rows and header flag. Columns are a header name or a
+1-based position. The whole profiles file is validated on every import.
+
+The pipeline is the OFX one with these differences:
+
+- **Refused whole.** A required column missing or ambiguous, a row with the wrong number of
+  fields (including a blank line between data rows; trailing blank lines are ignored), an
+  unparseable date, an amount `money.parse_amount` refuses, debit and credit both filled or
+  both blank, a signed debit or credit, a blank required field, a repeated id, a field over
+  1,000 characters, malformed quoting or no data rows: nothing is written, and the message
+  names the data row, line and column but never echoes a description, id or account identifier.
+- **Dedup key.** With an id column, `csv:id:<id>`. Without one,
+  `csv:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`, where `<n>` is the
+  0-based occurrence of that triple in the file, in file order, and normalisation is Unicode
+  NFKC, case-fold, and whitespace collapsed. A hash key embeds date and amount, so it can only be
+  `new` or `duplicate`; a `conflict` can come only from an id key. The key, not the file hash,
+  is what lets an overlapping export re-import without duplicates.
+- **Account binding.** Where the profile names an identifier (`account_id_column`, one value on
+  every row, or `account_id_cell` in the skipped rows), the fingerprint
+  `HMAC-SHA256(key, "|" + identifier)` is bound exactly as for OFX but under `system='csv'`, so
+  a card tail in a CSV never collides with the full `ACCTID` an OFX file bound; each format binds
+  independently, and the lost-key guard counts both systems. With no identifier the import is
+  `unbound`: no fingerprint, no key needed, and `--account` is the only guard, which the CLI
+  prints and the MCP result lists in `warnings`.
+- `format` is `csv`; `date_range` and `ledger_balance` are null.
+
+**Documented limits** of the no-id key, each pinned by a test (`tests/test_import_csv.py`):
+
+- (a) **A boundary day split across exports.** The occurrence index assumes both exports list a
+  day's identical rows (same date, amount and description) in a stable order. For such rows
+  the stored count for that day is the larger of the two exports' counts: when an export window
+  cuts the day so that both files hold a different part of it, the rows only one of them holds
+  beyond that count are silently taken as duplicates and missed.
+- (b) **A description the institution changes between exports** (pending then posted, trailing
+  reference numbers) makes a new key, so the row is imported again.
+- (c) Two genuinely identical rows are told apart from a re-listed one only by their index.
+- (d) A repeated id inside one file is refused, as a repeated `FITID` is.
+- (e) Rows imported once from OFX and once from CSV get `ofx:` and `csv:` keys that never
+  match; import an account from one format.
+
+Not built yet: other formats (XLSX, QIF), an undo verb (recovery from a wrong import is
 `pf restore`), and PDFs, which are stored in FilingCabinet with the batch pointing at them
 through `external_ref` (by sha256) rather than copying bytes.
 

@@ -65,7 +65,7 @@ def test_status_counts(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "status", "--json")
     assert rc == 0
     result = json.loads(out)
-    assert result["schema_version"] == "005_transfer_link.sql"
+    assert result["schema_version"] == "006_account_rebind.sql"
     assert result["counts"]["account"] == 1
     assert result["counts"]["institution"] == 1
 
@@ -91,11 +91,12 @@ KEY_TEXT = "ab" * 32  # stand-in key file contents; must never be printed
 @pytest.fixture()
 def configured(capsys, tmp_path):
     """A config naming every directory, a migrated database with an account, and a key file."""
-    for name in ("data", "inbox", "backups", "playbooks"):
+    for name in ("data", "inbox", "documents", "backups", "playbooks"):
         (tmp_path / name).mkdir()
     cfg = tmp_path / "c.toml"
     cfg.write_text("[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'backups'\n"
-                   "playbooks_dir = 'playbooks'\nrules_file = 'rules.toml'\n", encoding="utf-8")
+                   "playbooks_dir = 'playbooks'\nrules_file = 'rules.toml'\n"
+                   "documents_dir = 'documents'\n", encoding="utf-8")
     assert run(capsys, "--config", str(cfg), "migrate")[0] == 0
     assert run(capsys, "--config", str(cfg), "account", "add", "--name", "Secret savings",
                "--type", "savings", "--institution", "Example Bank")[0] == 0
@@ -109,6 +110,7 @@ def test_paths_json_everything_configured(capsys, tmp_path, configured):
     assert json.loads(out) == {
         "db": {"path": str(tmp_path / "data" / "personalfinance.db"), "exists": True},
         "inbox_dir": {"path": str(tmp_path / "inbox"), "exists": True},
+        "documents_dir": {"path": str(tmp_path / "documents"), "exists": True},
         "backup_dir": {"path": str(tmp_path / "backups"), "exists": True},
         "playbooks_dir": {"path": str(tmp_path / "playbooks"), "exists": True},
         "rules_file": {"path": str(tmp_path / "rules.toml"), "exists": False},
@@ -124,6 +126,7 @@ def test_paths_human_everything_configured(capsys, tmp_path, configured):
     assert out.splitlines() == [
         f"db             {tmp_path / 'data' / 'personalfinance.db'} (exists)",
         f"inbox_dir      {tmp_path / 'inbox'} (exists)",
+        f"documents_dir  {tmp_path / 'documents'} (exists)",
         f"backup_dir     {tmp_path / 'backups'} (exists)",
         f"playbooks_dir  {tmp_path / 'playbooks'} (missing)",
         f"rules_file     {tmp_path / 'rules.toml'} (missing)",
@@ -148,12 +151,27 @@ def test_paths_flags_and_env_override_config(capsys, tmp_path, configured, monke
                                              "exists": True}
 
 
+def test_paths_documents_dir_flag_and_env_override_config(capsys, tmp_path, configured,
+                                                          monkeypatch):
+    monkeypatch.setenv("PF_DOCUMENTS_DIR", str(tmp_path / "envdocs"))
+    rc, out, _ = run(capsys, "--config", str(configured), "paths", "--json")
+    assert rc == 0
+    assert json.loads(out)["documents_dir"] == {"path": str(tmp_path / "envdocs"),
+                                                "exists": False}
+    rc, out, _ = run(capsys, "--config", str(configured), "--documents-dir",
+                     str(tmp_path / "flagdocs"), "paths", "--json")
+    assert rc == 0
+    assert json.loads(out)["documents_dir"] == {"path": str(tmp_path / "flagdocs"),
+                                                "exists": False}
+
+
 def test_paths_nothing_configured_needs_no_database_or_config(capsys, tmp_path):
     rc, out, err = run(capsys, "paths")
     assert rc == 0 and err == ""
     assert out.splitlines() == [
         "db             not configured",
         "inbox_dir      not configured",
+        "documents_dir  not configured",
         "backup_dir     not configured",
         "playbooks_dir  not configured",
         "rules_file     not configured",

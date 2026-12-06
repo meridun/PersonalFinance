@@ -140,6 +140,45 @@ def test_inbox_dir_wrong_type_rejected(tmp_path, body):
     assert not isinstance(info.value, config.NoInboxDir)
 
 
+# --- documents directory --------------------------------------------------------------
+
+def test_documents_dir_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\ndocuments_dir = '{tmp_path / 'cfgdoc'}'\n")
+    assert config.resolve_documents_dir(None, str(cfg)) == tmp_path / "cfgdoc"
+    monkeypatch.setenv("PF_DOCUMENTS_DIR", str(tmp_path / "envdoc"))
+    assert config.resolve_documents_dir(None, str(cfg)) == tmp_path / "envdoc"
+    assert config.resolve_documents_dir(str(tmp_path / "flagdoc"), str(cfg)) == \
+        tmp_path / "flagdoc"
+
+
+def test_relative_documents_dir_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\ndocuments_dir = 'docs'\n")
+    assert config.resolve_documents_dir(None, str(cfg)) == cfgdir / "docs"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\ndocuments_dir = ''\n"])
+def test_no_documents_dir_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoDocumentsDir) as info:
+        config.resolve_documents_dir(None, str(cfg))
+    msg = str(info.value)
+    assert "[paths].documents_dir" in msg and "PF_DOCUMENTS_DIR" in msg
+    assert "--documents-dir" in msg
+    assert issubclass(config.NoDocumentsDir, config.ConfigError)
+
+
+@pytest.mark.parametrize("body", ["[paths]\ndocuments_dir = 5\n", "paths = 'x'\n",
+                                  "[paths]\ndocuments_dir = ['a']\n"])
+def test_documents_dir_wrong_type_rejected(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.ConfigError) as info:
+        config.resolve_documents_dir(None, str(cfg))
+    assert not isinstance(info.value, config.NoDocumentsDir)
+
+
 # --- playbooks directory --------------------------------------------------------------
 
 def test_playbooks_dir_flag_beats_env_beats_config(tmp_path, monkeypatch):
@@ -175,13 +214,43 @@ def test_playbooks_dir_wrong_type_rejected(tmp_path, body):
     assert not isinstance(info.value, config.NoPlaybooksDir)
 
 
+# --- CSV mapping profiles file ----------------------------------------------------------
+
+def test_profiles_file_flag_beats_env_beats_config(tmp_path, monkeypatch):
+    cfg = _write_backup_config(tmp_path / "c.toml",
+                               f"[paths]\nprofiles_file = '{tmp_path / 'cfg.toml'}'\n")
+    assert config.resolve_profiles_file(None, str(cfg)) == tmp_path / "cfg.toml"
+    monkeypatch.setenv("PF_PROFILES_FILE", str(tmp_path / "env.toml"))
+    assert config.resolve_profiles_file(None, str(cfg)) == tmp_path / "env.toml"
+    assert config.resolve_profiles_file(str(tmp_path / "flag.toml"), str(cfg)) == (
+        tmp_path / "flag.toml")
+
+
+def test_relative_profiles_file_resolves_against_config_dir(tmp_path):
+    cfgdir = tmp_path / "cfg"
+    cfgdir.mkdir()
+    cfg = _write_backup_config(cfgdir / "c.toml", "[paths]\nprofiles_file = 'p.toml'\n")
+    assert config.resolve_profiles_file(None, str(cfg)) == cfgdir / "p.toml"
+
+
+@pytest.mark.parametrize("body", ["", "[paths]\n", "[paths]\nprofiles_file = ''\n"])
+def test_no_profiles_file_raises(tmp_path, body):
+    cfg = _write_backup_config(tmp_path / "c.toml", body)
+    with pytest.raises(config.NoProfilesFile, match="profiles_file"):
+        config.resolve_profiles_file(None, str(cfg))
+    assert issubclass(config.NoProfilesFile, config.ConfigError)
+
+
 # --- resolve_paths --------------------------------------------------------------------
 
 def test_resolve_paths_nothing_configured():
     assert config.resolve_paths() == {
         name: {"path": None, "exists": False}
-        for name in ("db", "inbox_dir", "backup_dir", "playbooks_dir", "rules_file")
+        for name in ("db", "inbox_dir", "documents_dir", "backup_dir", "playbooks_dir",
+                     "rules_file")
     }
+    assert list(config.resolve_paths()) == ["db", "inbox_dir", "documents_dir", "backup_dir",
+                                            "playbooks_dir", "rules_file"]
 
 
 def test_resolve_paths_absolute_and_existence(tmp_path):
@@ -189,18 +258,25 @@ def test_resolve_paths_absolute_and_existence(tmp_path):
     cfg = _write_backup_config(
         tmp_path / "c.toml",
         "[paths]\ndata_dir = 'data'\ninbox_dir = 'inbox'\nbackup_dir = 'bk'\n"
-        "rules_file = 'rules.toml'\n",
+        "rules_file = 'rules.toml'\ndocuments_dir = 'documents'\n",
     )
     (tmp_path / "rules.toml").write_text("", encoding="utf-8")
     got = config.resolve_paths(None, None, None, "pb", str(cfg))
     assert got == {
         "db": {"path": str(tmp_path / "data" / "personalfinance.db"), "exists": False},
         "inbox_dir": {"path": str(tmp_path / "inbox"), "exists": True},
+        "documents_dir": {"path": str(tmp_path / "documents"), "exists": False},
         "backup_dir": {"path": str(tmp_path / "bk"), "exists": False},
         # A relative flag resolves against the current directory (tmp_path here).
         "playbooks_dir": {"path": str(tmp_path / "pb"), "exists": False},
         "rules_file": {"path": str(tmp_path / "rules.toml"), "exists": True},
     }
+
+
+def test_resolve_paths_documents_arg_keyword(tmp_path):
+    (tmp_path / "kept").mkdir()
+    got = config.resolve_paths(documents_arg=str(tmp_path / "kept"))
+    assert got["documents_dir"] == {"path": str(tmp_path / "kept"), "exists": True}
 
 
 def test_resolve_paths_malformed_config_raises(tmp_path):

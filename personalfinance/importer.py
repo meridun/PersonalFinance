@@ -1,6 +1,9 @@
-"""Statement import: one OFX/QFX file into one named account, atomically and idempotently.
+"""Statement import: one OFX/QFX or CSV file into one named account, atomically and idempotently.
 
-Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``). The pipeline:
+Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``) through
+:func:`import_statement`, which picks the format from the extension and the profile: a ``.csv``
+file is read by :func:`import_csv` through a named mapping profile (:mod:`personalfinance.csvfile`)
+and every other file by :func:`import_ofx`. The OFX pipeline:
 
 1. **File identity.** The sha256 of the file's bytes; a hash already in
    ``import_batch.source_sha256`` returns ``already_imported`` and writes nothing.
@@ -32,10 +35,10 @@ Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``). The pip
 6. **Per transaction**, keyed by ``(account_id, "ofx:" + FITID)``: absent -> insert (``new``);
    present with the same date and amount -> ``duplicate``; present but different ->
    ``conflict``, never overwritten and reported for a human to decide. When the account has
-   more than one fingerprint (or this import adds one), each new row is also compared with
-   the account's rows from other batches by date and amount: a match is listed in
-   ``possible_duplicates`` with a warning, since the old and new platform's exports of the
-   same period may carry different FITIDs. The row is still inserted.
+   more than one fingerprint (either system, or this import adds one), each new row is also
+   compared with the account's rows from other batches by date and amount: a match is listed
+   in ``possible_duplicates`` with a warning, since the old and new platform's exports of the
+   same period may carry different transaction ids. The row is still inserted.
 7. **One transaction.** Binding, ``import_batch`` row and ``txn`` rows commit together or not
    at all (``BEGIN IMMEDIATE`` serialises concurrent importers). ``dry_run`` runs everything
    and rolls back.
@@ -47,6 +50,14 @@ Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the 
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
 card, a payment or refund) - for bank and credit-card statements alike. That is exactly the
 schema's convention, so amounts are stored as written, never negated.
+
+CSV differs only where the format does: the profile decides columns and sign, the currency is
+the account's (a profile may declare one, which must match), rows are keyed ``csv:id:<id>`` or
+``csv:<hash of date, amount and normalised description>#<occurrence>``
+(:func:`csvfile.dedup_key`), and an account identifier, when the profile names one, is bound
+exactly as above but under ``system = 'csv'``; with none the import is ``unbound`` (and a
+rebind note is refused, as there is no binding to annotate). The possible-duplicate check is
+shared by both formats.
 """
 
 from __future__ import annotations
@@ -63,9 +74,11 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
-from . import accounts, backup, config, db, money, ofx, rules
+from . import accounts, backup, config, csvfile, db, money, ofx, rules
 
-FINGERPRINT_SYSTEM = "ofx"
+OFX_SYSTEM = "ofx"
+CSV_SYSTEM = "csv"
+FINGERPRINT_SYSTEM = OFX_SYSTEM  # kept for callers of the OFX-only name
 FINGERPRINT_KIND = "acct_fingerprint"
 
 KEY_FILENAME = "personalfinance.key"
@@ -264,29 +277,31 @@ def _ledger_balance(statement: ofx.Statement) -> dict | None:
 def _bind_account(
     conn: sqlite3.Connection,
     acct: sqlite3.Row,
-    statement: ofx.Statement,
     *,
+    system: str,
+    bank_id: str | None,
+    acct_id: str,
+    tail: str,
     rebind: bool,
     key: bytes | None,
     key_path: Path,
     dry_run: bool,
-    label: str | None = None,
-    effective_from: str | None = None,
+    note: dict | None = None,
 ) -> str:
     """Check (and on first use create) the account binding; returns 'new'|'match'|'added'.
 
     With no key file: if any account is already bound, the key was lost, so every binding is
     unrecognisable (including the cross-account guard) - refuse unless ``rebind``. Otherwise
     (or with ``rebind``) a real import creates the key and a dry run uses a throwaway one.
-    A note (``label`` / ``effective_from``) is recorded only on 'added'; on 'new' or 'match'
-    it is refused (the caller's transaction rolls back).
+    Bindings are kept per ``system`` (``ofx`` | ``csv``); the lost-key guard counts both.
+    A rebind ``note`` ({label, effective_from}, from :func:`_rebind_note`) is recorded only on
+    'added'; on 'new' or 'match' it is refused (the caller's transaction rolls back).
     """
-    note = label is not None or effective_from is not None
     if key is None:
         any_binding = conn.execute(
-            "SELECT 1 FROM external_ref WHERE entity_type = 'account' AND system = ? "
+            "SELECT 1 FROM external_ref WHERE entity_type = 'account' AND system IN (?, ?) "
             "AND ref_kind = ? LIMIT 1",
-            (FINGERPRINT_SYSTEM, FINGERPRINT_KIND),
+            (OFX_SYSTEM, CSV_SYSTEM, FINGERPRINT_KIND),
         ).fetchone() is not None
         if any_binding and not rebind:
             raise ValueError(
@@ -297,40 +312,40 @@ def _bind_account(
                 "--rebind-account` (CLI only; each bound account then needs it once)"
             )
         key = secrets.token_bytes(KEY_BYTES) if dry_run else create_key(key_path)
-    fingerprint = account_fingerprint(key, statement.bank_id, statement.acct_id)
+    fingerprint = account_fingerprint(key, bank_id, acct_id)
     owner = conn.execute(
         "SELECT a.name FROM external_ref r JOIN account a ON a.account_id = r.entity_id "
         "WHERE r.entity_type = 'account' AND r.system = ? AND r.ref_kind = ? "
         "AND r.ref_value = ? AND r.entity_id != ? ORDER BY a.name LIMIT 1",
-        (FINGERPRINT_SYSTEM, FINGERPRINT_KIND, fingerprint, acct["account_id"]),
+        (system, FINGERPRINT_KIND, fingerprint, acct["account_id"]),
     ).fetchone()
     if owner is not None:
         raise ValueError(
-            f"this statement ({statement.account_tail}) belongs to account {owner['name']!r}, "
+            f"this statement ({tail}) belongs to account {owner['name']!r}, "
             f"not {acct['name']!r} - nothing imported"
         )
     bound = {
         row["ref_value"] for row in conn.execute(
             "SELECT ref_value FROM external_ref WHERE entity_type = 'account' AND entity_id = ? "
             "AND system = ? AND ref_kind = ?",
-            (acct["account_id"], FINGERPRINT_SYSTEM, FINGERPRINT_KIND),
+            (acct["account_id"], system, FINGERPRINT_KIND),
         )
     }
     if fingerprint in bound:
-        if note:
+        if note is not None:
             raise ValueError(
-                f"this file's statement account ({statement.account_tail}) is already bound to "
-                f"this account {acct['name']!r}, so there is no rebind to note - nothing "
-                "imported; drop --rebind-label/--rebind-from")
+                f"this file's statement account ({tail}) is already bound to this account "
+                f"{acct['name']!r}, so there is no rebind to note - nothing imported; drop "
+                "--rebind-label/--rebind-from")
         return "match"
-    if note and not bound:
+    if note is not None and not bound:
         raise ValueError(
             f"account {acct['name']!r} is not bound yet: this is the first binding, nothing to "
             "annotate - nothing imported; drop --rebind-label/--rebind-from")
     if bound and not rebind:
         raise ValueError(
             f"account {acct['name']!r} is bound to a different statement account than this "
-            f"file's ({statement.account_tail}) - nothing imported. Either the file is for "
+            f"file's ({tail}) - nothing imported. Either the file is for "
             f"another account, or the key file {KEY_FILENAME} beside the database was lost or "
             "replaced. If the account is right (also after a reissued card or a lost key), the "
             "owner can confirm with `pf import <file> --account <name> --rebind-account`"
@@ -339,22 +354,41 @@ def _bind_account(
     ref_id = conn.execute(
         "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
         "created_at) VALUES ('account', ?, ?, ?, ?, ?)",
-        (acct["account_id"], FINGERPRINT_SYSTEM, FINGERPRINT_KIND, fingerprint, now),
+        (acct["account_id"], system, FINGERPRINT_KIND, fingerprint, now),
     ).lastrowid
-    if note:
+    if note is not None:
         conn.execute(
             "INSERT INTO account_rebind (account_id, external_ref_id, label, effective_from, "
             "created_at) VALUES (?, ?, ?, ?, ?)",
-            (acct["account_id"], ref_id, label, effective_from, now),
+            (acct["account_id"], ref_id, note["label"], note["effective_from"], now),
         )
     return "added" if bound else "new"
 
 
+def _rebind_note(rebind_account: bool, label: str | None,
+                 effective_from: str | None) -> dict | None:
+    """The validated rebind note {label, effective_from}, or None when neither is given.
+    Refused (``ValueError``, before anything is read) without ``rebind_account``, for a blank
+    or control-character label, or for a malformed or future date."""
+    if label is None and effective_from is None:
+        return None
+    if not rebind_account:
+        raise ValueError("--rebind-label/--rebind-from need --rebind-account - nothing imported")
+    if label is not None:
+        label = accounts.clean_name(label, "rebind label")
+    effective_from = accounts.clean_date(effective_from, "--rebind-from date")
+    if effective_from is not None and effective_from > date.today().isoformat():
+        raise ValueError(f"--rebind-from date {effective_from} is in the future - nothing "
+                         "imported")
+    return {"label": label, "effective_from": effective_from}
+
+
 def _fingerprint_count(conn: sqlite3.Connection, account_id: int) -> int:
+    """The account's fingerprints across both systems."""
     return conn.execute(
         "SELECT COUNT(*) FROM external_ref WHERE entity_type = 'account' AND entity_id = ? "
-        "AND system = ? AND ref_kind = ?",
-        (account_id, FINGERPRINT_SYSTEM, FINGERPRINT_KIND),
+        "AND system IN (?, ?) AND ref_kind = ?",
+        (account_id, OFX_SYSTEM, CSV_SYSTEM, FINGERPRINT_KIND),
     ).fetchone()[0]
 
 
@@ -418,32 +452,72 @@ def import_ofx(
     ``categorized`` is how many new rows the rules file (``rules_file``, None for none)
     categorized, and ``warnings`` lists problems that did not stop the import (a missing or
     invalid rules file, possible duplicates). ``possible_duplicates`` lists the new rows that
-    match the account's rows from other batches by date and amount (only checked on an account
-    with more than one fingerprint): [{ordinal, posted_on, amount_minor, txn_ids}].
-    ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind that adds
-    a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else None.
-    No account numbers, only masked tails.
+    match the account's rows from other batches by date and amount (checked only on a rebind
+    or an account with more than one fingerprint): [{ordinal, posted_on, amount_minor,
+    txn_ids}]. ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind
+    that adds a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else
+    None. No account numbers, only masked tails.
     """
+    note = _rebind_note(rebind_account, rebind_label, rebind_from)
+    path, acct, data, sha256, filename = _identify(conn, file_path, account)
+    result = _new_result(acct, "qfx" if path.suffix.lower() == ".qfx" else "ofx", filename,
+                         sha256)
+    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    if prior is not None:
+        return _already(conn, acct, result, prior)
+
+    key_path = Path(key_path)
+    key = load_key(key_path)  # validated up front, even on a dry run
+    statement = _only_statement(ofx.parse(data))
+    _check_account_matches(statement, acct)
+    _check_unique_fitids(statement)
+    rows = _rows(statement)
+    dates = sorted(r["posted_on"] for r in rows)
+    result.update(
+        currency=statement.currency,
+        account_tail=statement.account_tail,
+        ledger_balance=_ledger_balance(statement),
+        date_range=({"start": statement.start, "end": statement.end}
+                    if statement.start or statement.end else None),
+        first_posted_on=dates[0] if dates else None,
+        last_posted_on=dates[-1] if dates else None,
+    )
+
+    def bind(c: sqlite3.Connection) -> str:
+        return _bind_account(
+            c, acct, system=OFX_SYSTEM, bank_id=statement.bank_id, acct_id=statement.acct_id,
+            tail=statement.account_tail, rebind=rebind_account, key=key, key_path=key_path,
+            dry_run=dry_run, note=note,
+        )
+
+    return _write_batch(conn, acct, rows, sha256=sha256, filename=filename,
+                        currency=statement.currency, bind=bind, dry_run=dry_run,
+                        rules_file=rules_file, result=result, note=note)
+
+
+_PRIOR_SQL = "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ?"
+
+
+def _identify(conn: sqlite3.Connection, file_path: str | Path,
+              account: str) -> tuple[Path, sqlite3.Row, bytes, str, str]:
+    """Checks shared by every format, then the file's identity: path, account, bytes, sha256
+    and the sanitised base name."""
     db.require_migrated(conn)
     if conn.in_transaction:
         raise db.DbError("import needs a connection with no open transaction")
-    if (rebind_label is not None or rebind_from is not None) and not rebind_account:
-        raise ValueError("--rebind-label/--rebind-from need --rebind-account - nothing imported")
-    if rebind_label is not None:
-        rebind_label = accounts.clean_name(rebind_label, "rebind label")
-    rebind_from = accounts.clean_date(rebind_from, "--rebind-from date")
-    if rebind_from is not None and rebind_from > date.today().isoformat():
-        raise ValueError(f"--rebind-from date {rebind_from} is in the future")
     path = Path(file_path)
     filename = ofx.sanitize_text(path.name)
     acct = _account(conn, account)
     data = _read_file(path)
-    sha256 = hashlib.sha256(data).hexdigest()
-    result: dict = {
+    return path, acct, data, hashlib.sha256(data).hexdigest(), filename
+
+
+def _new_result(acct: sqlite3.Row, fmt: str, filename: str, sha256: str) -> dict:
+    return {
         "status": None,
         "import_batch_id": None,
         "account": acct["name"],
-        "format": "qfx" if path.suffix.lower() == ".qfx" else "ofx",
+        "format": fmt,
         "original_filename": filename,
         "source_sha256": sha256,
         "currency": None,
@@ -463,52 +537,36 @@ def import_ofx(
         "warnings": [],
     }
 
-    def already(row: sqlite3.Row) -> dict:
-        names = [r["name"] for r in conn.execute(
-            "SELECT DISTINCT a.name FROM txn t JOIN account a ON a.account_id = t.account_id "
-            "WHERE t.import_batch_id = ? ORDER BY a.name",
-            (row["import_batch_id"],),
-        )]
-        result.update(status="already_imported", import_batch_id=row["import_batch_id"],
-                      imported_at=row["imported_at"], batch_accounts=names,
-                      account_matches=(acct["name"] in names) if names else None)
-        return result
 
-    prior_sql = "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ?"
-    prior = conn.execute(prior_sql, (sha256,)).fetchone()
-    if prior is not None:
-        return already(prior)
+def _already(conn: sqlite3.Connection, acct: sqlite3.Row, result: dict,
+             row: sqlite3.Row) -> dict:
+    names = [r["name"] for r in conn.execute(
+        "SELECT DISTINCT a.name FROM txn t JOIN account a ON a.account_id = t.account_id "
+        "WHERE t.import_batch_id = ? ORDER BY a.name",
+        (row["import_batch_id"],),
+    )]
+    result.update(status="already_imported", import_batch_id=row["import_batch_id"],
+                  imported_at=row["imported_at"], batch_accounts=names,
+                  account_matches=(acct["name"] in names) if names else None)
+    return result
 
-    key_path = Path(key_path)
-    key = load_key(key_path)  # validated up front, even on a dry run
-    statement = _only_statement(ofx.parse(data))
-    _check_account_matches(statement, acct)
-    _check_unique_fitids(statement)
-    rows = _rows(statement)
-    dates = sorted(r["posted_on"] for r in rows)
-    result.update(
-        currency=statement.currency,
-        account_tail=statement.account_tail,
-        ledger_balance=_ledger_balance(statement),
-        date_range=({"start": statement.start, "end": statement.end}
-                    if statement.start or statement.end else None),
-        first_posted_on=dates[0] if dates else None,
-        last_posted_on=dates[-1] if dates else None,
-    )
 
+def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], *,
+                 sha256: str, filename: str, currency: str, bind, dry_run: bool,
+                 rules_file: str | Path | None, result: dict,
+                 note: dict | None = None) -> dict:
+    """The one write transaction: binding (``bind(conn)`` returns its status), the batch, every
+    row (new / duplicate / conflict by ``dedup_key``), the possible-duplicate check and the
+    rules, committed together or rolled back (always on a dry run)."""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        prior = conn.execute(prior_sql, (sha256,)).fetchone()
+        prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
         if prior is not None:  # another importer won the race
             conn.rollback()
-            return already(prior)
-        result["binding"] = _bind_account(
-            conn, acct, statement, rebind=rebind_account, key=key, key_path=key_path,
-            dry_run=dry_run, label=rebind_label, effective_from=rebind_from,
-        )
-        if result["binding"] == "added" and (rebind_label is not None
-                                             or rebind_from is not None):
-            result["rebind_note"] = {"label": rebind_label, "effective_from": rebind_from}
+            return _already(conn, acct, result, prior)
+        result["binding"] = bind(conn)
+        if result["binding"] == "added" and note is not None:
+            result["rebind_note"] = dict(note)
         now = db.utc_now()
         batch_id = conn.execute(
             "INSERT INTO import_batch (source_sha256, format, original_filename, imported_at) "
@@ -529,7 +587,7 @@ def import_ofx(
                     "description, payee, import_batch_id, dedup_key, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (acct["account_id"], row["posted_on"], row["amount_minor"],
-                     statement.currency, row["description"], row["payee"], batch_id,
+                     currency, row["description"], row["payee"], batch_id,
                      row["dedup_key"], now),
                 )
                 counts["new"] += 1
@@ -576,19 +634,142 @@ def import_ofx(
     return result
 
 
+def _csv_rows(statement: csvfile.CsvStatement, currency: str) -> list[dict]:
+    """Validated rows with their dedup keys; any bad amount refuses the whole file."""
+    rows = []
+    seen: Counter = Counter()
+    for r in statement.rows:
+        try:
+            amount_minor = money.parse_amount(r.amount_text, currency)
+        except money.MoneyError as exc:
+            raise csvfile.CsvError(f"data row {r.ordinal} (line {r.line}), amount: {exc} - "
+                                   "nothing imported") from None
+        if r.negate:
+            amount_minor = -amount_minor
+        triple = (r.posted_on, amount_minor, csvfile.normalise_description(r.description))
+        occurrence = seen[triple]
+        seen[triple] += 1
+        rows.append({
+            "ordinal": r.ordinal,
+            "posted_on": r.posted_on,
+            "amount_minor": amount_minor,
+            "payee": r.payee,
+            "description": r.description,
+            "dedup_key": csvfile.dedup_key(r, amount_minor, occurrence),
+        })
+    return rows
+
+
+UNBOUND_NOTICE = ("account binding: none - this profile names no account identifier, so "
+                  "--account was the only guard")
+
+
+def import_csv(
+    conn: sqlite3.Connection,
+    file_path: str | Path,
+    *,
+    account: str,
+    profile: csvfile.Profile,
+    key_path: str | Path,
+    dry_run: bool = False,
+    rebind_account: bool = False,
+    rules_file: str | Path | None = None,
+    rebind_label: str | None = None,
+    rebind_from: str | None = None,
+) -> dict:
+    """Import one CSV file, read through ``profile``, into the account named ``account``.
+
+    Same result keys and refusals as :func:`import_ofx`; ``format`` is ``csv``,
+    ``date_range`` and ``ledger_balance`` are None, ``currency`` is the account's, and
+    ``binding`` is ``new`` | ``match`` | ``added`` or ``unbound`` when the profile names no
+    account identifier (no fingerprint, so a missing key file does not matter; a malformed one
+    is still refused). A file that does not match its profile raises :class:`csvfile.CsvError`
+    with nothing written. A rebind note (``rebind_label`` / ``rebind_from``) on an ``unbound``
+    import is refused with nothing written.
+    """
+    note = _rebind_note(rebind_account, rebind_label, rebind_from)
+    path, acct, data, sha256, filename = _identify(conn, file_path, account)
+    result = _new_result(acct, "csv", filename, sha256)
+    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    if prior is not None:
+        return _already(conn, acct, result, prior)
+
+    key_path = Path(key_path)
+    key = load_key(key_path)  # validated up front, even on a dry run or an unbound import
+    currency = acct["currency"]
+    if profile.currency is not None and profile.currency != currency:
+        raise ValueError(
+            f"profile {ofx.sanitize_text(profile.name)!r} declares currency {profile.currency} "
+            f"but account {acct['name']!r} is {currency} - nothing imported"
+        )
+    statement = csvfile.parse(data, profile)
+    rows = _csv_rows(statement, currency)
+    dates = sorted(r["posted_on"] for r in rows)
+    result.update(currency=currency, account_tail=statement.account_tail,
+                  first_posted_on=dates[0], last_posted_on=dates[-1])
+    if note is not None and statement.acct_id is None:
+        raise ValueError("this profile names no account identifier, so there is no binding to "
+                         "annotate - nothing imported; drop --rebind-label/--rebind-from")
+
+    def bind(c: sqlite3.Connection) -> str:
+        if statement.acct_id is None:
+            return "unbound"
+        return _bind_account(
+            c, acct, system=CSV_SYSTEM, bank_id=None, acct_id=statement.acct_id,
+            tail=statement.account_tail, rebind=rebind_account, key=key, key_path=key_path,
+            dry_run=dry_run, note=note,
+        )
+
+    return _write_batch(conn, acct, rows, sha256=sha256, filename=filename, currency=currency,
+                        bind=bind, dry_run=dry_run, rules_file=rules_file, result=result,
+                        note=note)
+
+
+def import_statement(
+    conn: sqlite3.Connection,
+    file_path: str | Path,
+    *,
+    account: str,
+    key_path: str | Path,
+    profile: csvfile.Profile | None = None,
+    dry_run: bool = False,
+    rebind_account: bool = False,
+    rules_file: str | Path | None = None,
+    rebind_label: str | None = None,
+    rebind_from: str | None = None,
+) -> dict:
+    """Import one statement file: ``.csv`` (any case) through ``profile`` with
+    :func:`import_csv`, anything else with :func:`import_ofx`. A ``.csv`` without a profile,
+    or a profile for any other file, is refused before anything is read. ``rebind_label`` /
+    ``rebind_from`` are passed through (see :func:`import_ofx`)."""
+    is_csv = Path(file_path).suffix.lower() == ".csv"
+    if is_csv and profile is None:
+        raise ValueError("a .csv file needs a mapping profile (--profile <name>) - nothing "
+                         "imported")
+    if not is_csv and profile is not None:
+        raise ValueError("--profile applies only to .csv files - nothing imported")
+    common = dict(account=account, key_path=key_path, dry_run=dry_run,
+                  rebind_account=rebind_account, rules_file=rules_file,
+                  rebind_label=rebind_label, rebind_from=rebind_from)
+    if is_csv:
+        return import_csv(conn, file_path, profile=profile, **common)
+    return import_ofx(conn, file_path, **common)
+
+
 def binding_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
-    """The account's statement-account bindings in order: ``bound_at``, ``kind`` ('first'
-    or 'rebind') and the rebind note's ``label`` and ``effective_from`` (None when absent).
-    Never returns the fingerprint itself."""
+    """The account's statement-account bindings (both systems) in order: ``bound_at``,
+    ``system`` (``ofx`` | ``csv``), ``kind`` ('first' or 'rebind') and the rebind note's
+    ``label`` and ``effective_from`` (None when absent). Never returns the fingerprint."""
     db.require_migrated(conn)
     aid = accounts._account_id(conn, account)
     rows = conn.execute(
-        "SELECT e.created_at, r.label, r.effective_from FROM external_ref e "
+        "SELECT e.created_at, e.system, r.label, r.effective_from FROM external_ref e "
         "LEFT JOIN account_rebind r ON r.external_ref_id = e.external_ref_id "
-        "WHERE e.entity_type = 'account' AND e.entity_id = ? AND e.system = ? "
+        "WHERE e.entity_type = 'account' AND e.entity_id = ? AND e.system IN (?, ?) "
         "AND e.ref_kind = ? ORDER BY e.external_ref_id",
-        (aid, FINGERPRINT_SYSTEM, FINGERPRINT_KIND))
-    return [{"bound_at": r["created_at"], "kind": "first" if n == 0 else "rebind",
+        (aid, OFX_SYSTEM, CSV_SYSTEM, FINGERPRINT_KIND))
+    return [{"bound_at": r["created_at"], "system": r["system"],
+             "kind": "first" if n == 0 else "rebind",
              "label": r["label"], "effective_from": r["effective_from"]}
             for n, r in enumerate(rows)]
 

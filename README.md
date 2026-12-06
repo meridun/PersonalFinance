@@ -86,9 +86,12 @@ set PF_INBOX_DIR=C:\personalfinance-inbox
 # current directory is looked up in the inbox
 pf import statement.qfx --account "Everyday checking" --dry-run
 pf import statement.qfx --account "Everyday checking"
+# or set [paths].documents_dir; statement PDFs and other account documents are kept here,
+# outside the repo, and never imported
+set PF_DOCUMENTS_DIR=C:\personalfinance-documents
 # or set [paths].playbooks_dir; private per-institution retrieval notes, outside the repo
 set PF_PLAYBOOKS_DIR=C:\personalfinance-private\playbooks
-# where the database, inbox, backups and playbooks resolve to (opens no database)
+# where the database, inbox, documents, backups and playbooks resolve to (opens no database)
 pf paths
 pf txn list --account "Everyday checking" --since 2026-01-01
 pf batch list

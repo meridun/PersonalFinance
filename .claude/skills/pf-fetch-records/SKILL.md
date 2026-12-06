@@ -1,6 +1,6 @@
 ---
 name: pf-fetch-records
-description: Retrieve statement files from an institution's website with the owner, then dry-run and import them. Use when the owner asks to "pull my statements", "download transactions from my bank", "fetch records from <institution>", "get this month's card activity", or otherwise wants statements downloaded from a bank, card or broker site and imported.
+description: Retrieve statement files from an institution's website with the owner, then dry-run and import them. Use when the owner asks to "pull my statements", "download transactions from my bank", "fetch records from <institution>", "get this month's card activity", "download my statement PDFs", "get my tax forms", or otherwise wants statements or account documents downloaded from a bank, card or broker site and imported or kept.
 ---
 
 # pf-fetch-records
@@ -38,10 +38,12 @@ binding contract; this skill is the procedure that follows it.
 ### 1. Before the browser
 
 1. Call the MCP tool `paths` (or `pf paths --json`). If `inbox_dir.path` is null, stop and tell
-   the owner to set `[paths].inbox_dir` or `PF_INBOX_DIR`.
+   the owner to set `[paths].inbox_dir` or `PF_INBOX_DIR`. If `documents_dir.path` is null,
+   the documents step (step 8) is skipped: tell the owner to set `[paths].documents_dir` or
+   `PF_DOCUMENTS_DIR` to keep statement PDFs; this is not a reason to stop.
 2. If `playbooks_dir.path` is set, load `<playbooks_dir>/<slug>.md` for the institution
    (slug: lowercase, hyphens, e.g. `example-bank`). No playbook (or no playbooks directory):
-   proceed by exploration and write one at the end (step 9).
+   proceed by exploration and write one at the end (step 10).
 3. Confirm with the owner: institution, which accounts, and the date range.
 4. Check each target account exists (`account_list`). If one is missing, `pf account add` is the
    owner's verb: ask them to run it, or to tell you to run it.
@@ -91,13 +93,52 @@ it as a fault.
 - Run `import_file(file, account)` only after the owner says yes to the dry-run result.
 - Report conflicts, refusals and `warnings` verbatim. Never work around a refusal by choosing
   another account. `--rebind-account` is the owner's decision, CLI only.
+- **Institution change.** If the institution moved the account to another platform (the site
+  says so, or the "bound to a different statement account" refusal appears after a merger or
+  conversion), tell the owner and suggest `pf import <file> --account <name> --rebind-account
+  --rebind-label "<why>" --rebind-from <conversion date>`; they run it. The old binding is kept,
+  so old-platform files still import. Report any `possible_duplicates` warning (count and date
+  span) verbatim: the two platforms' exports may overlap with different transaction ids.
+- Record the platform change in the playbook's "Platform changes" section: the date, which
+  history the old and new platform each hold, and where the old documents are. No identifiers.
 
-### 8. Accounts with no download
+### 8. Documents
+
+Statement PDFs and other account documents (tax forms, notices, agreements) are worth keeping
+even when they duplicate imported data: they are the institution's own record and stay
+available if the site or account later does not. Skip this step if `documents_dir` is not
+configured (step 1.1).
+
+- **Ask before each download or clearly stated batch.** State the source host, the account (last
+  four characters at most), the document kinds and the periods, and wait for approval. One
+  approval covers exactly what was stated.
+- **Name each file predictably:**
+
+  ```
+  <institution-slug>-<account-slug>-<kind>-<period-end>.pdf
+  example-bank-everyday-checking-statement-2026-01-31.pdf
+  ```
+
+  `<kind>` is `statement`, `tax-form`, `notice` or `agreement` (lowercase, hyphens);
+  `<period-end>` is the ISO `YYYY-MM-DD` date the document covers up to, or its issue date when
+  it covers no period. A document covering several accounts uses the account slug
+  `all-accounts`. If the name is taken by a different file, append `-2`, `-3`, ...; if an
+  identical file is already there, skip it as already kept.
+- **Place files in `documents_dir`**, never in the inbox and never in the repository.
+- **Never import a PDF as transactions**: do not pass it to `import_file`. Turning statement
+  content into rows is a separate extraction path (#9).
+- The document archive stays the system of record; this application stores no document bytes,
+  hashes or pointers (linking documents is #10).
+- Record where documents live on the site, how far back they go and their default file names
+  in the playbook's "Documents" section.
+
+### 9. Accounts with no download
 
 If an account offers no file export, say so and record it in the playbook under
 "Not available / follow-ups". Do not transcribe its transactions into the database by hand.
+Its statement PDFs (step 8) may be the only record: offer to keep them.
 
-### 9. Finish
+### 10. Finish
 
 - Leave the owner signed in unless they ask otherwise; never sign out or change settings for
   them.
@@ -120,4 +161,5 @@ account numbers or balances. The template is
 
 - [AGENTS.md](../../../AGENTS.md): tool surface, import procedure, privacy rules
 - [docs/Architecture.md](../../../docs/Architecture.md#ingest): what `import_file` checks
-- [config.example.toml](../../../config.example.toml): `inbox_dir` and `playbooks_dir`
+- [config.example.toml](../../../config.example.toml): `inbox_dir`, `documents_dir` and
+  `playbooks_dir`

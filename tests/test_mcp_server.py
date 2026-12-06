@@ -269,8 +269,9 @@ def test_paths_needs_no_database(tmp_path, monkeypatch):
     got = mcp_server.paths()
     assert got["db"] == {"path": str(missing), "exists": False}
     assert got["playbooks_dir"] == {"path": str(tmp_path), "exists": True}
-    assert got["inbox_dir"] == got["backup_dir"] == got["rules_file"] == {
+    assert got["inbox_dir"] == got["documents_dir"] == got["backup_dir"] == {
         "path": None, "exists": False}
+    assert got["rules_file"] == {"path": None, "exists": False}
     assert not missing.exists()
 
 
@@ -279,11 +280,20 @@ def test_paths_never_lists_the_key_or_database_contents(live):
     mcp_server.import_file("jan.ofx", "Checking")
     key = (db_path.parent / "personalfinance.key").read_text("ascii").strip()
     got = mcp_server.paths()
-    assert set(got) == {"db", "inbox_dir", "backup_dir", "playbooks_dir", "rules_file"}
+    assert set(got) == {"db", "inbox_dir", "documents_dir", "backup_dir", "playbooks_dir",
+                        "rules_file"}
     assert got["inbox_dir"] == {"path": str(inbox), "exists": True}
     text = repr(got)
     assert key not in text and ".key" not in text and "Checking" not in text
     assert FAKE_ACCTID not in text
+
+
+def test_paths_reports_documents_dir_from_env(tmp_path, monkeypatch):
+    docs = tmp_path / "documents"
+    monkeypatch.setenv("PF_DOCUMENTS_DIR", str(docs))
+    assert mcp_server.paths()["documents_dir"] == {"path": str(docs), "exists": False}
+    docs.mkdir()
+    assert mcp_server.paths()["documents_dir"] == {"path": str(docs), "exists": True}
 
 
 def test_paths_bad_config_is_tool_error(tmp_path, monkeypatch):
@@ -292,3 +302,35 @@ def test_paths_bad_config_is_tool_error(tmp_path, monkeypatch):
     monkeypatch.setenv("PF_CONFIG", str(cfg))
     with pytest.raises(mcp_server.ToolError, match="malformed"):
         mcp_server.paths()
+
+
+# --- import_file: CSV through a named profile -----------------------------------------------
+
+def test_import_file_reads_csv_through_a_configured_profile(live, tmp_path, monkeypatch):
+    db_path, inbox = live
+    shutil.copyfile(FIXTURES / "csv_bank_v1.csv", inbox / "jan.csv")
+    profiles = tmp_path / "private" / "profiles.toml"
+    profiles.parent.mkdir()
+    profiles.write_text('[profile.bank]\ndate = "Date"\ndate_format = "%Y-%m-%d"\n'
+                        'description = "Description"\namount = "Amount"\n'
+                        'positive_means = "in"\n', encoding="utf-8")
+    monkeypatch.setenv("PF_PROFILES_FILE", str(profiles))
+    with pytest.raises(mcp_server.ToolError, match="needs a mapping profile"):
+        mcp_server.import_file("jan.csv", "Checking")
+    with pytest.raises(mcp_server.ToolError, match="no profile 'other'"):
+        mcp_server.import_file("jan.csv", "Checking", profile="other")
+    result = mcp_server.import_file("jan.csv", "Checking", profile="bank")
+    assert result["status"] == "imported" and result["format"] == "csv"
+    assert result["counts"]["new"] == 3 and result["binding"] == "unbound"
+    assert any("--account was the only guard" in w for w in result["warnings"])
+    assert _txn_count(db_path) == 3
+
+
+def test_import_file_csv_profile_needs_a_configured_profiles_file(live):
+    db_path, inbox = live
+    shutil.copyfile(FIXTURES / "csv_bank_v1.csv", inbox / "jan.csv")
+    with pytest.raises(mcp_server.ToolError, match="PF_PROFILES_FILE"):
+        mcp_server.import_file("jan.csv", "Checking", profile="bank")
+    params = inspect.signature(mcp_server.import_file).parameters
+    assert "rebind_account" not in params and "profiles_file" not in params
+    assert _txn_count(db_path) == 0

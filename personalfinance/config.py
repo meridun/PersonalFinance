@@ -8,11 +8,17 @@ Backup directory: ``--backup-dir`` flag > ``PF_BACKUP_DIR`` env var > ``[paths].
 resolved the same way. Snapshot retention: ``[backup].keep_last`` (default 14).
 Inbox (where downloaded statement files are dropped): ``--inbox-dir`` flag > ``PF_INBOX_DIR``
 env var > ``[paths].inbox_dir``, resolved the same way.
+Documents (statement PDFs and other account documents kept as the institution's record; never
+imported): ``--documents-dir`` flag > ``PF_DOCUMENTS_DIR`` env var > ``[paths].documents_dir``,
+resolved the same way.
 Playbooks (the owner's private per-institution retrieval notes, outside this repository):
 ``--playbooks-dir`` flag > ``PF_PLAYBOOKS_DIR`` env var > ``[paths].playbooks_dir``, resolved
 the same way.
 Rules file (the owner's private categorization rules, outside this repository): ``--rules-file``
 flag > ``PF_RULES_FILE`` env var > ``[paths].rules_file``, resolved the same way.
+CSV mapping profiles (the owner's private per-institution CSV layouts, outside this repository):
+``--profiles-file`` flag > ``PF_PROFILES_FILE`` env var > ``[paths].profiles_file``, resolved the
+same way.
 """
 
 from __future__ import annotations
@@ -41,12 +47,20 @@ class NoInboxDir(ConfigError):
     """Nothing configured an inbox directory. Each front door words its own hint."""
 
 
+class NoDocumentsDir(ConfigError):
+    """Nothing configured a documents directory. Each front door words its own hint."""
+
+
 class NoPlaybooksDir(ConfigError):
     """Nothing configured a playbooks directory. Each front door words its own hint."""
 
 
 class NoRulesFile(ConfigError):
     """Nothing configured a rules file. Each front door words its own hint."""
+
+
+class NoProfilesFile(ConfigError):
+    """Nothing configured a CSV profiles file. Each front door words its own hint."""
 
 
 def resolve_config_path(config_arg: str | None = None) -> tuple[Path, bool]:
@@ -127,6 +141,25 @@ def resolve_inbox_dir(inbox_arg: str | None = None, config_arg: str | None = Non
                         "inbox directory", config_arg)
 
 
+def resolve_documents_dir(documents_arg: str | None = None,
+                          config_arg: str | None = None) -> Path:
+    """Statement PDFs and other account documents: flag > ``PF_DOCUMENTS_DIR`` >
+    ``[paths].documents_dir``.
+
+    Unlike its siblings, the not-configured error names all three sources itself: no command
+    consumes this directory, so there is no front door to word the hint.
+    """
+    try:
+        return _resolve_dir(documents_arg, "PF_DOCUMENTS_DIR", "documents_dir", NoDocumentsDir,
+                            "documents directory", config_arg)
+    except NoDocumentsDir as exc:
+        path, _ = resolve_config_path(config_arg)
+        raise NoDocumentsDir(
+            "no documents directory configured (pass --documents-dir, set PF_DOCUMENTS_DIR, "
+            f"or set [paths].documents_dir in {path})"
+        ) from exc
+
+
 def resolve_playbooks_dir(playbooks_arg: str | None = None,
                           config_arg: str | None = None) -> Path:
     """The private playbooks directory: flag > ``PF_PLAYBOOKS_DIR`` > ``[paths].playbooks_dir``."""
@@ -140,19 +173,31 @@ def resolve_rules_file(rules_arg: str | None = None, config_arg: str | None = No
                         config_arg)
 
 
+def resolve_profiles_file(profiles_arg: str | None = None,
+                          config_arg: str | None = None) -> Path:
+    """The private CSV mapping profiles file: flag > ``PF_PROFILES_FILE`` >
+    ``[paths].profiles_file``."""
+    return _resolve_dir(profiles_arg, "PF_PROFILES_FILE", "profiles_file", NoProfilesFile,
+                        "CSV profiles file", config_arg)
+
+
 def resolve_paths(db_arg: str | None = None, backup_arg: str | None = None,
                   inbox_arg: str | None = None, playbooks_arg: str | None = None,
-                  config_arg: str | None = None, rules_arg: str | None = None) -> dict[str, dict]:
+                  config_arg: str | None = None, rules_arg: str | None = None,
+                  documents_arg: str | None = None) -> dict[str, dict]:
     """Where everything lives, for ``pf paths`` and the MCP ``paths`` tool.
 
     ``{name: {"path": <absolute path or None when not configured>, "exists": bool}}`` for
-    ``db``, ``inbox_dir``, ``backup_dir``, ``playbooks_dir`` and ``rules_file``. Opens no
+    ``db``, ``inbox_dir``, ``documents_dir``, ``backup_dir``, ``playbooks_dir`` and
+    ``rules_file``. Opens no
     database and reads nothing but the config file; the key file is deliberately not listed. A
     malformed config raises :class:`ConfigError`.
     """
     resolvers = (
         ("db", NoDatabasePath, lambda: resolve_db_path(db_arg, config_arg)),
         ("inbox_dir", NoInboxDir, lambda: resolve_inbox_dir(inbox_arg, config_arg)),
+        ("documents_dir", NoDocumentsDir,
+         lambda: resolve_documents_dir(documents_arg, config_arg)),
         ("backup_dir", NoBackupDir, lambda: resolve_backup_dir(backup_arg, config_arg)),
         ("playbooks_dir", NoPlaybooksDir,
          lambda: resolve_playbooks_dir(playbooks_arg, config_arg)),
@@ -181,3 +226,4 @@ def resolve_keep_last(config_arg: str | None = None) -> int:
     if keep_last < 1:
         raise ConfigError(f"[backup].keep_last in {path} must be at least 1")
     return keep_last
+

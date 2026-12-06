@@ -103,7 +103,11 @@ def test_database_exists_ignores_zero_byte_file(tmp_path):
 
 
 def test_account_rebind_table_checks_its_note(conn):
-    assert "account_rebind" in db.CORE_TABLES
+    # Kept out of db.CORE_TABLES, like 005's transfer_link; the table is STRICT.
+    assert "account_rebind" not in db.CORE_TABLES
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'account_rebind'").fetchone()[0]
+    assert sql.rstrip().endswith("STRICT")
     accounts.add_account(conn, name="A", type="checking")
     ref = conn.execute(
         "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "

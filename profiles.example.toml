@@ -1,0 +1,79 @@
+# PersonalFinance CSV mapping profiles - an EXAMPLE with invented institutions and columns.
+#
+# Your real profiles file lives OUTSIDE this repository (typically in your private data
+# repository) and is never committed here. Point the engine at it with --profiles-file,
+# PF_PROFILES_FILE or [paths].profiles_file in config.toml, and pick a profile by name:
+#
+#   pf import statement.csv --account "Everyday checking" --profile example-signed
+#
+# A CSV export has no standard columns, sign convention or transaction id, so each
+# institution's export format gets one [profile.<name>] table. The whole file is checked on
+# every import (not only the profile you name); an unknown key is refused.
+#
+# Keys (columns are a header name in quotes, or a 1-based position as a number):
+#   date              required: the posting-date column
+#   date_format       required: a Python strptime format, e.g. "%Y-%m-%d" or "%m/%d/%Y"
+#   description       required: the description column
+#   amount            one signed amount column ...
+#   positive_means    ... and what its positive values mean: "in" (money into the account) or
+#                     "out" (money out, e.g. charges on a card export). No default: a wrong
+#                     guess would flip every row.
+#   debit, credit     ... or two columns of UNSIGNED magnitudes; exactly one is filled per row
+#                     (debit is stored negative, credit positive)
+#   payee             optional: a payee column
+#   id                optional: the institution's transaction id; must be unique in the file
+#   currency          optional: three letters; must equal the account's currency
+#   account_id_column optional: a column holding the account identifier (same on every row)
+#   account_id_cell   optional: [record, field] of the identifier inside the skipped rows
+#   encoding          optional, default "utf-8-sig"; decoded strictly (a wrong one is refused)
+#   delimiter         optional, default ","; exactly one character
+#   skip_rows         optional, default 0: physical records before the header / first row
+#   header            optional, default true: the first unskipped record names the columns
+#
+# Amounts are read exactly (no floats, no thousands separators, no rounding). A file that
+# does not match its profile is refused whole and nothing is written.
+#
+# Account binding: with account_id_column or account_id_cell, the identifier is bound to the
+# account by a keyed fingerprint (never stored raw), as for OFX. Without one, --account is the
+# only guard against importing into the wrong account, and the import says so.
+#
+# De-duplication: with an id column, rows are matched by id. Without one, by date, amount and
+# description plus the row's occurrence number among identical rows in the same file. Known
+# limits (see docs/Architecture.md, Ingest, CSV):
+#   (a) an export window that cuts a day in half can miss one of several identical same-day
+#       rows on that boundary day (the stored count is the larger of the two exports' counts,
+#       so a row is never doubled);
+#   (b) a description the institution changes between exports (pending then posted, trailing
+#       reference numbers) imports the row again;
+#   (c) two genuinely identical rows differ only by their position in the file;
+#   (d) a repeated id inside one file is refused;
+#   (e) rows imported once from OFX and once from CSV never match each other.
+
+[profile.example-signed]
+date = "Date"
+date_format = "%Y-%m-%d"
+description = "Description"
+payee = "Payee"
+amount = "Amount"
+positive_means = "in"
+currency = "USD"
+
+[profile.example-debit-credit]
+header = false
+skip_rows = 1                     # a title line before the data
+date = 1
+date_format = "%d/%m/%Y"
+description = 2
+debit = 3
+credit = 4
+delimiter = ";"
+encoding = "cp1252"
+
+[profile.example-card]
+date = "Posted"
+date_format = "%m/%d/%Y"
+description = "Merchant"
+amount = "Amount"
+positive_means = "out"            # this invented card export lists charges as positive
+id = "Reference"
+account_id_column = "Card"

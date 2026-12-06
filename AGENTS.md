@@ -30,8 +30,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
-| `paths` | read | where the database, inbox, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
-| `import_file` | write | import one OFX/QFX file from the inbox directory into a named account; categorizes the new rows when a rules file is configured (`pf import`) |
+| `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
+| `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 
@@ -39,8 +39,8 @@ CLI-only verbs, run by the owner and never by an agent on its own initiative: `p
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf transfer confirm`, `pf transfer unlink`, and
-`pf import --rebind-account`. If a task needs one
-of them, stop and ask the owner to run it.
+`pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note). If a
+task needs one of them, stop and ask the owner to run it.
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
@@ -52,8 +52,11 @@ not by its account's current owner.
 1. The statement file is in the inbox directory (`[paths].inbox_dir` / `PF_INBOX_DIR`).
    `import_file` refuses any path outside it.
 2. Run `import_file(file, account, dry_run=true)` and show the owner the counts (new,
-   duplicate, conflict), the statement dates and the ledger balance.
-3. Only after the owner agrees, run `import_file(file, account)`.
+   duplicate, conflict), the statement dates and the ledger balance. For a `.csv` file also
+   pass `profile`, the name of the owner's mapping profile for that institution's export; if
+   you do not know which one, ask the owner. A CSV result has no statement dates or ledger
+   balance.
+3. Only after the owner agrees, run `import_file(file, account)` (with the same `profile`).
 4. If the result is `already_imported`, say so; if `account_matches` is false, tell the owner
    the file's rows are already in the account(s) listed in `batch_accounts`, not the one asked
    for.
@@ -63,6 +66,24 @@ not by its account's current owner.
    account number than the one the account is bound to). Do not work around one by choosing a
    different account; ask the owner. A refusal saying the key file is missing means the owner
    must restore `personalfinance.key` or decide on `--rebind-account`; you cannot fix it.
+7. If a CSV import's `warnings` say the account binding is none, tell the owner: the profile
+   names no account identifier, so only their choice of account guarded the import.
+8. If the result lists `possible_duplicates` (an account that was rebound, e.g. after an
+   institution change), tell the owner the count and the date span from the warning: those new
+   rows match existing rows by date and amount but not by transaction id, so the old and new
+   platform's exports may overlap. They were imported (a dry run would import them); the owner
+   reviews them with the `pf txn list` command the warning gives. Never delete or merge them
+   yourself.
+
+**Institution change.** When an institution moves an account to another platform (a merger,
+an acquisition, a conversion), the new platform's files carry a different account identifier,
+so the import is refused as bound to a different statement account. Tell the owner; only they
+decide, by running `pf import <file> --account <name> --rebind-account --rebind-label "<why>"
+--rebind-from <conversion date>`. The rebind adds the new binding and keeps the old one, so
+files from either platform keep importing; `pf account binding-history --account <name>` shows
+the bindings and their notes, never the account numbers. History before the conversion date
+usually exists only on the old platform; record the change, its date and what history is
+where in the institution's playbook, without any identifiers.
 
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
 the owner. An import that adds rows takes a snapshot automatically when a backup directory is
@@ -108,6 +129,12 @@ repository. These rules apply to any browser session:
 - Retrieval is read-only: never initiate transfers, payments, trades, bill pay, or any change
   to settings, contact details or alerts.
 - Save downloads to the inbox directory, never into this repository.
+- Statement PDFs and other account documents (tax forms, notices, agreements): ask the owner
+  before each document download or clearly stated batch, and save them to the documents
+  directory (`[paths].documents_dir` / `PF_DOCUMENTS_DIR`; see `paths`) as
+  `<institution-slug>-<account-slug>-<kind>-<period-end>.pdf` (the skill's naming scheme),
+  never into this repository or the inbox.
+- Never import a PDF as transactions; documents are kept, not passed to `import_file`.
 
 ## Privacy
 
