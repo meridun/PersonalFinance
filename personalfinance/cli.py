@@ -811,11 +811,13 @@ def _cmd_report_owner_ledger(args: argparse.Namespace) -> int:
                   f"{money.format_minor(pair['balance_minor'], cur)} (positive: {first} is "
                   "owed)")
             for r in pair["rows"]:
+                what = (f"(carried balance, account {sanitize_text(r['account'])})"
+                        if r["kind"] == "carried" else
+                        f"(txn #{r['out_txn_id']} -> #{r['in_txn_id']})")
                 print(f"  {r['posted_on']}  {sanitize_text(r['from_owner'])} -> "
                       f"{sanitize_text(r['to_owner'])}  "
                       f"{money.format_minor(r['amount_minor'], cur):>12}  balance "
-                      f"{money.format_minor(r['balance_minor'], cur):>12}  "
-                      f"(txn #{r['out_txn_id']} -> #{r['in_txn_id']})")
+                      f"{money.format_minor(r['balance_minor'], cur):>12}  {what}")
     _print_notes(result)
     return 0
 
