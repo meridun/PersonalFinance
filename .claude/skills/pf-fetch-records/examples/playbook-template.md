@@ -45,6 +45,12 @@ Default name is `download.qfx` for every account; rename to
 - The year-end tax form covers all accounts:
   `example-bank-all-accounts-tax-form-2025-12-31.pdf`.
 
+## Platform changes
+
+- 2026-01-08: Everyday checking moved to the institution's new online platform. Downloads on
+  the new site start on 2026-01-08; older history is only in the statement PDFs kept from the
+  old site. Rebound with `--rebind-label "moved to the new platform" --rebind-from 2026-01-08`.
+
 ## Completeness check
 
 The ledger balance in the file should match "Current balance" on the account page as of the

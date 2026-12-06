@@ -116,7 +116,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 ## Data model
 
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
-`migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`:
+`migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
+`migrations/006_account_rebind.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -129,6 +130,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
+| `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
@@ -487,12 +489,29 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    every other. The CLI-only `--rebind-account` (an owner decision, e.g. after a card is
    reissued) adds the new fingerprint to the account; while the key is intact it never binds a
    fingerprint to a second account (see the key paragraph below for what a lost key changes). Raw account and routing numbers are never stored, and messages show at most the
-   last four characters.
+   last four characters. A rebind never removes or overwrites an earlier fingerprint, so the
+   account's fingerprints (both systems) are its **binding history** and a file matching any of
+   them imports without another rebind. An institution change (a merger, acquisition or
+   platform conversion) is recorded as a rebind with the owner's note: `--rebind-label TEXT`
+   (why) and `--rebind-from YYYY-MM-DD` (from when, not in the future), stored in
+   `account_rebind` against the fingerprint row the rebind added. A note is accepted only with
+   `--rebind-account` and only when the import actually adds a fingerprint (`added`); on a
+   first binding, a match, or an unbound CSV import it is refused with nothing written. The
+   import result carries it as `rebind_note`; `pf account binding-history --account NAME
+   [--json]` lists each binding's date, system, `first`/`rebind` and note, never the
+   fingerprint. The note is CLI-only, like the rebind.
 5. **Dedup and conflicts.** Each transaction is keyed by `(account_id, 'ofx:' + FITID)`. An
    absent key is inserted (`new`); a present key with the same date and amount is a
    `duplicate` and skipped; a present key with a different date or amount is a `conflict`:
    skipped, never overwritten, and reported with the existing row's id and both versions for
-   the owner to decide.
+   the owner to decide. **Possible duplicates across platforms:** the old and new platform's
+   exports of the same period can carry different FITIDs, so they cannot be deduplicated by id.
+   When the import adds a fingerprint (a rebind) or the account has more than one fingerprint,
+   each row inserted as `new` is compared with the account's rows from other batches on
+   `(posted_on, amount_minor)`; matches are listed in `possible_duplicates` (`ordinal`,
+   `posted_on`, `amount_minor`, the matching `txn_ids`) with one warning giving the count, the
+   date span and a `pf txn list` command to review them. The rows are still inserted (a dry
+   run reports the same); nothing is dropped or merged. CSV imports share the check.
 6. **One transaction.** The binding, the `import_batch` row and the `txn` rows commit together
    or not at all (`BEGIN IMMEDIATE`). A file whose rows are all duplicates still records its
    batch, so its hash is remembered. `--dry-run` runs every step and rolls back.

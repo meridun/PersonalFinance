@@ -4,10 +4,11 @@ import sqlite3
 
 import pytest
 
-from personalfinance import db
+from personalfinance import accounts, db
 
 ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
-                  "004_category_source.sql", "005_transfer_link.sql"]
+                  "004_category_source.sql", "005_transfer_link.sql",
+                  "006_account_rebind.sql"]
 
 
 def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
@@ -74,8 +75,8 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
-    assert result["schema_version"] == "005_transfer_link.sql"
-    assert result["migrations_applied"] == 5
+    assert result["schema_version"] == "006_account_rebind.sql"
+    assert result["migrations_applied"] == 6
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
 
@@ -99,3 +100,24 @@ def test_database_exists_ignores_zero_byte_file(tmp_path):
     raw.commit()
     raw.close()
     assert db.database_exists(tmp_path / "real.db")
+
+
+def test_account_rebind_table_checks_its_note(conn):
+    # Kept out of db.CORE_TABLES, like 005's transfer_link; the table is STRICT.
+    assert "account_rebind" not in db.CORE_TABLES
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'account_rebind'").fetchone()[0]
+    assert sql.rstrip().endswith("STRICT")
+    accounts.add_account(conn, name="A", type="checking")
+    ref = conn.execute(
+        "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
+        "created_at) VALUES ('account', 1, 'ofx', 'acct_fingerprint', 'f', 'now')").lastrowid
+    insert = ("INSERT INTO account_rebind (account_id, external_ref_id, label, effective_from, "
+              "created_at) VALUES (1, ?, ?, ?, 'now')")
+    for label, effective_from in ((None, None), ("  ", None), (None, "2026-1-8"),
+                                  (None, "2026-02-30"), (None, "2026-01-08T00:00")):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute(insert, (ref, label, effective_from))
+    conn.execute(insert, (ref, "moved", "2026-01-08"))
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        conn.execute(insert, (ref, "again", None))

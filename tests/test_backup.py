@@ -16,7 +16,8 @@ from personalfinance import backup, cli, db
 
 NOW = "2026-01-01T00:00:00+00:00"
 ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
-                  "004_category_source.sql", "005_transfer_link.sql"]
+                  "004_category_source.sql", "005_transfer_link.sql",
+                  "006_account_rebind.sql"]
 PINNED = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
 
 

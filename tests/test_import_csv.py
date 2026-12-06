@@ -300,3 +300,33 @@ def test_lost_key_guard_counts_csv_bindings(books, write_csv):
     refused(books, lambda: importer.import_ofx(
         books, Path(FIXTURES / "card_v1.qfx"), account="Card", key_path=key_path(books)),
         "missing although accounts are already bound")
+
+
+# --- institution change (#22) ---------------------------------------------------------------
+
+def test_rebind_note_on_an_unbound_csv_import_is_refused(books, write_csv):
+    path = write_csv("a.csv", HEADER + "2026-01-05,x,-1.00\n")
+    refused(books, lambda: imp(books, path, rebind_account=True, rebind_label="moved"),
+            "no binding to annotate")
+
+
+def test_csv_overlapping_an_ofx_bound_account_reports_possible_duplicates(
+        books, write_csv, write_ofx):
+    importer.import_ofx(books, write_ofx("a.ofx", build_ofx([txn("F1")])), account="Checking",
+                        key_path=key_path(books))
+    result = imp(books, bound_csv(write_csv, "a.csv", CARD_A), BOUND, account="Checking")
+    assert result["binding"] == "new" and result["counts"]["new"] == 1
+    dups = result["possible_duplicates"]
+    assert [(d["ordinal"], d["posted_on"], d["amount_minor"]) for d in dups] == [
+        (1, "2026-01-05", -100)]
+    assert len(dups[0]["txn_ids"]) == 1
+    assert any("match existing rows of 'Checking'" in w for w in result["warnings"])
+    assert len(txns(books)) == 2
+
+
+def test_single_binding_csv_account_never_reports_possible_duplicates(books, write_csv):
+    imp(books, bound_csv(write_csv, "a.csv", CARD_A), BOUND, account="Card")
+    again = imp(books, bound_csv(write_csv, "b.csv", CARD_A, "2026-01-05,y,-1.00"), BOUND,
+                account="Card")
+    assert again["binding"] == "match" and again["counts"]["new"] == 1
+    assert again["possible_duplicates"] == [] and again["rebind_note"] is None

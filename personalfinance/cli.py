@@ -1,9 +1,9 @@
 """`pf` / `personalfinance` command-line entry point.
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
-unset-owner-change, category add|list|rename, categorize, backup, restore, import, paths,
-txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch list,
-report spending|cashflow|owner-ledger.
+unset-owner-change|binding-history, category add|list|rename, categorize, backup, restore,
+import, paths, txn list|set-owner|set-category, transfer candidates|confirm|unlink|list,
+batch list, report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -232,6 +232,25 @@ def _cmd_account_owner_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_account_binding_history(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = importer.binding_history(conn, account=args.account)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for b in rows:
+        parts = [b["bound_at"], b["system"], f"{b['kind']:<6}"]
+        if b["effective_from"]:
+            parts.append(f"from {b['effective_from']}")
+        if b["label"]:
+            parts.append(sanitize_text(b["label"]))
+        print("  ".join(parts).rstrip())
+    return 0
+
+
 def _cmd_account_unset_owner_change(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args), readonly=False)
     try:
@@ -391,7 +410,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         result = importer.import_statement(
             conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
             profile=profile, dry_run=args.dry_run, rebind_account=args.rebind_account,
-            rules_file=rules_file,
+            rules_file=rules_file, rebind_label=args.rebind_label, rebind_from=args.rebind_from,
         )
     finally:
         conn.close()
@@ -434,6 +453,11 @@ def _print_import(result: dict) -> None:
     print(f"  new {counts['new']}, duplicate {counts['duplicate']}, "
           f"conflict {counts['conflict']}")
     print(f"  categorized {result['categorized']}")
+    note = result.get("rebind_note")
+    if note:
+        label = sanitize_text(note["label"]) if note["label"] else "(no label)"
+        since = f" from {note['effective_from']}" if note["effective_from"] else ""
+        print(f"  rebind note: {label}{since}")
     currency = result["currency"]
     for c in result["conflicts"]:
         old, new = c["existing"], c["incoming"]
@@ -903,6 +927,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_owner_history)
 
+    p = account_sub.add_parser("binding-history",
+                               help="the statement accounts an account was bound to, with "
+                               "rebind notes (never the account numbers)")
+    p.add_argument("--account", required=True, help="name of the account")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_account_binding_history)
+
     p = account_sub.add_parser("unset-owner-change",
                                help="remove an owner change recorded by mistake")
     p.add_argument("--account", required=True, help="name of the account")
@@ -963,6 +994,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rebind-account", action="store_true",
                    help="accept a statement whose account number differs from the one this "
                    "account is bound to (e.g. a reissued card)")
+    p.add_argument("--rebind-label", metavar="TEXT",
+                   help="with --rebind-account: note why, e.g. an institution change")
+    p.add_argument("--rebind-from", metavar="YYYY-MM-DD",
+                   help="with --rebind-account: note from when, e.g. the conversion date")
     p.add_argument("--profile", metavar="NAME",
                    help="CSV mapping profile (required for a .csv file, refused for others)")
     p.add_argument("--profiles-file", metavar="PATH",
