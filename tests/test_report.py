@@ -554,3 +554,85 @@ def test_mcp_server_registers_report_tools_read_only():
         assert tools[name].annotations.readOnlyHint is True
     assert set(tools["report_spending"].inputSchema["properties"]) == {
         "by", "month", "from_date", "to_date", "owner", "tag"}
+
+
+# --- investment internal movements (#42) ----------------------------------------------------
+
+@pytest.fixture()
+def invested(conn, tmp_path):
+    """The fabricated investment fixture plus one sale, imported into Brokerage; buy, sell and
+    fee categorized as expenses, the reinvestment left uncategorized; four rows tagged."""
+    import shutil
+    from pathlib import Path
+
+    from conftest import build_inv_ofx, inv_entry
+
+    from personalfinance import importer, tags
+
+    accounts.add_account(conn, name="Brokerage", type="investment")
+    categories.add_category(conn, name="Shopping", kind="expense")
+    categories.add_category(conn, name="Fees", kind="expense")
+    tags.add_tag(conn, name="inv")
+    key = importer.key_path_for(tmp_path / "pf.db")
+    src = Path(__file__).resolve().parent / "fixtures" / "invest_v2.qfx"
+    shutil.copyfile(src, tmp_path / "invest_v2.qfx")
+    importer.import_ofx(conn, tmp_path / "invest_v2.qfx", account="Brokerage", key_path=key)
+    (tmp_path / "sell.ofx").write_text(build_inv_ofx(
+        [inv_entry("SELLMF", "SYN-S-1", "300.00", dt="20260125", units="15", price="20")]),
+        encoding="cp1252")
+    importer.import_ofx(conn, tmp_path / "sell.ofx", account="Brokerage", key_path=key)
+    ids = {r["dedup_key"]: r["txn_id"] for r in conn.execute("SELECT txn_id, dedup_key FROM txn")}
+    ledger.set_txn_category(conn, txn_ids=[ids["ofx:SYN-I-0002"], ids["ofx:SYN-S-1"]],
+                            category="Shopping")
+    ledger.set_txn_category(conn, txn_ids=[ids["ofx:SYN-I-0005"]], category="Fees")
+    ledger.set_txn_tags(conn, txn_ids=[ids[k] for k in (
+        "ofx:SYN-I-0002", "ofx:SYN-S-1", "ofx:SYN-I-0005", "ofx:SYN-I-0003")], add=["inv"])
+    return conn
+
+
+def test_spending_excludes_internal_investment_movements(invested):
+    result = reports.spending(invested)
+    assert result["currencies"] == [{"currency": "USD", "total_minor": 500, "rows": [
+        {"category": "Fees", "spend_minor": 500, "txn_count": 1, "share_pct": 100.0}]}]
+    by_tag = reports.spending(invested, by="tag")
+    assert by_tag["currencies"] == [{"currency": "USD", "total_minor": 500, "rows": [
+        {"tag": "inv", "spend_minor": 500, "txn_count": 1, "share_pct": 100.0}]}]
+    assert reports.spending(invested, tag="inv")["currencies"][0]["total_minor"] == 500
+    for found in (result, by_tag):
+        assert any("internal movements" in n for n in found["notes"])
+
+
+def test_cashflow_excludes_internal_investment_movements(invested):
+    result = reports.cashflow(invested)
+    totals = {"income_minor": 52468, "expenses_minor": -500, "net_minor": 51968}
+    assert result["currencies"] == [{"currency": "USD", "months": [
+        {"month": "2026-01", **totals}], "totals": totals}]
+    by_tag = reports.cashflow(invested, by="tag")
+    assert by_tag["currencies"] == [{"currency": "USD", "tags": [
+        {"tag": "inv", "income_minor": 1234, "expenses_minor": -500, "net_minor": 734,
+         "txn_count": 2},
+        {"tag": "(untagged)", "income_minor": 51234, "expenses_minor": 0,
+         "net_minor": 51234, "txn_count": 2}], "totals": totals}]
+    assert reports.cashflow(invested, tag="inv")["currencies"][0]["totals"] == {
+        "income_minor": 1234, "expenses_minor": -500, "net_minor": 734}
+    for found in (result, by_tag):
+        assert any("internal movements" in n for n in found["notes"])
+
+
+def test_bank_only_reports_unchanged_by_the_internal_exclusion(conn):
+    # No txn_investment rows: the exclusion changes nothing (the values the reports gave
+    # before #42).
+    accounts.add_account(conn, name="Checking", type="checking")
+    categories.add_category(conn, name="Food", kind="expense")
+    _txn(conn, "Checking", "2026-01-05", -5000, "Food")
+    _txn(conn, "Checking", "2026-01-06", 7000)
+    _txn(conn, "Checking", "2026-01-07", -300)
+    assert conn.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 0
+    assert reports.spending(conn)["currencies"] == [{"currency": "USD", "total_minor": 5300,
+                                                     "rows": [
+        {"category": "Food", "spend_minor": 5000, "txn_count": 1, "share_pct": 94.3},
+        {"category": "(uncategorized)", "spend_minor": 300, "txn_count": 1,
+         "share_pct": 5.7}]}]
+    totals = {"income_minor": 7000, "expenses_minor": -5300, "net_minor": 1700}
+    assert reports.cashflow(conn)["currencies"] == [{"currency": "USD", "months": [
+        {"month": "2026-01", **totals}], "totals": totals}]

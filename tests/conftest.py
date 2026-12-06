@@ -86,6 +86,107 @@ def build_ofx(txns, *, kind="bank", acctid=FAKE_ACCTID, bankid=FAKE_BANKID, curr
     return "\n".join(lines)
 
 
+FAKE_BROKERID = "broker.example.invalid"
+FAKE_INV_ACCTID = "00009876543210"
+FAKE_CUSIP = "000000AA1"  # invented security identifier
+FAKE_CUSIP2 = "000000BB2"
+SECLIST = ((FAKE_CUSIP, "Synthetic Index Fund", "SYNIX"), (FAKE_CUSIP2, "Synthetic Bond Fund",
+                                                           None))
+
+
+def inv_entry(kind, fitid, total="-100.00", dt="20260110", *, units=None, price=None,
+              secid=FAKE_CUSIP, memo=None, incometype=None, extra=None):
+    """One INVTRANLIST entry as OFX 1.x SGML lines (None drops an element).
+
+    ``kind`` is the OFX element name (BUYMF, SELLSTOCK, INCOME, REINVEST, INVEXPENSE, ...).
+    ``INVBANKTRAN`` takes ``total`` as its STMTTRN TRNAMT. ``extra`` is a list of raw lines
+    placed where the TOTAL goes (to inject hostile content)."""
+    if kind == "INVBANKTRAN":
+        lines = ["<INVBANKTRAN>", "<STMTTRN>", "<TRNTYPE>CREDIT", f"<DTPOSTED>{dt}"]
+        if total is not None:
+            lines.append(f"<TRNAMT>{total}")
+        if fitid is not None:
+            lines.append(f"<FITID>{fitid}")
+        lines += ["<NAME>Synthetic contribution"]
+        if memo is not None:
+            lines.append(f"<MEMO>{memo}")
+        lines += ["</STMTTRN>", "<SUBACCTFUND>CASH", "</INVBANKTRAN>"]
+        return lines
+    inner = ["<INVTRAN>"]
+    if fitid is not None:
+        inner.append(f"<FITID>{fitid}")
+    if dt is not None:
+        inner.append(f"<DTTRADE>{dt}")
+    if memo is not None:
+        inner.append(f"<MEMO>{memo}")
+    inner.append("</INVTRAN>")
+    if secid is not None:
+        inner += ["<SECID>", f"<UNIQUEID>{secid}", "<UNIQUEIDTYPE>CUSIP", "</SECID>"]
+    if incometype is not None:
+        inner.append(f"<INCOMETYPE>{incometype}")
+    if units is not None:
+        inner.append(f"<UNITS>{units}")
+    if price is not None:
+        inner.append(f"<UNITPRICE>{price}")
+    if total is not None:
+        inner.append(f"<TOTAL>{total}")
+    inner += list(extra or [])
+    inner += ["<SUBACCTSEC>CASH", "<SUBACCTFUND>CASH"]
+    if kind.startswith("BUY"):
+        return [f"<{kind}>", "<INVBUY>", *inner, "</INVBUY>", "<BUYTYPE>BUY", f"</{kind}>"]
+    if kind.startswith("SELL"):
+        return [f"<{kind}>", "<INVSELL>", *inner, "</INVSELL>", "<SELLTYPE>SELL", f"</{kind}>"]
+    return [f"<{kind}>", *inner, f"</{kind}>"]
+
+
+def build_inv_ofx(entries, *, acctid=FAKE_INV_ACCTID, brokerid=FAKE_BROKERID, currency="USD",
+                  dtasof="20260131", availcash="25.00", positions=("1000.00", "500.50"),
+                  seclist=SECLIST, start="20260101", end="20260131", header=None):
+    """OFX 1.x SGML text for one investment statement. ``entries`` are :func:`inv_entry`
+    line lists; ``positions`` are MKTVAL texts (None: no INVPOSLIST); ``availcash`` None drops
+    INVBAL; ``seclist`` (uniqueid, name, ticker) triples (None: no SECLIST)."""
+    lines = header if header is not None else [
+        "OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE", "ENCODING:USASCII",
+        "CHARSET:1252", "COMPRESSION:NONE", "OLDFILEUID:NONE", "NEWFILEUID:NONE", "",
+    ]
+    lines = list(lines) + ["<OFX>", "<INVSTMTMSGSRSV1>", "<INVSTMTTRNRS>", "<TRNUID>1",
+                           "<INVSTMTRS>"]
+    if dtasof is not None:
+        lines.append(f"<DTASOF>{dtasof}")
+    lines.append(f"<CURDEF>{currency}")
+    lines += ["<INVACCTFROM>", f"<BROKERID>{brokerid}"]
+    if acctid is not None:
+        lines.append(f"<ACCTID>{acctid}")
+    lines += ["</INVACCTFROM>", "<INVTRANLIST>", f"<DTSTART>{start}", f"<DTEND>{end}"]
+    for entry in entries:
+        lines += entry
+    lines.append("</INVTRANLIST>")
+    if positions is not None:
+        lines.append("<INVPOSLIST>")
+        for n, mktval in enumerate(positions):
+            lines += ["<POSMF>", "<INVPOS>", "<SECID>",
+                      f"<UNIQUEID>{SECLIST[n % len(SECLIST)][0]}", "<UNIQUEIDTYPE>CUSIP",
+                      "</SECID>", "<HELDINACCT>CASH", "<POSTYPE>LONG", "<UNITS>10",
+                      "<UNITPRICE>1.00", f"<MKTVAL>{mktval}", "<DTPRICEASOF>20260131",
+                      "</INVPOS>", "</POSMF>"]
+        lines.append("</INVPOSLIST>")
+    if availcash is not None:
+        lines += ["<INVBAL>", f"<AVAILCASH>{availcash}", "<MARGINBALANCE>0",
+                  "<SHORTBALANCE>0", "</INVBAL>"]
+    lines += ["</INVSTMTRS>", "</INVSTMTTRNRS>", "</INVSTMTMSGSRSV1>"]
+    if seclist is not None:
+        lines += ["<SECLISTMSGSRSV1>", "<SECLIST>"]
+        for uid, name, ticker in seclist:
+            lines += ["<MFINFO>", "<SECINFO>", "<SECID>", f"<UNIQUEID>{uid}",
+                      "<UNIQUEIDTYPE>CUSIP", "</SECID>", f"<SECNAME>{name}"]
+            if ticker is not None:
+                lines.append(f"<TICKER>{ticker}")
+            lines += ["</SECINFO>", "</MFINFO>"]
+        lines += ["</SECLIST>", "</SECLISTMSGSRSV1>"]
+    lines += ["</OFX>", ""]
+    return "\n".join(lines)
+
+
 @pytest.fixture()
 def write_ofx(tmp_path):
     """Write OFX text (cp1252) to tmp_path/<name>; returns the path."""

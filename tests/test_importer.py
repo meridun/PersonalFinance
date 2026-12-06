@@ -9,9 +9,19 @@ import stat
 from pathlib import Path
 
 import pytest
-from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+from conftest import (
+    FAKE_ACCTID,
+    FAKE_BANKID,
+    FAKE_BROKERID,
+    FAKE_CARD,
+    FAKE_INV_ACCTID,
+    build_inv_ofx,
+    build_ofx,
+    inv_entry,
+    txn,
+)
 
-from personalfinance import accounts, db, importer, ledger, ofx
+from personalfinance import accounts, categories, db, importer, ledger, ofx
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TABLES = ("account", "import_batch", "txn", "external_ref")
@@ -298,12 +308,12 @@ def test_non_ofx_file_refused(books, tmp_path):
             "not an OFX file")
 
 
-def test_investment_file_refused(books, write_ofx):
-    text = build_ofx([txn("I1")]).replace(
-        "</OFX>", "<INVSTMTMSGSRSV1>\n</INVSTMTMSGSRSV1>\n</OFX>")
-    path = write_ofx("inv.ofx", text)
-    refused(books, lambda: imp(books, path, account="Checking"),
-            "investment statements are not supported yet")
+def test_investment_file_refused_into_checking(books, write_ofx):
+    path = write_ofx("inv.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")]))
+    msg = refused(books, lambda: imp(books, path, account="Checking"),
+                  r"this is an investment statement \(\*\*\*\*3210\) but account 'Checking' "
+                  r"is a checking account - nothing imported")
+    assert FAKE_INV_ACCTID not in msg
 
 
 # --- account binding ------------------------------------------------------------------------
@@ -756,3 +766,258 @@ def test_binding_history_validates(books, fx):
     assert importer.binding_history(books, account="Checking") == []
     with pytest.raises(ValueError, match="no account named 'Nope'"):
         importer.binding_history(books, account="Nope")
+
+
+# --- investment statements (#42) ------------------------------------------------------------
+
+INV_TABLES = ("txn", "txn_investment", "balance_snapshot", "import_batch", "external_ref")
+
+
+@pytest.fixture()
+def inv_books(books):
+    accounts.add_account(books, name="Brokerage", type="investment")
+    accounts.add_account(books, name="Pension", type="retirement")
+    accounts.add_account(books, name="Misc", type="other")
+    return books
+
+
+def inv_counts(conn):
+    return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in INV_TABLES}
+
+
+def inv_refused(conn, fn, match):
+    before = inv_counts(conn)
+    with pytest.raises(ValueError, match=match) as info:
+        fn()
+    assert inv_counts(conn) == before
+    assert not conn.in_transaction
+    return str(info.value)
+
+
+def inv_rows(conn, account="Brokerage"):
+    return [tuple(r) for r in conn.execute(
+        "SELECT t.amount_minor, t.payee, t.description, t.dedup_key, v.action, v.internal, "
+        "v.units_text, v.unit_price_text FROM txn t JOIN account a USING (account_id) "
+        "LEFT JOIN txn_investment v ON v.txn_id = t.txn_id WHERE a.name = ? ORDER BY t.txn_id",
+        (account,))]
+
+
+FIXTURE_ROWS = [
+    (50000, "Synthetic contribution", "From checking", "ofx:SYN-I-0001", "cash", 0, None, None),
+    (-50000, "Synthetic Index Fund (SYNIX)", "BUYMF: Purchase", "ofx:SYN-I-0002", "buy", 1,
+     "25.000", "20.00"),
+    (1234, "Synthetic Bond Fund", "INCOME DIV: Quarterly dividend", "ofx:SYN-I-0003", "income",
+     0, None, None),
+    (1234, "Synthetic Index Fund (SYNIX)", "INCOME DIV (reinvested)", "ofx:SYN-I-0004#income",
+     "income", 0, None, None),
+    (-1234, "Synthetic Index Fund (SYNIX)", "REINVEST DIV", "ofx:SYN-I-0004", "reinvest", 1,
+     "0.617", "20.00"),
+    (-500, None, "INVEXPENSE: Account fee", "ofx:SYN-I-0005", "expense", 0, None, None),
+]
+
+
+def test_investment_statement_end_to_end(inv_books, fx):
+    result = imp(inv_books, fx("invest_v2.qfx"), account="Brokerage")
+    assert result["status"] == "imported" and result["format"] == "qfx"
+    assert result["counts"] == {"new": 6, "duplicate": 0, "conflict": 0}
+    assert result["binding"] == "new" and result["account_tail"] == "****3210"
+    assert result["date_range"] == {"start": "2026-01-01", "end": "2026-01-31"}
+    assert result["ledger_balance"] == {"amount_minor": 61968, "as_of": "2026-01-31"}
+    assert result["balance_snapshot"]["status"] == "recorded"
+    assert result["warnings"] == []
+    assert inv_rows(inv_books) == FIXTURE_ROWS
+    assert sum(r[0] for r in FIXTURE_ROWS) == 734  # the cash moved; AVAILCASH in the file
+    assert [tuple(r) for r in inv_books.execute(
+        "SELECT as_of, balance_minor, source, import_batch_id FROM balance_snapshot")] == [
+        ("2026-01-31", 61968, "statement", result["import_batch_id"])]
+    for row in inv_books.execute("SELECT * FROM txn"):
+        assert isinstance(row["amount_minor"], int)
+    dump = json.dumps(result) + all_text(inv_books)
+    assert FAKE_INV_ACCTID not in dump and FAKE_BROKERID not in dump
+
+
+def test_investment_statement_imports_into_a_retirement_account(inv_books, write_ofx):
+    path = write_ofx("ret.ofx", build_inv_ofx([
+        inv_entry("INVBANKTRAN", "C1", "200.00"),
+        inv_entry("BUYMF", "B1", "-200.00", units="10", price="20"),
+        inv_entry("SELLSTOCK", "S1", "50.00", units="1", price="50"),
+        inv_entry("INVEXPENSE", "E1", "-1.50", secid=None)]))
+    result = imp(inv_books, path, account="Pension")
+    assert result["status"] == "imported" and result["counts"]["new"] == 4
+    assert [(r[0], r[4], r[5]) for r in inv_rows(inv_books, "Pension")] == [
+        (20000, "cash", 0), (-20000, "buy", 1), (5000, "sell", 1), (-150, "expense", 0)]
+
+
+@pytest.mark.parametrize("account,kind", [("Checking", "checking"), ("Card", "credit_card"),
+                                          ("Misc", "other"), ("Savings", "savings")])
+def test_investment_statement_refused_into_other_account_types(inv_books, fx, account, kind):
+    msg = inv_refused(inv_books, lambda: imp(inv_books, fx("invest_v2.qfx"), account=account),
+                      rf"this is an investment statement \(\*\*\*\*3210\) but account "
+                      rf"'{account}' is a {kind} account - nothing imported")
+    assert FAKE_INV_ACCTID not in msg
+    assert not key_path(inv_books).exists()
+
+
+@pytest.mark.parametrize("account", ["Brokerage", "Pension"])
+def test_bank_and_card_statements_refused_into_investment_accounts(inv_books, fx, account):
+    inv_refused(inv_books, lambda: imp(inv_books, fx("bank_v1_cp1252.ofx"), account=account),
+                rf"this is a bank statement \(\*\*\*\*7890\) but account '{account}' is a "
+                r"(investment|retirement) account - nothing imported")
+    inv_refused(inv_books, lambda: imp(inv_books, fx("card_v1.qfx"), account=account),
+                rf"this is a credit card statement .* but account '{account}' is a "
+                r"(investment|retirement) account - nothing imported")
+
+
+def test_investment_currency_must_match(inv_books, write_ofx):
+    path = write_ofx("eur.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")],
+                                              currency="EUR"))
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                "statement currency EUR does not match account 'Brokerage'")
+
+
+def test_reinvestment_is_two_rows_netting_to_zero_whatever_the_file_sign(inv_books, write_ofx):
+    path = write_ofx("r.ofx", build_inv_ofx([
+        inv_entry("REINVEST", "R1", "-12.34", incometype="DIV", units="1", price="12.34"),
+        inv_entry("REINVEST", "R2", "7.00", incometype="CGLONG")]))
+    imp(inv_books, path, account="Brokerage")
+    rows = inv_rows(inv_books)
+    assert [(r[0], r[2], r[3], r[4], r[5]) for r in rows] == [
+        (1234, "INCOME DIV (reinvested)", "ofx:R1#income", "income", 0),
+        (-1234, "REINVEST DIV", "ofx:R1", "reinvest", 1),
+        (700, "INCOME CGLONG (reinvested)", "ofx:R2#income", "income", 0),
+        (-700, "REINVEST CGLONG", "ofx:R2", "reinvest", 1)]
+    assert sum(r[0] for r in rows) == 0
+
+
+def test_investment_reimport_and_conflicts(inv_books, write_ofx):
+    entries = [inv_entry("INCOME", "I1", "10.00", incometype="DIV"),
+               inv_entry("REINVEST", "R1", "-5.00", incometype="DIV")]
+    first = write_ofx("a.ofx", build_inv_ofx(entries))
+    imp(inv_books, first, account="Brokerage")
+    before = inv_rows(inv_books)
+    assert imp(inv_books, first, account="Brokerage")["status"] == "already_imported"
+    changed = write_ofx("b.ofx", build_inv_ofx(
+        [inv_entry("INCOME", "I1", "11.00", incometype="DIV"),
+         inv_entry("REINVEST", "R1", "-6.00", incometype="DIV")], availcash="1.00"))
+    result = imp(inv_books, changed, account="Brokerage")
+    assert result["counts"] == {"new": 0, "duplicate": 0, "conflict": 3}
+    assert [c["ordinal"] for c in result["conflicts"]] == [1, 2, 2]
+    assert inv_rows(inv_books) == before
+    same = write_ofx("c.ofx", build_inv_ofx(entries, availcash="2.00", dtasof="20260201"))
+    assert imp(inv_books, same, account="Brokerage")["counts"] == {
+        "new": 0, "duplicate": 3, "conflict": 0}
+    assert inv_books.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 3
+
+
+def test_investment_dry_run_writes_nothing(inv_books, fx):
+    before = inv_counts(inv_books)
+    result = imp(inv_books, fx("invest_v2.qfx"), account="Brokerage", dry_run=True)
+    assert result["status"] == "dry_run" and result["counts"]["new"] == 6
+    assert result["balance_snapshot"]["status"] == "recorded"
+    assert inv_counts(inv_books) == before
+
+
+def test_investment_snapshot_is_cash_plus_positions(inv_books, write_ofx):
+    path = write_ofx("a.ofx", build_inv_ofx([], availcash="25.00",
+                                            positions=("1000.00", "500.50")))
+    result = imp(inv_books, path, account="Brokerage")
+    assert result["ledger_balance"] == {"amount_minor": 152550, "as_of": "2026-01-31"}
+    path = write_ofx("b.ofx", build_inv_ofx([], availcash=None, positions=("10.00",),
+                                            dtasof="20260228"))
+    assert imp(inv_books, path, account="Brokerage")["ledger_balance"] == {
+        "amount_minor": 1000, "as_of": "2026-02-28"}
+    path = write_ofx("c.ofx", build_inv_ofx([], availcash="3.00", positions=None,
+                                            dtasof="20260331"))
+    assert imp(inv_books, path, account="Brokerage")["ledger_balance"] == {
+        "amount_minor": 300, "as_of": "2026-03-31"}
+    assert [tuple(r) for r in inv_books.execute(
+        "SELECT as_of, balance_minor FROM balance_snapshot ORDER BY as_of")] == [
+        ("2026-01-31", 152550), ("2026-02-28", 1000), ("2026-03-31", 300)]
+
+
+@pytest.mark.parametrize("kwargs,why", [
+    (dict(availcash=None, positions=None), "no positions or cash balance"),
+    (dict(dtasof=None), "no DTASOF"),
+    (dict(positions=("10.005",)), "does not convert exactly"),
+    (dict(availcash="1.001"), "does not convert exactly"),
+])
+def test_investment_without_a_usable_value_records_no_snapshot(inv_books, write_ofx, kwargs,
+                                                                why):
+    path = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")], **kwargs))
+    result = imp(inv_books, path, account="Brokerage")
+    assert result["status"] == "imported" and result["counts"]["new"] == 1
+    assert result["ledger_balance"] is None and result["balance_snapshot"] is None
+    assert len(result["warnings"]) == 1
+    assert "no balance snapshot recorded" in result["warnings"][0]
+    assert why in result["warnings"][0]
+    assert inv_books.execute("SELECT COUNT(*) FROM balance_snapshot").fetchone()[0] == 0
+
+
+def test_investment_position_without_market_value_records_no_snapshot(inv_books, write_ofx):
+    text = build_inv_ofx([], positions=("1.00",)).replace("<MKTVAL>1.00\n", "", 1)
+    result = imp(inv_books, write_ofx("a.ofx", text), account="Brokerage")
+    assert result["balance_snapshot"] is None
+    assert "no balance snapshot recorded" in result["warnings"][0]
+
+
+def test_investment_binding_and_rebind(inv_books, write_ofx):
+    a = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")]))
+    b = write_ofx("b.ofx", build_inv_ofx([inv_entry("INCOME", "I2", "1.00")]))
+    other = write_ofx("o.ofx", build_inv_ofx([inv_entry("INCOME", "I3", "1.00")],
+                                             acctid="00001111222233"))
+    assert imp(inv_books, a, account="Brokerage")["binding"] == "new"
+    assert imp(inv_books, b, account="Brokerage")["binding"] == "match"
+    inv_refused(inv_books, lambda: imp(inv_books, other, account="Brokerage"),
+                "bound to a different statement account")
+    result = imp(inv_books, other, account="Brokerage", rebind_account=True)
+    assert result["binding"] == "added"
+    key = importer.load_key(key_path(inv_books))
+    assert fingerprints(inv_books, "Brokerage")[0] == importer.account_fingerprint(
+        key, FAKE_BROKERID, FAKE_INV_ACCTID)
+    # Another pf investment account cannot take the first brokerage account's files.
+    c = write_ofx("c.ofx", build_inv_ofx([inv_entry("INCOME", "I4", "1.00")]))
+    inv_refused(inv_books, lambda: imp(inv_books, c, account="Pension"),
+                "belongs to account 'Brokerage'")
+
+
+def test_investment_rules_categorize_income_and_fees(inv_books, fx, tmp_path):
+    categories.add_category(inv_books, name="Investment income", kind="income")
+    categories.add_category(inv_books, name="Fees", kind="expense")
+    rules_file = tmp_path / "rules.toml"
+    rules_file.write_text(
+        '[[rule]]\nlabel = "dividends"\nmatch = "INCOME DIV"\ncategory = "Investment income"\n'
+        '[[rule]]\nlabel = "fees"\nmatch = "INVEXPENSE"\ncategory = "Fees"\n',
+        encoding="utf-8")
+    result = imp(inv_books, fx("invest_v2.qfx"), account="Brokerage", rules_file=rules_file)
+    assert result["categorized"] == 3
+    got = [(r["dedup_key"], r["path"]) for r in inv_books.execute(
+        "SELECT t.dedup_key, c.path FROM txn t LEFT JOIN category_path c "
+        "ON c.category_id = t.category_id ORDER BY t.txn_id")]
+    assert got == [("ofx:SYN-I-0001", None), ("ofx:SYN-I-0002", None),
+                   ("ofx:SYN-I-0003", "Investment income"),
+                   ("ofx:SYN-I-0004#income", "Investment income"), ("ofx:SYN-I-0004", None),
+                   ("ofx:SYN-I-0005", "Fees")]
+
+
+def test_investment_inexact_total_refused(inv_books, write_ofx):
+    path = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00"),
+                                             inv_entry("INCOME", "I2", "1.234")]))
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                r"statement 1, transaction 2: TOTAL: ")
+    path = write_ofx("b.ofx", build_inv_ofx([inv_entry("INVBANKTRAN", "C1", "1.234")]))
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                r"statement 1, transaction 1: TRNAMT: ")
+
+
+def test_investment_duplicate_fitid_refused(inv_books, write_ofx):
+    path = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00"),
+                                             inv_entry("BUYMF", "I1", "-1.00")]))
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                r"FITID\(s\) occur more than once")
+
+
+def test_txn_investment_action_is_checked_in_python(inv_books, write_ofx, monkeypatch):
+    monkeypatch.setattr(importer, "INVESTMENT_ACTIONS", ("cash",))
+    path = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")]))
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                "unknown investment action 'income'")

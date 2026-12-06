@@ -13,6 +13,11 @@ owner (the ``txn_owner`` view: its override, else the account's owner on ``poste
 **Linked transfers** (both legs of a ``transfer_link``) are excluded from spending and cash
 flow. An unlinked one-sided transfer stays an ordinary row.
 
+**Internal investment movements** (``txn_investment.internal = 1``: buys, sells and
+reinvestments an investment statement imported, which only move money between cash and holdings
+inside the account) are excluded from spending and cash flow, whatever their category. The
+investment account's contributions, withdrawals, income and fees stay ordinary rows.
+
 **Spending** (``by="category"`` or ``"tag"``) includes, in the period, the unlinked transactions in
 expense-kind categories (every sign, so a refund reduces its category's spend) plus the
 uncategorized outflows, shown as an explicit ``(uncategorized)`` row. Excluded: income-kind
@@ -62,6 +67,11 @@ _MONTH = re.compile(r"\d{4}-\d{2}")
 _NOT_LINKED = ("NOT EXISTS (SELECT 1 FROM transfer_link l "
                "WHERE l.out_txn_id = t.txn_id OR l.in_txn_id = t.txn_id)")
 
+_NOT_INTERNAL = ("NOT EXISTS (SELECT 1 FROM txn_investment v "
+                 "WHERE v.txn_id = t.txn_id AND v.internal = 1)")
+
+_NOTE_INTERNAL = ("buys, sells and reinvestments inside an investment account are internal "
+                  "movements between cash and holdings and are excluded")
 _NOTE_LINKED = ("linked transfers (both legs) are excluded; an unlinked one-sided transfer "
                 "remains an ordinary transaction")
 _NOTE_TAG_GROUPING = ("grouping by tag is non-additive: a transaction with several tags is in "
@@ -152,7 +162,7 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
                            owner=owner)
     where, params = _where(period, oid)
     tag_name = _tag(conn, tag, where, params)
-    where += [_NOT_LINKED,
+    where += [_NOT_LINKED, _NOT_INTERNAL,
               "(c.kind = 'expense' OR (t.category_id IS NULL AND t.amount_minor < 0))"]
     base = ("FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id "
             "LEFT JOIN category_path c ON c.category_id = t.category_id ")
@@ -186,6 +196,7 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
         currencies.append({"currency": currency, "total_minor": total, "rows": rows})
     notes = [
         _NOTE_LINKED,
+        _NOTE_INTERNAL,
         "income-kind categories are excluded, even an outflow in one",
         "transfer-kind categories are excluded (they stay in cash flow)",
         "uncategorized inflows are excluded (they count as cash-flow income); "
@@ -222,7 +233,7 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
                            owner=owner)
     where, params = _where(period, oid)
     tag_name = _tag(conn, tag, where, params)
-    where.append(_NOT_LINKED)
+    where += [_NOT_LINKED, _NOT_INTERNAL]
     sums = ("SUM(CASE WHEN t.amount_minor > 0 THEN t.amount_minor ELSE 0 END) AS income_minor, "
             "SUM(CASE WHEN t.amount_minor < 0 THEN t.amount_minor ELSE 0 END) AS expenses_minor ")
     sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, " + sums +
@@ -261,8 +272,8 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
             currencies.append({"currency": currency, "tags": rows, "totals": totals})
         else:
             currencies.append({"currency": currency, "months": months, "totals": totals})
-    notes = [_NOTE_LINKED, "every category kind counts, and uncategorized rows too",
-             _NOTE_CARRIED_FLOWS]
+    notes = [_NOTE_LINKED, _NOTE_INTERNAL,
+             "every category kind counts, and uncategorized rows too", _NOTE_CARRIED_FLOWS]
     if by == "tag":
         notes.append(_NOTE_TAG_GROUPING)
     return {
