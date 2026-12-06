@@ -611,3 +611,145 @@ def test_original_filename_is_sanitised(books, tmp_path):
     assert result["original_filename"] == "stmt gpj.ofx"
     row = books.execute("SELECT original_filename FROM import_batch").fetchone()
     assert row[0] == "stmt gpj.ofx"
+
+
+# --- institution change: rebind notes and the overlap report (#22) ---------------------------
+# Invented throughout: EXAMPLEBANK (bank_v1_*) moves the account to NEWEXAMPLEBANK
+# (bank_v2_newplatform.ofx: another BANKID/ACCTID and another FITID scheme, NP-...).
+
+NEW_PLATFORM_ACCTID = "00009999000011"
+
+
+def rebind_rows(conn):
+    return conn.execute("SELECT COUNT(*) FROM account_rebind").fetchone()[0]
+
+
+def test_rebind_with_a_note_records_it_and_keeps_the_old_binding(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    result = imp(books, fx("bank_v2_newplatform.ofx"), account="Checking", rebind_account=True,
+                 rebind_label="moved to the new platform", rebind_from="2026-01-08")
+    assert result["binding"] == "added"
+    assert result["rebind_note"] == {"label": "moved to the new platform",
+                                     "effective_from": "2026-01-08"}
+    row = books.execute(
+        "SELECT r.label, r.effective_from, e.ref_value FROM account_rebind r "
+        "JOIN external_ref e USING (external_ref_id)").fetchone()
+    assert (row["label"], row["effective_from"]) == ("moved to the new platform", "2026-01-08")
+    assert row["ref_value"] == fingerprints(books, "Checking")[1]
+    history = importer.binding_history(books, account="Checking")
+    assert [(h["kind"], h["label"], h["effective_from"]) for h in history] == [
+        ("first", None, None), ("rebind", "moved to the new platform", "2026-01-08")]
+    assert all(h["bound_at"] for h in history)
+    assert NEW_PLATFORM_ACCTID not in json.dumps(history)
+    assert fingerprints(books, "Checking")[0] not in json.dumps(history)
+
+
+def test_after_a_rebind_old_and_new_platform_files_both_match(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    imp(books, fx("bank_v2_newplatform.ofx"), account="Checking", rebind_account=True,
+        rebind_label="platform change")
+    old = imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+    new = imp(books, write_ofx("np2.ofx", build_ofx(
+        [txn("NP-000201", dt="20260301", amt="-3.00")], bankid="999000077",
+        acctid=NEW_PLATFORM_ACCTID)), account="Checking")
+    assert old["binding"] == "match" and new["binding"] == "match"
+    assert len(fingerprints(books, "Checking")) == 2
+
+
+def test_rebind_without_a_note_keeps_todays_behavior(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    result = imp(books, fx("bank_v2_newplatform.ofx"), account="Checking", rebind_account=True)
+    assert result["binding"] == "added" and result["rebind_note"] is None
+    assert rebind_rows(books) == 0
+    assert [h["kind"] for h in importer.binding_history(books, account="Checking")] == [
+        "first", "rebind"]
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({"rebind_label": "x"}, "need --rebind-account"),
+    ({"rebind_from": "2026-01-08"}, "need --rebind-account"),
+    ({"rebind_account": True, "rebind_label": "  "}, "rebind label must not be blank"),
+    ({"rebind_account": True, "rebind_label": "a\u202eb"}, "rebind label must not contain"),
+    ({"rebind_account": True, "rebind_from": "2026-1-8"}, "--rebind-from date must be a real"),
+    ({"rebind_account": True, "rebind_from": "2999-01-01"}, "is in the future"),
+])
+def test_bad_rebind_notes_are_refused(books, fx, kwargs, match):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    refused(books, lambda: imp(books, fx("bank_v2_newplatform.ofx"), account="Checking",
+                               **kwargs), match)
+    assert rebind_rows(books) == 0
+
+
+def test_a_note_on_a_match_or_first_binding_is_refused(books, fx):
+    refused(books, lambda: imp(books, fx("bank_v1_cp1252.ofx"), account="Checking",
+                               rebind_account=True, rebind_label="first"),
+            "first binding, nothing to annotate")
+    assert fingerprints(books, "Checking") == []
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    refused(books, lambda: imp(books, fx("bank_v1_overlap.ofx"), account="Checking",
+                               rebind_account=True, rebind_from="2026-01-08"),
+            "already bound to this account")
+    assert rebind_rows(books) == 0
+
+
+def test_overlapping_exports_with_other_fitids_are_reported(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    existing = {(r["posted_on"], r["amount_minor"]): r["txn_id"] for r in books.execute(
+        "SELECT txn_id, posted_on, amount_minor FROM txn")}
+    path = fx("bank_v2_newplatform.ofx")
+    dry = imp(books, path, account="Checking", rebind_account=True, dry_run=True)
+    before = counts(books)
+    result = imp(books, path, account="Checking", rebind_account=True)
+    for r in (dry, result):
+        assert r["counts"] == {"new": 3, "duplicate": 0, "conflict": 0}
+        assert r["possible_duplicates"] == [
+            {"ordinal": 1, "posted_on": "2026-01-10", "amount_minor": 150000,
+             "txn_ids": [existing[("2026-01-10", 150000)]]},
+            {"ordinal": 2, "posted_on": "2026-01-15", "amount_minor": -75,
+             "txn_ids": [existing[("2026-01-15", -75)]]},
+        ]
+        assert len(r["warnings"]) == 1
+        assert "2 new transaction(s) match existing rows" in r["warnings"][0]
+        assert "(2026-01-10 to 2026-01-15)" in r["warnings"][0]
+    assert "would be imported" in dry["warnings"][0]
+    assert "they were imported" in result["warnings"][0]
+    assert counts(books)["txn"] == before["txn"] + 3  # nothing dropped or merged
+
+
+def test_identical_fitids_still_dedup_without_a_possible_duplicate(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    imp(books, fx("bank_v2_newplatform.ofx"), account="Checking", rebind_account=True)
+    result = imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+    assert result["counts"] == {"new": 2, "duplicate": 2, "conflict": 0}
+    assert result["possible_duplicates"] == [] and result["warnings"] == []
+
+
+def test_single_fingerprint_account_never_runs_the_overlap_check(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    same_day = write_ofx("same.ofx", build_ofx([txn("OTHER-1", dt="20260110", amt="1500.00")]))
+    result = imp(books, same_day, account="Checking")
+    assert result["counts"]["new"] == 1
+    assert result["possible_duplicates"] == [] and result["warnings"] == []
+
+
+def test_same_day_same_amount_rows_in_one_file_do_not_flag_each_other(books, fx, write_ofx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    twins = write_ofx("twins.ofx", build_ofx(
+        [txn("NP-1", dt="20260301", amt="-5.00"), txn("NP-2", dt="20260301", amt="-5.00")],
+        bankid="999000077", acctid=NEW_PLATFORM_ACCTID))
+    result = imp(books, twins, account="Checking", rebind_account=True)
+    assert result["counts"]["new"] == 2 and result["possible_duplicates"] == []
+
+
+def test_cross_account_guard_still_refuses_with_a_note(books, fx):
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    refused(books, lambda: imp(books, fx("bank_v1_overlap.ofx"), account="Savings",
+                               rebind_account=True, rebind_label="moved"),
+            "belongs to account 'Checking'")
+    assert rebind_rows(books) == 0
+
+
+def test_binding_history_validates(books, fx):
+    assert importer.binding_history(books, account="Checking") == []
+    with pytest.raises(ValueError, match="no account named 'Nope'"):
+        importer.binding_history(books, account="Nope")

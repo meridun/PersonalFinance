@@ -21,7 +21,7 @@ DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 # Tables `status` reports row counts for (001_init, 002_owner, 003_owner_period).
 CORE_TABLES = (
     "owner", "institution", "account", "account_owner_period", "category", "import_batch",
-    "txn", "external_ref",
+    "txn", "external_ref", "account_rebind",
 )
 
 # STRICT tables (001_init) need SQLite 3.37.0 or newer.

@@ -359,3 +359,50 @@ def test_lost_key_refusal_and_cli_rebind(pf, inbox):
     rc, out, _ = pf("import", inbox / "bank_v1_overlap.ofx", "--account", "Checking",
                     "--rebind-account")
     assert rc == 0 and "new 2, duplicate 2" in out
+
+
+# --- institution change (#22) ---------------------------------------------------------------
+
+def test_rebind_note_overlap_warning_and_binding_history(pf, inbox, tmp_path):
+    shutil.copyfile(FIXTURES / "bank_v2_newplatform.ofx", inbox / "bank_v2_newplatform.ofx")
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v2_newplatform.ofx", "--account", "Checking",
+                      "--rebind-account", "--rebind-label", "moved to the new platform",
+                      "--rebind-from", "2026-01-08")
+    assert rc == 0
+    assert "rebind note: moved to the new platform from 2026-01-08" in out
+    assert "2 new transaction(s) match existing rows" in err
+    assert "pf txn list --account Checking --since 2026-01-10 --until 2026-01-15" in err
+    rc, out, _ = pf("account", "binding-history", "--account", "Checking")
+    assert rc == 0
+    lines = out.splitlines()
+    assert len(lines) == 2 and "  first" in lines[0]
+    assert "  rebind  from 2026-01-08  moved to the new platform" in lines[1]
+    rc, out, _ = pf("account", "binding-history", "--account", "Checking", "--json")
+    history = json.loads(out)
+    assert [h["kind"] for h in history] == ["first", "rebind"]
+    assert_no_secrets(out)
+    assert "00009999000011" not in out and "999000077" not in out
+
+
+def test_overlap_report_in_json_output(pf, inbox):
+    shutil.copyfile(FIXTURES / "bank_v2_newplatform.ofx", inbox / "bank_v2_newplatform.ofx")
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v2_newplatform.ofx", "--account", "Checking",
+                      "--rebind-account", "--json")
+    assert rc == 0
+    result = json.loads(out)
+    assert [d["posted_on"] for d in result["possible_duplicates"]] == ["2026-01-10",
+                                                                       "2026-01-15"]
+    assert result["rebind_note"] is None
+    assert "match existing rows" in err
+
+
+def test_rebind_label_without_rebind_account_writes_nothing(pf, inbox):
+    shutil.copyfile(FIXTURES / "bank_v2_newplatform.ofx", inbox / "bank_v2_newplatform.ofx")
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    rc, out, err = pf("import", inbox / "bank_v2_newplatform.ofx", "--account", "Checking",
+                      "--rebind-label", "moved")
+    assert rc == 1 and out == "" and "need --rebind-account" in err
+    rc, out, _ = pf("batch", "list", "--json")
+    assert len(json.loads(out)) == 1

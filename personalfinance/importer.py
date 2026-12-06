@@ -15,7 +15,11 @@ Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``). The pip
    account. Later files must carry the same fingerprint, and a fingerprint bound to one account
    is refused for every other. ``rebind_account`` (a human decision, CLI only) adds the new
    fingerprint to an account bound to a different one; it never moves a fingerprint between
-   accounts. Raw account numbers are never stored.
+   accounts, and never removes the old one, so the account's fingerprints are its binding
+   history and files from either statement account keep matching. A rebind that adds a
+   fingerprint may carry the owner's note (``rebind_label``, ``rebind_from``: why and from
+   when, e.g. an institution change), stored in ``account_rebind``
+   (:func:`binding_history`). Raw account numbers are never stored.
 5. **The key** is 32 random bytes in :data:`KEY_FILENAME` beside the database file (hex text),
    never in the database, so snapshots never contain it and a stolen database or snapshot
    cannot be brute-forced back to account numbers. A real import creates it exclusively when it
@@ -27,7 +31,11 @@ Shared by the CLI (``pf import``) and the MCP wrapper (``import_file``). The pip
    rebound.
 6. **Per transaction**, keyed by ``(account_id, "ofx:" + FITID)``: absent -> insert (``new``);
    present with the same date and amount -> ``duplicate``; present but different ->
-   ``conflict``, never overwritten and reported for a human to decide.
+   ``conflict``, never overwritten and reported for a human to decide. When the account has
+   more than one fingerprint (or this import adds one), each new row is also compared with
+   the account's rows from other batches by date and amount: a match is listed in
+   ``possible_duplicates`` with a warning, since the old and new platform's exports of the
+   same period may carry different FITIDs. The row is still inserted.
 7. **One transaction.** Binding, ``import_batch`` row and ``txn`` rows commit together or not
    at all (``BEGIN IMMEDIATE`` serialises concurrent importers). ``dry_run`` runs everything
    and rolls back.
@@ -52,6 +60,7 @@ import sqlite3
 import stat
 import time
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 from . import accounts, backup, config, db, money, ofx, rules
@@ -261,13 +270,18 @@ def _bind_account(
     key: bytes | None,
     key_path: Path,
     dry_run: bool,
+    label: str | None = None,
+    effective_from: str | None = None,
 ) -> str:
     """Check (and on first use create) the account binding; returns 'new'|'match'|'added'.
 
     With no key file: if any account is already bound, the key was lost, so every binding is
     unrecognisable (including the cross-account guard) - refuse unless ``rebind``. Otherwise
     (or with ``rebind``) a real import creates the key and a dry run uses a throwaway one.
+    A note (``label`` / ``effective_from``) is recorded only on 'added'; on 'new' or 'match'
+    it is refused (the caller's transaction rolls back).
     """
+    note = label is not None or effective_from is not None
     if key is None:
         any_binding = conn.execute(
             "SELECT 1 FROM external_ref WHERE entity_type = 'account' AND system = ? "
@@ -303,7 +317,16 @@ def _bind_account(
         )
     }
     if fingerprint in bound:
+        if note:
+            raise ValueError(
+                f"this file's statement account ({statement.account_tail}) is already bound to "
+                f"this account {acct['name']!r}, so there is no rebind to note - nothing "
+                "imported; drop --rebind-label/--rebind-from")
         return "match"
+    if note and not bound:
+        raise ValueError(
+            f"account {acct['name']!r} is not bound yet: this is the first binding, nothing to "
+            "annotate - nothing imported; drop --rebind-label/--rebind-from")
     if bound and not rebind:
         raise ValueError(
             f"account {acct['name']!r} is bound to a different statement account than this "
@@ -312,12 +335,56 @@ def _bind_account(
             "replaced. If the account is right (also after a reissued card or a lost key), the "
             "owner can confirm with `pf import <file> --account <name> --rebind-account`"
         )
-    conn.execute(
+    now = db.utc_now()
+    ref_id = conn.execute(
         "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
         "created_at) VALUES ('account', ?, ?, ?, ?, ?)",
-        (acct["account_id"], FINGERPRINT_SYSTEM, FINGERPRINT_KIND, fingerprint, db.utc_now()),
-    )
+        (acct["account_id"], FINGERPRINT_SYSTEM, FINGERPRINT_KIND, fingerprint, now),
+    ).lastrowid
+    if note:
+        conn.execute(
+            "INSERT INTO account_rebind (account_id, external_ref_id, label, effective_from, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            (acct["account_id"], ref_id, label, effective_from, now),
+        )
     return "added" if bound else "new"
+
+
+def _fingerprint_count(conn: sqlite3.Connection, account_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM external_ref WHERE entity_type = 'account' AND entity_id = ? "
+        "AND system = ? AND ref_kind = ?",
+        (account_id, FINGERPRINT_SYSTEM, FINGERPRINT_KIND),
+    ).fetchone()[0]
+
+
+def _possible_duplicates(
+    conn: sqlite3.Connection, account_id: int, batch_id: int, rows_new: list[dict]
+) -> list[dict]:
+    """New rows matching the account's rows from other batches by date and amount."""
+    found = []
+    for row in rows_new:
+        txn_ids = [r["txn_id"] for r in conn.execute(
+            "SELECT txn_id FROM txn WHERE account_id = ? AND posted_on = ? "
+            "AND amount_minor = ? AND import_batch_id IS NOT ? ORDER BY txn_id",
+            (account_id, row["posted_on"], row["amount_minor"], batch_id),
+        )]
+        if txn_ids:
+            found.append({"ordinal": row["ordinal"], "posted_on": row["posted_on"],
+                          "amount_minor": row["amount_minor"], "txn_ids": txn_ids})
+    return found
+
+
+def _overlap_warning(found: list[dict], account: str, dry_run: bool) -> str:
+    first = min(d["posted_on"] for d in found)
+    last = max(d["posted_on"] for d in found)
+    done = "they would be imported" if dry_run else "they were imported"
+    return (
+        f"{len(found)} new transaction(s) match existing rows of {account!r} by date and "
+        f"amount but not by transaction id ({first} to {last}) - the old and new platform's "
+        f"exports may overlap; {done}, review them with `pf txn list --account {account} "
+        f"--since {first} --until {last}`"
+    )
 
 
 def import_ofx(
@@ -329,6 +396,8 @@ def import_ofx(
     dry_run: bool = False,
     rebind_account: bool = False,
     rules_file: str | Path | None = None,
+    rebind_label: str | None = None,
+    rebind_from: str | None = None,
 ) -> dict:
     """Import one OFX/QFX statement file into the account named ``account``.
 
@@ -348,11 +417,23 @@ def import_ofx(
     batch added no rows). For ``dry_run``, ``batch_accounts`` is where the new rows would go.
     ``categorized`` is how many new rows the rules file (``rules_file``, None for none)
     categorized, and ``warnings`` lists problems that did not stop the import (a missing or
-    invalid rules file). No account numbers, only masked tails.
+    invalid rules file, possible duplicates). ``possible_duplicates`` lists the new rows that
+    match the account's rows from other batches by date and amount (only checked on an account
+    with more than one fingerprint): [{ordinal, posted_on, amount_minor, txn_ids}].
+    ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind that adds
+    a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else None.
+    No account numbers, only masked tails.
     """
     db.require_migrated(conn)
     if conn.in_transaction:
         raise db.DbError("import needs a connection with no open transaction")
+    if (rebind_label is not None or rebind_from is not None) and not rebind_account:
+        raise ValueError("--rebind-label/--rebind-from need --rebind-account - nothing imported")
+    if rebind_label is not None:
+        rebind_label = accounts.clean_name(rebind_label, "rebind label")
+    rebind_from = accounts.clean_date(rebind_from, "--rebind-from date")
+    if rebind_from is not None and rebind_from > date.today().isoformat():
+        raise ValueError(f"--rebind-from date {rebind_from} is in the future")
     path = Path(file_path)
     filename = ofx.sanitize_text(path.name)
     acct = _account(conn, account)
@@ -377,6 +458,8 @@ def import_ofx(
         "batch_accounts": [],
         "account_matches": True,
         "categorized": 0,
+        "possible_duplicates": [],
+        "rebind_note": None,
         "warnings": [],
     }
 
@@ -421,8 +504,11 @@ def import_ofx(
             return already(prior)
         result["binding"] = _bind_account(
             conn, acct, statement, rebind=rebind_account, key=key, key_path=key_path,
-            dry_run=dry_run,
+            dry_run=dry_run, label=rebind_label, effective_from=rebind_from,
         )
+        if result["binding"] == "added" and (rebind_label is not None
+                                             or rebind_from is not None):
+            result["rebind_note"] = {"label": rebind_label, "effective_from": rebind_from}
         now = db.utc_now()
         batch_id = conn.execute(
             "INSERT INTO import_batch (source_sha256, format, original_filename, imported_at) "
@@ -430,6 +516,7 @@ def import_ofx(
             (sha256, result["format"], filename, now),
         ).lastrowid
         counts = result["counts"]
+        rows_new = []
         for row in rows:
             existing = conn.execute(
                 "SELECT txn_id, posted_on, amount_minor FROM txn "
@@ -446,6 +533,7 @@ def import_ofx(
                      row["dedup_key"], now),
                 )
                 counts["new"] += 1
+                rows_new.append(row)
             elif (existing["posted_on"], existing["amount_minor"]) == (
                     row["posted_on"], row["amount_minor"]):
                 counts["duplicate"] += 1
@@ -460,6 +548,12 @@ def import_ofx(
                                  "amount_minor": row["amount_minor"]},
                 })
         result["batch_accounts"] = [acct["name"]] if counts["new"] else []
+        if rows_new and (result["binding"] == "added"
+                         or _fingerprint_count(conn, acct["account_id"]) > 1):
+            found = _possible_duplicates(conn, acct["account_id"], batch_id, rows_new)
+            if found:
+                result["possible_duplicates"] = found
+                result["warnings"].append(_overlap_warning(found, acct["name"], dry_run))
         if rules_file is not None:
             try:
                 loaded = rules.load_rules(conn, rules_file)
@@ -480,6 +574,23 @@ def import_ofx(
         conn.rollback()
         raise
     return result
+
+
+def binding_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
+    """The account's statement-account bindings in order: ``bound_at``, ``kind`` ('first'
+    or 'rebind') and the rebind note's ``label`` and ``effective_from`` (None when absent).
+    Never returns the fingerprint itself."""
+    db.require_migrated(conn)
+    aid = accounts._account_id(conn, account)
+    rows = conn.execute(
+        "SELECT e.created_at, r.label, r.effective_from FROM external_ref e "
+        "LEFT JOIN account_rebind r ON r.external_ref_id = e.external_ref_id "
+        "WHERE e.entity_type = 'account' AND e.entity_id = ? AND e.system = ? "
+        "AND e.ref_kind = ? ORDER BY e.external_ref_id",
+        (aid, FINGERPRINT_SYSTEM, FINGERPRINT_KIND))
+    return [{"bound_at": r["created_at"], "kind": "first" if n == 0 else "rebind",
+             "label": r["label"], "effective_from": r["effective_from"]}
+            for n, r in enumerate(rows)]
 
 
 def snapshot_after_import(
