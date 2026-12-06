@@ -329,16 +329,25 @@ def test_build_server_registers_exactly_the_declared_tools():
     # is chosen by name only, never by file path.
     assert set(tools["import_file"].inputSchema["properties"]) == {
         "file", "account", "dry_run", "profile"}
-    # Owners are read-only over MCP: listing, owner history and filtering, never adding,
-    # renaming, reassigning, owner changes or overrides (those stay CLI-only, like account add).
+    # Owners are read-only over MCP: listing, owner history, filtering and read-only owner
+    # reporting, never adding, renaming, reassigning, owner changes or overrides (those stay
+    # CLI-only, like account add).
     assert tools["owner_list"].inputSchema.get("properties", {}) == {}
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "limit", "offset", "uncategorized", "category",
         "include_children"}
     assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
-    assert not any("owner" in name and name not in ("owner_list", "account_owner_history")
-                   for name in tools)
+    assert not any("owner" in name and name not in (
+        "owner_list", "account_owner_history", "report_owner_ledger") for name in tools)
+    # Reports are read-only and their parameters are pinned, so an owner-named report tool
+    # cannot grow a write path unnoticed.
+    report_params = {"owner", "month", "from_date", "to_date"}
+    assert set(tools["report_owner_ledger"].inputSchema["properties"]) == report_params
+    assert set(tools["report_cashflow"].inputSchema["properties"]) == report_params
+    assert set(tools["report_spending"].inputSchema["properties"]) == report_params | {"by"}
+    assert {"report_spending", "report_cashflow", "report_owner_ledger"} <= set(
+        mcp_server.READ_ONLY_TOOLS)
     # Categories: listing, filtering, applying the owner's rules and per-transaction
     # assignment; adding and renaming categories stays CLI-only, and no tool takes a rules path.
     assert tools["category_list"].inputSchema.get("properties", {}) == {}

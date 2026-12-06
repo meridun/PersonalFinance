@@ -21,7 +21,7 @@ re-inventing the logic on every request.
 - **Owners** — every account belongs to one owner (default `Primary`) at a time, and can change
   hands on a date (earlier transactions stay with the earlier owner), so money held for someone
   else is tracked separately and listings can be filtered by owner.
-- **Import without double-counting** (OFX/QFX built; CSV not yet) — each downloaded
+- **Import without double-counting** (OFX/QFX and CSV) — each downloaded
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
   account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
   statement kind or account, and report conflicting rows instead of overwriting them.
@@ -52,12 +52,14 @@ app follow [AGENTS.md](AGENTS.md).
 `004_category_source`, `005_transfer_link`), config resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf categorize`, `pf backup`, `pf restore`, `pf import`
-(OFX/QFX), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`,
-`pf transfer candidates|confirm|unlink|list`; MCP read tools
+(OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`,
+`pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger`; MCP
+read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
-`import_batch_list`, `paths`, `transfer_candidates`, `transfer_list` and write tools
+`import_batch_list`, `paths`, `transfer_candidates`, `transfer_list`, `report_spending`,
+`report_cashflow`, `report_owner_ledger` and write tools
 `import_file` (inbox-confined), `categorize` and `txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
-pytest suite, CI. Not built yet: CSV import, budgeting, reports, an undo verb, and all
+pytest suite, CI. Not built yet: budgeting, an undo verb, and all
 sibling-app integration code.
 
 ```
