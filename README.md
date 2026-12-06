@@ -53,11 +53,13 @@ app follow [AGENTS.md](AGENTS.md).
 `pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf categorize`, `pf backup`, `pf restore`, `pf import`
 (OFX/QFX), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`,
-`pf transfer candidates|confirm|unlink|list`; MCP read tools
+`pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger`; MCP
+read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
-`import_batch_list`, `paths`, `transfer_candidates`, `transfer_list` and write tools
+`import_batch_list`, `paths`, `transfer_candidates`, `transfer_list`, `report_spending`,
+`report_cashflow`, `report_owner_ledger` and write tools
 `import_file` (inbox-confined), `categorize` and `txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
-pytest suite, CI. Not built yet: CSV import, budgeting, reports, an undo verb, and all
+pytest suite, CI. Not built yet: CSV import, budgeting, an undo verb, and all
 sibling-app integration code.
 
 ```

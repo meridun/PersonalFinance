@@ -189,7 +189,7 @@ stay out of the primary user's income and spending.
   output says so (`merged_boundary` in `--json`, beside `removed`). `pf txn set-owner`
   likewise refuses setting the override a transaction already has, and clearing one it does not
   have.
-- **Carried balance (decided; for reports, issue #12, to implement).** The account balance
+- **Carried balance (decided; deferred to issue #25; reports state it is not included).** The account balance
   carried across an owner-change boundary is treated as a cross-owner transfer from the old
   owner to the new owner, unless it is zero. It is derived in reports, never stored as a row.
 - **Owners are never created implicitly.** `pf account add --owner NAME` and every `--owner`
@@ -199,8 +199,8 @@ stay out of the primary user's income and spending.
   tools take an optional `owner` filter. Account rows carry and filter by the **current**
   owner; transaction rows carry and filter by the **derived** owner (plus `owner_overridden`).
   On `txn list` the `owner` and `account` filters are combined with AND, so naming an account
-  none of whose transactions belong to that owner returns no rows rather than an error. Totals and
-  reports (not built yet) are to be computed per owner.
+  none of whose transactions belong to that owner returns no rows rather than an error. Reports
+  filter by the derived owner too (see "Reports").
 - **A transfer between accounts of different owners is still a transfer**, never income or
   expense for either owner. It is identified as cross-owner by derivation, by comparing the two
   legs' derived owners, not by a stored flag. Pairing the two legs is described under
@@ -213,7 +213,7 @@ stay out of the primary user's income and spending.
 
 A movement between two tracked accounts is two transactions, one per account. Counted naively
 it inflates both spending and income, so the owner links the two legs (`transfers.py`,
-migration `005_transfer_link`); excluding linked transfers from reports is issue #12.
+migration `005_transfer_link`); reports exclude linked transfers (see "Reports").
 
 - **Candidates** (`pf transfer candidates [--window-days N]`, MCP `transfer_candidates`): an out
   leg and an in leg, neither linked, with `amount_minor` summing to zero (out negative; zero
@@ -236,6 +236,32 @@ migration `005_transfer_link`); excluding linked transfers from reports is issue
   editable. `pf transfer list` lists the links.
 - **Transfer writes are CLI-only**, like owner writes: the MCP surface only lists
   (`transfer_candidates`, `transfer_list`).
+
+## Reports
+
+Read-only reports over the ledger (`reports.py`), each with `--json` and a read-only MCP tool
+taking the same parameters (`report_spending`, `report_cashflow`, `report_owner_ledger`). They
+never write. Every amount is integer minor units, grouped by currency and never summed across
+currencies or converted. Each result carries `notes` stating what it excludes.
+
+- **Filters.** `--month YYYY-MM`, or `--from DATE` / `--to DATE` (inclusive on `posted_on`,
+  either alone is open-ended, neither means all time); `--month` with `--from`/`--to` is
+  refused. `--owner NAME` filters by the derived owner (`txn_owner`, so owner periods and
+  per-transaction overrides count) and needs an existing owner.
+- **Linked transfers are excluded** (both legs) from spending and cash flow. An unlinked
+  one-sided transfer stays an ordinary row.
+- **`pf report spending --by category`** (the only grouping): per exact category path (no
+  roll-up to parents), the negated sum of unlinked transactions in expense-kind categories (a
+  refund reduces its category, which may go to zero or below) plus uncategorized outflows as an
+  explicit `(uncategorized)` row, with a share of the total. Excluded: income-kind categories
+  (even an outflow), transfer-kind categories and uncategorized inflows (cash-flow income).
+- **`pf report cashflow`**: per currency and month, income (positive amounts), expenses
+  (negative, kept signed) and net, over every unlinked transaction of every category kind.
+- **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
+  dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
+  owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
+  period; positive means the first-named owner is owed. `--owner` keeps the pairs involving
+  that owner. The carried balance at owner changes is not included yet (issue #25).
 
 ## Categories and rules
 

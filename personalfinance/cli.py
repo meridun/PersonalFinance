@@ -2,7 +2,8 @@
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
 unset-owner-change, category add|list|rename, categorize, backup, restore, import, paths,
-txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch list.
+txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch list,
+report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -47,6 +48,7 @@ from . import (
     importer,
     ledger,
     money,
+    reports,
     rules,
     transfers,
 )
@@ -669,6 +671,95 @@ def _cmd_transfer_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_args(args: argparse.Namespace) -> dict:
+    return {"month": args.month, "from_date": args.from_date, "to_date": args.to_date,
+            "owner": args.owner}
+
+
+def _print_notes(result: dict) -> None:
+    for note in result["notes"]:
+        print(f"note: {note}")
+
+
+def _report_head(result: dict) -> str:
+    p = result["period"]
+    when = (p["month"] if p["month"] else
+            f"{p['from'] or 'beginning'} to {p['to'] or 'latest'}")
+    who = f", owner {sanitize_text(result['owner'])}" if result["owner"] else ""
+    return f"{when}{who}"
+
+
+def _run_report(args: argparse.Namespace, fn, **kwargs) -> dict:
+    conn = db.open_existing(_db_path(args))
+    try:
+        return fn(conn, **kwargs, **_report_args(args))
+    finally:
+        conn.close()
+
+
+def _cmd_report_spending(args: argparse.Namespace) -> int:
+    result = _run_report(args, reports.spending, by=args.by)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"spending by category: {_report_head(result)}")
+    if not result["currencies"]:
+        print("no transactions in the period")
+    for g in result["currencies"]:
+        cur = g["currency"]
+        print(f"{cur}  total {money.format_minor(g['total_minor'], cur)}")
+        for r in g["rows"]:
+            share = f"{r['share_pct']:5.1f}%" if r["share_pct"] is not None else "     -"
+            print(f"  {money.format_minor(r['spend_minor'], cur):>12}  {share}  "
+                  f"{sanitize_text(r['category'])}  ({r['txn_count']} txn(s))")
+    _print_notes(result)
+    return 0
+
+
+def _cmd_report_cashflow(args: argparse.Namespace) -> int:
+    result = _run_report(args, reports.cashflow)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"cash flow: {_report_head(result)}")
+    if not result["currencies"]:
+        print("no transactions in the period")
+    for g in result["currencies"]:
+        cur = g["currency"]
+        print(f"{cur}  {'month':<7}  {'income':>12}  {'expenses':>12}  {'net':>12}")
+        for m in [*g["months"], {"month": "total", **g["totals"]}]:
+            print(f"     {m['month']:<7}  {money.format_minor(m['income_minor'], cur):>12}  "
+                  f"{money.format_minor(m['expenses_minor'], cur):>12}  "
+                  f"{money.format_minor(m['net_minor'], cur):>12}")
+    _print_notes(result)
+    return 0
+
+
+def _cmd_report_owner_ledger(args: argparse.Namespace) -> int:
+    result = _run_report(args, reports.owner_ledger)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"owner ledger: {_report_head(result)}")
+    if not result["currencies"]:
+        print("no cross-owner transfers in the period")
+    for g in result["currencies"]:
+        cur = g["currency"]
+        for pair in g["pairs"]:
+            first, second = sanitize_text(pair["first"]), sanitize_text(pair["second"])
+            print(f"{cur}  {first} / {second}  balance "
+                  f"{money.format_minor(pair['balance_minor'], cur)} (positive: {first} is "
+                  "owed)")
+            for r in pair["rows"]:
+                print(f"  {r['posted_on']}  {sanitize_text(r['from_owner'])} -> "
+                      f"{sanitize_text(r['to_owner'])}  "
+                      f"{money.format_minor(r['amount_minor'], cur):>12}  balance "
+                      f"{money.format_minor(r['balance_minor'], cur):>12}  "
+                      f"(txn #{r['out_txn_id']} -> #{r['in_txn_id']})")
+    _print_notes(result)
+    return 0
+
+
 def _cmd_batch_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
@@ -959,6 +1050,31 @@ def build_parser() -> argparse.ArgumentParser:
     p = batch_sub.add_parser("list", help="list import batches, newest first")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_list)
+
+    p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
+    report_sub = p_report.add_subparsers(dest="report_command", required=True)
+
+    def period_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--month", help="one month, YYYY-MM (not with --from/--to)")
+        p.add_argument("--from", dest="from_date", help="first posting date, YYYY-MM-DD")
+        p.add_argument("--to", dest="to_date", help="last posting date, YYYY-MM-DD")
+        p.add_argument("--owner", help="only this owner's transactions (derived owner)")
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+
+    p = report_sub.add_parser("spending", help="spending per category; linked transfers, "
+                              "income- and transfer-kind categories excluded")
+    p.add_argument("--by", choices=["category"], default="category",
+                   help="grouping (only category for now)")
+    period_options(p)
+    p.set_defaults(func=_cmd_report_spending)
+    p = report_sub.add_parser("cashflow", help="income, expenses and net per month; linked "
+                              "transfers excluded")
+    period_options(p)
+    p.set_defaults(func=_cmd_report_cashflow)
+    p = report_sub.add_parser("owner-ledger", help="money moved between owners through "
+                              "linked transfers, with a running balance per pair")
+    period_options(p)
+    p.set_defaults(func=_cmd_report_owner_ledger)
 
     return parser
 
