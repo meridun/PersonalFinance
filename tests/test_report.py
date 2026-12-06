@@ -248,11 +248,13 @@ def test_owner_ledger(books):
     assert len(pairs) == 1
     pair = pairs[0]
     assert (pair["first"], pair["second"]) == ("Alex", "Primary")
-    rows = [(r["posted_on"], r["from_owner"], r["to_owner"], r["amount_minor"],
+    rows = [(r["kind"], r["posted_on"], r["from_owner"], r["to_owner"], r["amount_minor"],
              r["balance_minor"], r["out_txn_id"], r["in_txn_id"]) for r in pair["rows"]]
+    # Joint's balance before its 2026-02-01 change is -800: carried from Alex to Primary
     assert rows == [
-        ("2026-01-20", "Primary", "Alex", 5000, -5000, t["pa_out"], t["pa_in"]),
-        ("2026-02-10", "Alex", "Primary", 2000, -3000, t["ap_out"], t["ap_in"]),
+        ("transfer", "2026-01-20", "Primary", "Alex", 5000, -5000, t["pa_out"], t["pa_in"]),
+        ("carried", "2026-02-01", "Alex", "Primary", 800, -4200, None, None),
+        ("transfer", "2026-02-10", "Alex", "Primary", 2000, -2200, t["ap_out"], t["ap_in"]),
     ]
     signed = sum(r["amount_minor"] * (1 if r["from_owner"] == pair["first"] else -1)
                  for r in pair["rows"])
@@ -261,7 +263,8 @@ def test_owner_ledger(books):
     assert t["same_out"] not in linked
     assert reports.owner_ledger(conn, owner="Alex")["currencies"] == result["currencies"]
     feb = _group(reports.owner_ledger(conn, month="2026-02"), "USD")["pairs"][0]
-    assert [r["amount_minor"] for r in feb["rows"]] == [2000] and feb["balance_minor"] == 2000
+    assert [r["amount_minor"] for r in feb["rows"]] == [800, 2000]
+    assert feb["balance_minor"] == 2800
     notes = " ".join(result["notes"])
     assert "starts at 0" in notes and "different" in notes
 
@@ -285,7 +288,152 @@ def test_multi_currency_never_summed(books):
 def test_carried_balance_note(books):
     conn, _ = books
     for fn in (reports.spending, reports.cashflow, reports.owner_ledger):
-        assert any("#25" in n and "carried balance" in n for n in fn(conn)["notes"])
+        notes = " ".join(fn(conn)["notes"])
+        assert "carried balance" in notes
+        assert "not included" not in notes and "#25" not in notes
+    for fn in (reports.spending, reports.cashflow):
+        assert "owner ledger" in " ".join(fn(conn)["notes"])
+    notes = " ".join(reports.owner_ledger(conn)["notes"])
+    assert "opening balance" in notes and "override" in notes and "carried" in notes
+
+
+# --- owner ledger: carried balance at owner changes (#25) ----------------------------------
+
+def _owners(conn, *names):
+    for name in names:
+        accounts.add_owner(conn, name=name)
+
+
+def _carried(result):
+    """``(currency, kind, posted_on, from, to, amount, balance, account)`` of every row."""
+    return [(g["currency"], r["kind"], r["posted_on"], r["from_owner"], r["to_owner"],
+             r["amount_minor"], r["balance_minor"], r["account"])
+            for g in result["currencies"] for p in g["pairs"] for r in p["rows"]]
+
+
+def _position(conn, result, owner, account, as_of):
+    """Independent: an owner's own derived-owner transactions of ``account`` up to ``as_of``
+    plus the carried rows into it, minus those out of it."""
+    own = conn.execute(
+        "SELECT COALESCE(SUM(t.amount_minor), 0) FROM txn t "
+        "JOIN txn_owner tw ON tw.txn_id = t.txn_id JOIN account a ON a.account_id = t.account_id "
+        "JOIN owner o ON o.owner_id = tw.owner_id "
+        "WHERE a.name = ? AND o.name = ? AND t.posted_on <= ?",
+        (account, owner, as_of)).fetchone()[0]
+    for g in result["currencies"]:
+        for p in g["pairs"]:
+            for r in p["rows"]:
+                if r["kind"] != "carried" or r["account"] != account or r["posted_on"] > as_of:
+                    continue
+                own += r["amount_minor"] if r["to_owner"] == owner else 0
+                own -= r["amount_minor"] if r["from_owner"] == owner else 0
+    return own
+
+
+def _account_total(conn, account, as_of):
+    return conn.execute(
+        "SELECT COALESCE(SUM(t.amount_minor), 0) FROM txn t JOIN account a "
+        "ON a.account_id = t.account_id WHERE a.name = ? AND t.posted_on <= ?",
+        (account, as_of)).fetchone()[0]
+
+
+def test_owner_ledger_carried_one_boundary(conn):
+    _owners(conn, "Ann", "Ben")
+    accounts.add_account(conn, name="Shared", type="checking", owner="Ann")
+    _txn(conn, "Shared", "2026-03-01", 10000)
+    _txn(conn, "Shared", "2026-03-10", -2500)
+    _txn(conn, "Shared", "2026-04-01", -1000)   # on the boundary: Ben's
+    _txn(conn, "Shared", "2026-04-15", 500)
+    accounts.set_account_owner(conn, account="Shared", owner="Ben", effective_from="2026-04-01")
+    result = reports.owner_ledger(conn)
+    assert _carried(result) == [
+        ("USD", "carried", "2026-04-01", "Ann", "Ben", 7500, 7500, "Shared")]
+    row = result["currencies"][0]["pairs"][0]["rows"][0]
+    assert row["transfer_link_id"] is None and row["out_txn_id"] is None \
+        and row["in_txn_id"] is None
+    assert row["amount_minor"] == _account_total(conn, "Shared", "2026-03-31")
+    for as_of in ("2026-03-31", "2026-04-01", "2026-04-30"):
+        positions = [_position(conn, result, o, "Shared", as_of) for o in ("Ann", "Ben")]
+        assert sum(positions) == _account_total(conn, "Shared", as_of)
+    assert _position(conn, result, "Ann", "Shared", "2026-03-31") == 7500
+    assert _position(conn, result, "Ben", "Shared", "2026-03-31") == 0
+    assert _position(conn, result, "Ann", "Shared", "2026-04-30") == 0
+    assert _position(conn, result, "Ben", "Shared", "2026-04-30") == 7000
+
+
+def test_owner_ledger_carried_zero_and_negative(conn):
+    _owners(conn, "Ann", "Ben")
+    accounts.add_account(conn, name="Even", type="checking", owner="Ann")
+    _txn(conn, "Even", "2026-03-01", 500)
+    _txn(conn, "Even", "2026-03-02", -500)
+    accounts.set_account_owner(conn, account="Even", owner="Ben", effective_from="2026-04-01")
+    assert reports.owner_ledger(conn)["currencies"] == []
+    accounts.add_account(conn, name="Card", type="credit_card", owner="Ann")
+    _txn(conn, "Card", "2026-03-05", -3000)
+    accounts.set_account_owner(conn, account="Card", owner="Ben", effective_from="2026-04-01")
+    assert _carried(reports.owner_ledger(conn)) == [
+        ("USD", "carried", "2026-04-01", "Ben", "Ann", 3000, -3000, "Card")]
+
+
+@pytest.fixture()
+def chain(conn):
+    """Ann -> Ben (2026-02-01) -> Cal (2026-03-01) on a USD account; Ann -> Ben on EUR."""
+    _owners(conn, "Ann", "Ben", "Cal")
+    accounts.add_account(conn, name="Dollars", type="checking", owner="Ann")
+    accounts.add_account(conn, name="Euros", type="savings", owner="Ann", currency="EUR")
+    _txn(conn, "Dollars", "2026-01-10", 1000)
+    _txn(conn, "Dollars", "2026-02-10", 200)
+    _txn(conn, "Euros", "2026-01-05", 4000, currency="EUR")
+    accounts.set_account_owner(conn, account="Dollars", owner="Ben", effective_from="2026-02-01")
+    accounts.set_account_owner(conn, account="Dollars", owner="Cal", effective_from="2026-03-01")
+    accounts.set_account_owner(conn, account="Euros", owner="Ben", effective_from="2026-02-01")
+    return conn
+
+
+def test_owner_ledger_carried_multiple_boundaries_and_currencies(chain):
+    result = reports.owner_ledger(chain)
+    assert _carried(result) == [
+        ("EUR", "carried", "2026-02-01", "Ann", "Ben", 4000, 4000, "Euros"),
+        ("USD", "carried", "2026-02-01", "Ann", "Ben", 1000, 1000, "Dollars"),
+        ("USD", "carried", "2026-03-01", "Ben", "Cal", 1200, 1200, "Dollars"),
+    ]
+    assert [(p["first"], p["second"]) for p in _group(result, "USD")["pairs"]] == [
+        ("Ann", "Ben"), ("Ben", "Cal")]
+    for as_of in ("2026-01-31", "2026-02-15", "2026-03-31"):
+        assert sum(_position(chain, result, o, "Dollars", as_of)
+                   for o in ("Ann", "Ben", "Cal")) == _account_total(chain, "Dollars", as_of)
+
+
+def test_owner_ledger_carried_filters(chain):
+    def rows(**kw):
+        return [(c, d, f, t, a, b) for c, _, d, f, t, a, b, _ in
+                _carried(reports.owner_ledger(chain, **kw))]
+    assert rows(owner="Cal") == [("USD", "2026-03-01", "Ben", "Cal", 1200, 1200)]
+    assert rows(owner="Ann") == [("EUR", "2026-02-01", "Ann", "Ben", 4000, 4000),
+                                 ("USD", "2026-02-01", "Ann", "Ben", 1000, 1000)]
+    assert rows(month="2026-03") == [("USD", "2026-03-01", "Ben", "Cal", 1200, 1200)]
+    assert rows(month="2026-02") == [("EUR", "2026-02-01", "Ann", "Ben", 4000, 4000),
+                                     ("USD", "2026-02-01", "Ann", "Ben", 1000, 1000)]
+    assert rows(from_date="2026-02-02") == [("USD", "2026-03-01", "Ben", "Cal", 1200, 1200)]
+    assert rows(to_date="2026-02-28") == rows(month="2026-02")
+    assert rows(from_date="2026-02-01", to_date="2026-03-01") == rows()
+    assert rows(month="2026-01") == []
+    assert rows(owner="Ben", month="2026-03") == [
+        ("USD", "2026-03-01", "Ben", "Cal", 1200, 1200)]
+
+
+def test_owner_ledger_carried_override_unchanged(conn):
+    _owners(conn, "Ann", "Ben")
+    accounts.add_account(conn, name="Shared", type="checking", owner="Ann")
+    _txn(conn, "Shared", "2026-03-15", 2000)
+    before = _txn(conn, "Shared", "2026-03-31", 1000)
+    on = _txn(conn, "Shared", "2026-04-01", 300)
+    accounts.set_account_owner(conn, account="Shared", owner="Ben", effective_from="2026-04-01")
+    plain = _carried(reports.owner_ledger(conn))
+    assert plain == [("USD", "carried", "2026-04-01", "Ann", "Ben", 3000, 3000, "Shared")]
+    ledger.set_txn_owner(conn, txn_id=before, owner="Ben")
+    ledger.set_txn_owner(conn, txn_id=on, owner="Ann")
+    assert _carried(reports.owner_ledger(conn)) == plain
 
 
 def test_reports_write_nothing(books, db_path, monkeypatch):
@@ -333,11 +481,16 @@ def test_cli_report_text(books, db_path, capsys):
     rc, out, _ = run(capsys, "--db", db_path, "report", "spending")
     assert rc == 0
     assert "USD" in out and "Rent" in out and "(uncategorized)" in out and "112.99" in out
-    assert "note:" in out and "#25" in out
+    assert "note:" in out
     rc, out, _ = run(capsys, "--db", db_path, "report", "cashflow")
     assert rc == 0 and "2026-01" in out and "3011.50" in out and "note:" in out
     rc, out, _ = run(capsys, "--db", db_path, "report", "owner-ledger")
-    assert rc == 0 and "Alex" in out and "Primary" in out and "-30.00" in out
+    assert rc == 0 and "Alex" in out and "Primary" in out and "-22.00" in out
+    carried = [line for line in out.splitlines() if "2026-02-01" in line]
+    assert len(carried) == 1 and "(carried balance, account Joint)" in carried[0]
+    assert "txn #" not in carried[0]
+    assert all("(txn #" in line for line in out.splitlines()
+               if line.startswith("  ") and "2026-02-01" not in line)
     rc, out, _ = run(capsys, "--db", db_path, "report", "spending", "--month", "1999-01")
     assert rc == 0 and "no transactions in the period" in out and "note:" in out
     rc, out, _ = run(capsys, "--db", db_path, "report", "owner-ledger", "--month", "1999-01")
@@ -373,6 +526,9 @@ def test_mcp_report_tools_mirror_engine(books, db_path, monkeypatch):
             reports.cashflow(conn, from_date="2026-01-01")
         assert mcp_server.report_owner_ledger(conn, owner="Alex") == \
             reports.owner_ledger(conn, owner="Alex")
+        kinds = [r["kind"] for g in mcp_server.report_owner_ledger(conn)["currencies"]
+                 for p in g["pairs"] for r in p["rows"]]
+        assert kinds == ["transfer", "carried", "transfer"]
         with pytest.raises(mcp_server.ToolError, match="not both"):
             mcp_server.report_spending(conn, month="2026-01", to_date="2026-01-31")
         with pytest.raises(mcp_server.ToolError, match="no owner named"):

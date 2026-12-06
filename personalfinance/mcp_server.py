@@ -470,10 +470,11 @@ def build_server():
 
     @server.tool(name="report_owner_ledger", annotations=ro, description=(
         "Money moved between owners: linked transfers whose legs have different derived "
-        "owners, one row per transfer, with a running balance per owner pair and currency "
+        "owners (kind 'transfer', one row per transfer) and the account balance carried "
+        "from the old owner to the new at each owner change (kind 'carried', dated on the "
+        "change, naming the account), with a running balance per owner pair and currency "
         "that starts at 0 for the period (positive: the first-named owner is owed); owner "
-        "keeps the pairs involving that owner. The carried balance at owner changes is not "
-        "included. " + period_doc))
+        "keeps the pairs involving that owner. " + period_doc))
     def report_owner_ledger_tool(owner: str | None = None, month: str | None = None,
                                  from_date: str | None = None,
                                  to_date: str | None = None) -> dict:

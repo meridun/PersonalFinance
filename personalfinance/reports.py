@@ -30,10 +30,14 @@ dated by the out leg, one row per link: ``from_owner`` (the out leg's owner) pai
 ``amount_minor`` to ``to_owner``. Rows are grouped by currency and owner pair (the two names
 sorted: ``first``, ``second``); the running ``balance_minor`` starts at 0 at the start of the
 selected period, a payment by ``first`` adds and a payment by ``second`` subtracts, so a
-positive balance means ``first`` is owed. With ``owner``, only links involving that owner.
+positive balance means ``first`` is owed. With ``owner``, only pairs involving that owner.
 
-The carried balance at owner-change boundaries is not included yet (issue #25); every report's
-notes say so.
+**Carried balance.** At each owner change of an account (a non-initial owner period) the
+ledger also has a ``carried`` row dated on the boundary: the account balance from the
+transactions posted before that date (all of them, whatever their override), per currency,
+moved from the previous owner to the new one (a negative balance runs the other way; zero
+gives no row). It is derived here, never stored. No opening balance is stored, so it omits one
+the history does not show. Spending and cash flow are flows and have no carried rows.
 """
 
 from __future__ import annotations
@@ -53,7 +57,8 @@ _NOT_LINKED = ("NOT EXISTS (SELECT 1 FROM transfer_link l "
 
 _NOTE_LINKED = ("linked transfers (both legs) are excluded; an unlinked one-sided transfer "
                 "remains an ordinary transaction")
-_NOTE_CARRIED = ("the carried balance at owner changes is not included yet (issue #25)")
+_NOTE_CARRIED_FLOWS = ("the carried balance at an owner change is a balance, not a flow, so it "
+                       "is not a row here; the owner ledger reports it")
 
 
 def _filters(conn: sqlite3.Connection, *, month: str | None, from_date: str | None,
@@ -147,7 +152,7 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
             "uncategorized inflows are excluded (they count as cash-flow income); "
             "uncategorized outflows are shown as (uncategorized)",
             "refunds (positive amounts) in an expense category reduce that category's spend",
-            _NOTE_CARRIED,
+            _NOTE_CARRIED_FLOWS,
         ],
     }
 
@@ -190,19 +195,63 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
         "report": "cashflow", "period": period, "owner": _owner_name(conn, oid),
         "currencies": currencies,
         "notes": [_NOTE_LINKED, "every category kind counts, and uncategorized rows too",
-                  _NOTE_CARRIED],
+                  _NOTE_CARRIED_FLOWS],
     }
+
+
+def _carried_rows(conn: sqlite3.Connection, period: dict,
+                  oid: int | None) -> list[tuple[str, dict]]:
+    """``(currency, row)`` for each owner boundary in the period with a non-zero balance.
+
+    The balance is the sum of the account's transactions posted before the boundary (the
+    ``txn_owner`` rule: a transaction on the boundary date is the new owner's), every one of
+    them whatever its override, per transaction currency. A positive balance moves from the
+    previous period's owner to the new one; a negative one the other way, as a positive amount.
+    """
+    where, params = _where(period, None, column="p.effective_from")
+    sql = ("WITH b AS (SELECT p.account_owner_period_id AS pid, p.account_id, "
+           "p.effective_from, p.owner_id AS new_id, "
+           "(SELECT q.owner_id FROM account_owner_period q WHERE q.account_id = p.account_id "
+           "AND q.effective_from < p.effective_from ORDER BY q.effective_from DESC LIMIT 1) "
+           "AS old_id FROM account_owner_period p"
+           + (" WHERE " + " AND ".join(where) if where else "") + ") "
+           "SELECT b.effective_from, a.name AS account, t.currency, "
+           "SUM(t.amount_minor) AS balance_minor, oo.name AS old_owner, "
+           "no.name AS new_owner FROM b "
+           "JOIN account a ON a.account_id = b.account_id "
+           "JOIN owner oo ON oo.owner_id = b.old_id JOIN owner no ON no.owner_id = b.new_id "
+           "JOIN txn t ON t.account_id = b.account_id AND t.posted_on < b.effective_from "
+           "WHERE b.old_id IS NOT b.new_id")
+    if oid is not None:
+        sql += " AND (b.old_id = ? OR b.new_id = ?)"
+        params += [oid, oid]
+    sql += (" GROUP BY b.pid, t.currency HAVING SUM(t.amount_minor) <> 0 "
+            "ORDER BY b.effective_from, a.name, t.currency")
+    found = []
+    for row in conn.execute(sql, params):
+        balance = row["balance_minor"]
+        old, new = row["old_owner"], row["new_owner"]
+        found.append((row["currency"], {
+            "kind": "carried", "posted_on": row["effective_from"],
+            "from_owner": old if balance > 0 else new, "to_owner": new if balance > 0 else old,
+            "amount_minor": abs(balance), "transfer_link_id": None, "out_txn_id": None,
+            "in_txn_id": None, "account": row["account"],
+        }))
+    return found
 
 
 def owner_ledger(conn: sqlite3.Connection, *, owner: str | None = None,
                  month: str | None = None, from_date: str | None = None,
                  to_date: str | None = None) -> dict:
-    """Money moved between owners through linked transfers (see the module docstring).
+    """Money moved between owners: linked transfers and carried balances (see the module
+    docstring).
 
     Returns ``{"report": "owner_ledger", "period", "owner", "currencies": [{"currency",
-    "pairs": [{"first", "second", "balance_minor", "rows": [{"transfer_link_id",
-    "posted_on", "from_owner", "to_owner", "amount_minor", "out_txn_id", "in_txn_id",
-    "balance_minor"}]}]}], "notes"}``.
+    "pairs": [{"first", "second", "balance_minor", "rows": [{"kind", "posted_on",
+    "from_owner", "to_owner", "amount_minor", "transfer_link_id", "out_txn_id", "in_txn_id",
+    "account", "balance_minor"}]}]}], "notes"}``. ``kind`` is ``"transfer"`` (a linked
+    transfer: ``account`` is None) or ``"carried"`` (``account`` names the account; the link
+    and txn ids are None).
     """
     db.require_migrated(conn)
     period, oid = _filters(conn, month=month, from_date=from_date, to_date=to_date,
@@ -222,19 +271,24 @@ def owner_ledger(conn: sqlite3.Connection, *, owner: str | None = None,
            "JOIN owner ti ON ti.owner_id = wi.owner_id "
            "WHERE " + " AND ".join(where) +
            " ORDER BY o.currency, o.posted_on, l.transfer_link_id")
+    found = [(row["currency"], {
+        "kind": "transfer", "posted_on": row["posted_on"],
+        "from_owner": row["from_owner"], "to_owner": row["to_owner"],
+        "amount_minor": row["amount_minor"], "transfer_link_id": row["transfer_link_id"],
+        "out_txn_id": row["out_txn_id"], "in_txn_id": row["in_txn_id"], "account": None,
+    }) for row in conn.execute(sql, params)]
+    found += _carried_rows(conn, period, oid)
     groups: dict[str, dict[tuple[str, str], list[dict]]] = {}
-    for row in conn.execute(sql, params):
-        pair = tuple(sorted((row["from_owner"], row["to_owner"])))
-        groups.setdefault(row["currency"], {}).setdefault(pair, []).append({
-            "transfer_link_id": row["transfer_link_id"], "posted_on": row["posted_on"],
-            "from_owner": row["from_owner"], "to_owner": row["to_owner"],
-            "amount_minor": row["amount_minor"], "out_txn_id": row["out_txn_id"],
-            "in_txn_id": row["in_txn_id"],
-        })
+    for currency, r in found:
+        pair = tuple(sorted((r["from_owner"], r["to_owner"])))
+        groups.setdefault(currency, {}).setdefault(pair, []).append(r)
     currencies = []
     for currency in sorted(groups):
         pairs = []
         for (first, second), rows in sorted(groups[currency].items()):
+            # by date; on one date the carried balance (start of day) before transfers
+            rows.sort(key=lambda r: (r["posted_on"], r["kind"] != "carried",
+                                     r["transfer_link_id"] or 0, r["account"] or ""))
             balance = 0
             for r in rows:
                 balance += r["amount_minor"] if r["from_owner"] == first else -r["amount_minor"]
@@ -246,9 +300,17 @@ def owner_ledger(conn: sqlite3.Connection, *, owner: str | None = None,
         "report": "owner_ledger", "period": period, "owner": _owner_name(conn, oid),
         "currencies": currencies,
         "notes": [
-            "only linked transfers whose legs have different derived owners are shown",
+            "rows are linked transfers whose legs have different derived owners (kind "
+            "transfer) and carried balances at owner changes (kind carried)",
+            "a carried row is the account balance from the transactions on record before the "
+            "owner-change date, every transaction counted whatever its owner or override, "
+            "moved from the old owner to the new one on that date; a negative balance runs "
+            "from the new owner to the old, and a zero balance gives no row",
+            "a per-transaction owner override moves only that transaction and never changes "
+            "the carried amount",
+            "no opening balance is stored: when an account's history starts after it was "
+            "opened, the carried amount omits that unknown opening balance",
             "a positive balance means the first-named owner of the pair is owed",
             "the running balance starts at 0 at the start of the selected period",
-            _NOTE_CARRIED,
         ],
     }
