@@ -78,8 +78,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   relative-path rule. Optional; it lives outside the repository.
 - `pf paths [--json]` (MCP read tool `paths`) reports where `db`, `inbox_dir`,
   `documents_dir`, `backup_dir`, `playbooks_dir` and `rules_file` resolve to (an absolute
-  path, or null when not configured) and whether each exists. It opens no database, so it works before `pf migrate`, and it never
-  lists the key file.
+  path, or null when not configured) and whether each exists. It opens no database, so it
+  works before `pf migrate`, and it never lists the key file.
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
