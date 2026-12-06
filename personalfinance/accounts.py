@@ -243,7 +243,11 @@ def owner_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
 def unset_owner_change(conn: sqlite3.Connection, *, account: str, effective_from: str) -> dict:
     """Remove the owner change recorded on ``effective_from``; returns the account.
 
-    The initial period cannot be removed (change its owner with ``set_account_owner``).
+    The initial period cannot be removed (change its owner with ``set_account_owner``). When
+    the periods before and after the removed one name the same owner, the later boundary is
+    removed too in the same transaction, so no two adjacent periods name the same owner (the
+    rule ``set_account_owner`` enforces). The result adds ``removed`` (the requested date) and
+    ``merged_boundary`` (the date of the later boundary removed with it, or None).
     """
     db.require_migrated(conn)
     aid = _account_id(conn, account)
@@ -251,14 +255,29 @@ def unset_owner_change(conn: sqlite3.Connection, *, account: str, effective_from
     if effective_from == BEGINNING:
         raise ValueError("the initial owner period cannot be removed - use "
                          "`pf account set-owner` to change it")
+    merged_boundary = None
     with conn:
         cur = conn.execute(
             "DELETE FROM account_owner_period WHERE account_id = ? AND effective_from = ?",
             (aid, effective_from))
-    if cur.rowcount == 0:
-        raise ValueError(f"no owner change on {effective_from} for this account - see "
-                         "`pf account owner-history`")
-    return get_account(conn, aid)
+        if cur.rowcount == 0:
+            raise ValueError(f"no owner change on {effective_from} for this account - see "
+                             "`pf account owner-history`")
+        # Read the neighbours after the DELETE, inside the write transaction.
+        previous = _period_owner(conn, aid, "effective_from < ?", effective_from, "DESC")
+        following = conn.execute(
+            "SELECT owner_id, effective_from FROM account_owner_period WHERE account_id = ? "
+            "AND effective_from > ? ORDER BY effective_from LIMIT 1",
+            (aid, effective_from)).fetchone()
+        if following is not None and following["owner_id"] == previous:
+            merged_boundary = following["effective_from"]
+            conn.execute(
+                "DELETE FROM account_owner_period WHERE account_id = ? AND effective_from = ?",
+                (aid, merged_boundary))
+    result = get_account(conn, aid)
+    result["removed"] = effective_from
+    result["merged_boundary"] = merged_boundary
+    return result
 
 
 def add_account(
