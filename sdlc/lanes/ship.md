@@ -55,7 +55,7 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
     push time where the code host shows it — on GitHub that is the PR timeline, so only once a
     PR exists — since a commit date can predate its push; commit date otherwise); none →
     proceed, and say "reports predate SHA recording; checked by date" in the proof block.
-  - The no-branch fallback has no feat branch to check — skip this gate and say so.
+  - The no-branch fallback runs this gate on the host branch verify cut, like any issue branch.
 - **Merge `origin/<DEFAULT_BRANCH>` unconditionally** — ship is the exception to the staleness rule's
   overlap check, because the PR must be mergeable. Docs-only conflicts you may resolve yourself; any
   code conflict is a **BOUNCE → build** naming the conflicting paths.
@@ -75,11 +75,14 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
   audited one outside the docs skips the run.
 
 > **No-branch fallback** (item built outside the pipeline, already merged to `<DEFAULT_BRANCH>`): ship
-> cuts a **fresh branch off `<DEFAULT_BRANCH>`** carrying only the still-missing artifacts — the docs
-> fan-out plus any test the earlier stages left uncommitted (verify flags these). The PR is then
-> docs/tests-only (the code is already merged) but still `Closes #<issue>` on merge. Say so explicitly
-> in the PR body so a reviewer isn't thrown by the absent implementation diff, and link the introducing
-> commit verify/audit named.
+> cuts no branch. It works on the **host branch** verify cut (`test/<issue>-<slug>`, carrying an
+> empty marker commit and any test verify added) like any issue branch, and adds the docs fan-out
+> there. The PR is then docs/tests-only (the code is already merged) but still `Closes #<issue>` on
+> merge. Say so explicitly in the PR body so a reviewer isn't thrown by the absent implementation
+> diff, and link the introducing commits verify and audit named. When nothing shippable remains
+> after the fan-out — `git diff --name-only origin/<DEFAULT_BRANCH>...HEAD` is empty, only the
+> marker commit — open no PR and **PARK** with the evidence (the introducing commits, the verify
+> and audit report links) so a human can close the issue and delete the host branch.
 
 - **Docs fan-out — by necessity, not ritual** (a sink fires only when the change earns it). Route to
   `<DOCS_SINKS>` — the project's documentation targets — using this discipline (when
@@ -154,6 +157,9 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
 One-line result (a return value to the dispatcher, **not** a shell command — no redirects,
 no `→` in a shell; EMIT only via `sdlc emit`, per the core loop):
 `SHIP: <#issue> → ADVANCE(PR open)|BOUNCE(build)|PARK — <reason>`.
+When this pass pushed the branch, set `head` in the JSON result block to the PR head SHA after
+the docs commit and push (`git rev-parse HEAD` after the push); the dispatcher checks it against
+the remote.
 
 ---
 

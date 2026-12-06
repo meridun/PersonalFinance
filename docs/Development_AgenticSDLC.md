@@ -2,16 +2,22 @@
 
 This is the *why* behind the prompts. Read it once; the prompts are self-contained after that.
 
-> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`f1410c2`**
-> (2026-12-03; no release tag yet). To re-sync, read model-repo's `CHANGELOG.md` Porting notes
-> since the pin, then diff its `sdlc/`, `test/sdlc.test.mjs`, `.github/agents/sdlc-worker.agent.md`,
+> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`094f40d`**
+> (2026-12-06; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
+> re-sync, read model-repo's `CHANGELOG.md` Porting notes since the pin, then diff its `sdlc/`,
+> `test/sdlc.test.mjs`, `test/fixtures/`, `.github/agents/sdlc-worker.agent.md`,
 > `docs/Development_AgenticSDLC.md` and `docs/Development_Sdlc*.md` against the same paths here
 > per [pf-upstream-sync](../.github/skills/pf-upstream-sync/SKILL.md), then bump this pin and
-> `SPEC_VERSION` in `sdlc/PROFILE.md`. Local adaptations to preserve: the `pf-` skill/agent
-> prefix; CI in `.github/workflows/ci.yml` adds a `pytest` job; the `ado-feature` / `ado-pbi`
+> `SPEC_VERSION` in `.sdlc/PROFILE.md`. Local adaptations to preserve: the `pf-` skill/agent
+> prefix; the filled profile at `.sdlc/PROFILE.md` (`sdlc/PROFILE.md` is upstream's blank
+> template); CI in `.github/workflows/ci.yml` adds a `pytest` job; the `ado-feature` / `ado-pbi`
 > bindings and their profile examples and the `sdlc/tools/` lint ratchet **declined** (declared
-> in `sdlc/PROFILE.md` § Known deviations). Seeded originally from
-> [meridun/agentic-sdlc](https://github.com/meridun/agentic-sdlc) `34b769e` (2026-09-05, retired).
+> in `.sdlc/PROFILE.md` § Known deviations), with the links to them pointed at model-repo; two
+> fixes in `sdlc.mjs` ahead of upstream (the `worktree-sweep` live-claim and unreadable-issue
+> guards, model-repo#113; the install-stamp directory, model-repo#102), to drop once upstream
+> lands them. Seeded
+> originally from [meridun/agentic-sdlc](https://github.com/meridun/agentic-sdlc) `34b769e`
+> (2026-09-05, retired).
 
 > **Port record:** prompt refinements, bounce summary, and helper tests ported from
 > [meridun/IsekaiOnline](https://github.com/meridun/IsekaiOnline) **78492873f** (2026-09-07).
@@ -152,7 +158,13 @@ visually collides with a maturity or readiness axis rendered with icons.
 - `sdlc:hold` — human keep-off. No worker touches it.
 - `sdlc:vouched` — a human's go-ahead for an issue whose author is not trusted (the repo may be
   public). Without it such an issue is never eligible, claimed or enrolled; it vouches for the
-  issue, never for its comments.
+  issue, never for its comments. Until then the issue waits visibly: `sdlc digest` lists it as
+  `awaiting approval`, and, when it has no stage label, no `sdlc:wip` and no `sdlc:shipped`,
+  `sdlc trust-park` (each `cycle-prep`) adds `sdlc:needs-human` and one fixed comment (a staged,
+  locked or shipped one is only held back by the lane gate). A human approves with `sdlc vouch
+  <n>`, run in their own terminal, which adds the label and lifts that park in one edit; its
+  refusal without a terminal guards against accidental automated use, beside the rule that
+  automation never vouches.
 - `sdlc:shipped` — shipped, awaiting merge. Ship's terminal ADVANCE sets it as it removes
   `stage:ship`, so the integrity check does not re-enrol the stage-less issue at intake while its
   PR waits. A human removes it if the PR is closed unmerged or needs rework.
@@ -274,14 +286,20 @@ docs branch. The implementation branch is cut afterward, so it already contains 
 Design-exempt items (no design artifacts) simply get their first branch at build. Intake never
 branches because it never commits.
 
-**Items built _outside_ the pipeline have no branch — workers fall back to `<DEFAULT_BRANCH>`.**
+**Items built _outside_ the pipeline have no branch — verify cuts a host branch.**
 Work that was implemented and merged by hand before the pipeline ever saw it enters at intake and
 routes to the earliest lane whose artifact is genuinely missing (floor `stage:verify`), but there
 is no feature branch for the downstream workers to check out. Each carries a **no-branch
-fallback**: verify validates against `<DEFAULT_BRANCH>` and names the introducing commit; audit
-reconstructs the isolated change diff from that commit, scoped to the issue's files; ship cuts a
-fresh branch carrying only the still-missing artifacts (docs fan-out plus any test the earlier
-stages left uncommitted) for a docs/tests-only `Closes #<issue>` PR.
+fallback**, and every reader of the issue branch (`emit`, `post-check`) takes the one remote
+`<type>/<issue#>-<slug>` branch, so verify cuts a **host branch** `test/<issue#>-<slug>` off
+`<DEFAULT_BRANCH>`, makes an empty marker commit (so maintenance does not prune it as merged) and
+pushes it. Verify validates there and names the introducing commits; any test it writes is
+committed to the host branch; audit reviews the introducing commits plus the host branch's diff and
+passes the host head as the audited SHA; ship works on the same branch, with no fresh cut, for a
+docs/tests-only `Closes #<issue>` PR. When nothing shippable remains after the docs fan-out, ship
+opens no PR and PARKs with the evidence so a human can close the issue. A pre-existing branch off
+the `<type>/<issue#>-<slug>` pattern is not adopted as-is: build cuts a conforming branch at its
+tip and continues there.
 
 ## Why the issue thread is the only state
 
@@ -364,7 +382,18 @@ rewrite, and a cron job can be debugged by pasting the same file into a session.
   block is a recorded contract violation with prose fallback. Optional budget caps
   (`PASS_TOKEN_CAP`, `PASS_DURATION_CAP_MIN`, `CYCLE_TOKEN_CAP`) bound the spend: a pass over
   its token cap (judged when it ends) or stopped past its duration cap (when the dispatcher next
-  checks) parks the issue it held, and a cycle at its token cap spawns no more workers.
+  checks) parks the issue it held, and a cycle at its token cap spawns no more workers. An
+  optional `TELEMETRY_ENV` records where the dispatcher's launch environment exports Claude Code
+  cost and tool-error telemetry; the digest's telemetry line ties that series to cycles and lanes
+  ([adoption § 8a](Development_SdlcAdoption.md#8a-dispatch-telemetry-optional)). After each
+  worker returns, step 4 also runs five post-pass checks keyed off the trusted thread (main
+  checkout unchanged, claim before outcome, reported head is the remote head, intake sections
+  present, ship evidence at the audited SHA) and parks the issue on a failure, unless another
+  run has since recorded a newer outcome on it; a held
+  security-sensitive finding goes to a private local file, never the tracker or the digest. The
+  prompt head gathers the dispatcher's prohibitions in one "The dispatcher never" list, and a
+  cycle runs as if unattended: it never asks or waits, and it records a command the harness
+  refused on a digest `refused:` line instead of routing around it.
 - **Focused.** [`sdlc/focus.md`](../sdlc/focus.md) runs one ordinary dispatch cycle (same
   maintenance, locks, integrity check, model routing, self-heal, digest) with lane eligibility
   filtered to one issue via `cycle-prep --issue <N>`. Because the dispatcher re-runs a lane
@@ -376,9 +405,9 @@ rewrite, and a cron job can be debugged by pasting the same file into a session.
 - **Attended.** [`sdlc/attended.md`](../sdlc/attended.md) is the operating procedure for a
   human-present session in which an agent acts as the dispatcher, one request per fresh session:
   what stays with the human, the session-start check, a maintenance cycle, running one issue with
-  `focus.md`, the checks after each worker, the queued gate, answering a PARK, the digest, and
-  building a held issue by hand. `dispatch.md` and `focus.md` stay binding; it adds no lane
-  behavior.
+  `focus.md`, the queued gate, answering a PARK, the digest, and building a held issue by hand;
+  the checks after each worker now live in `dispatch.md`. `dispatch.md` and `focus.md` stay binding; it adds no lane
+  behavior, and it points at `dispatch.md`'s "The dispatcher never" list rather than restating it.
 - **Manual.** Paste a lane prompt into a session; it does one item, minting its own run-id for the
   claim comment. Claims deconflict per issue, so manual and scheduled runs coexist — which makes
   manual the right mode for exercising an unproven tail before trusting it to the clock.
@@ -390,7 +419,8 @@ once. The dispatcher counts labels in the snapshot it already holds — no new q
 zero-stage issue to `stage:intake` (re-entering at the front for re-routing; only a trusted or
 vouched issue not on `sdlc:hold` and not `sdlc:shipped`, which `sdlc stage-repair` re-checks
 before writing) or parks a multi-stage one, leaving its labels untouched because a snapshot
-can't adjudicate the right stage.
+can't adjudicate the right stage. A zero-stage issue on the trust park (`sdlc:needs-human` on an
+untrusted, unvouched issue) is waiting for a vouch, not a fault.
 The CLI never creates either state; labels edited by hand or by outside tooling still can, so the
 runtime check stays.
 
@@ -420,8 +450,9 @@ or unknown lane labels routes to a human instead of being interpreted.
   the CLI computes the next eligible issue, claims it atomically, retries the next one on a lost
   race, and exits `idle` on an empty lane.
 - **`cycle-prep` — one delimited report per cycle.** The pre-dispatch sequence
-  (mint → maint-lock → lanes → gate --reap → deps → sweep → git-maint → node-modules →
-  worktree-sweep → conflict-scan → maint-release) is fixed and zero-judgment, so it collapses into one command
+  (mint → maint-lock → lanes → gate --reap → trust-park → deps-migrate → deps → sweep → git-maint →
+  node-modules → worktree-sweep → conflict-scan → maint-release) is fixed and zero-judgment, so it
+  collapses into one command
   emitting one machine-readable report; the dispatcher then spends its round-trips on the only
   real decision, which workers to spawn. It is a **composer, not a reimplementation** — each
   section literally invokes the standalone subcommand, so their invariants and tests carry over
@@ -429,8 +460,8 @@ or unknown lane labels routes to a human instead of being interpreted.
   holds the maintenance lock and releases it in a `finally`; a lock held elsewhere is *reported and
   skipped*, never a cycle failure. It cannot run from inside a worktree (the lock is a directory
   under a real `.git`), which is why the dispatcher only ever runs it in the main checkout.
-  Without `--apply` it is a preview: every maintenance section (`git-maint`, `node-modules`,
-  `worktree-sweep`, `conflict-scan`, `deps`) reports what it would change and changes nothing
+  Without `--apply` it is a preview: every maintenance section (`trust-park`, `git-maint`,
+  `node-modules`, `worktree-sweep`, `conflict-scan`, `deps`) reports what it would change and changes nothing
   locally. Three things still happen: the lock is taken and released, `git-maint` runs
   `fetch origin --prune` (remote-tracking refs only), and the gate still reaps stale locks.
   `--issue <N>` (and `lanes --issue <N>`) is the focused-dispatch filter: depths, ineligible

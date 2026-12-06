@@ -16,15 +16,19 @@
  *   sdlc claim   --next <lane> <run-id>     CLI picks the next eligible issue for the lane + claims it
  *   sdlc emit    <issue> <run-id> <outcome>  post the machine-parseable outcome comment
  *                                     (`sdlc:emit <run-id> <OUTCOME>`) + do the label math in one
- *                                     shot — the completion signal `claim --verify` keys off
+ *                                     shot — the completion signal `claim --verify` keys off;
+ *                                     audit's ADVANCE needs --audited-sha <sha> (the reviewed head)
  *   sdlc advance <issue> <to-stage>   validate transition, swap stage label, drop sdlc:wip
  *   sdlc context <issue>              branch + status + issue labels/state + open PRs for branch
  *   sdlc thread  <issue>              issue text + comments, each with its author's trust;
  *                                     text by untrusted authors withheld (#17)
- *   sdlc worktree <issue> [<branch>]  add the issue's git worktree at ../<repo>-wt/<issue>
+ *   sdlc worktree <issue> <branch>    add the issue's git worktree at ../<repo>-wt/<issue> on
+ *                                     <branch> = <type>/<issue>-<slug> (required; else refused, #83)
  *                                     (junctions its node_modules to the main checkout's install)
  *   sdlc comment <issue> <file>       post a body-file comment (plumbing only)
  *   sdlc dup-check "<keywords>"       rank open-issue dup candidates (exit 2 if any); judgment stays with the caller
+ *   sdlc discover <issue> <run-id> <file> [--apply]  file out-of-scope findings as held stage:intake issues
+ *                                     linked to the origin (claim owner only; capped; dry run unless --apply) (#19)
  *
  * Commands (dispatcher-side; each a pure function of gh/git/fs state):
  *   sdlc gate     [--reap]            per-issue wip-lock ages from timeline events → LIVE/REAP/CLEAR;
@@ -42,24 +46,41 @@
  *   sdlc stage-repair <issue>         Step 0b: add stage:intake to a zero-stage issue,
  *                                     verify-before-write; refuses an untrusted unvouched
  *                                     issue or one on sdlc:hold or sdlc:shipped
- *   sdlc heal     [<lane>] [<issue>]  post-worker self-heal: did the worker clear its lock? (lane-only = auto-discover)
+ *   sdlc trust-park [--apply]         park open zero-stage, unlocked, unshipped issues by untrusted,
+ *                                     unvouched authors: add sdlc:needs-human + one fixed comment naming `sdlc vouch`;
+ *                                     verify-before-write; unavailable associations park nothing (#88)
+ *   sdlc heal    [<lane>] [<issue>]  post-worker self-heal: did the worker clear its lock? (lane-only = auto-discover)
  *                                     (each STALLED line ends `owner <run-id>` or `owner unknown`)
- *   sdlc git-maint [--apply]          fetch --prune (always), ff default branch, prune ancestry/squash-merged
+ *   sdlc post-check --capture <run-id>  snapshot the main checkout's status before a worker spawns
+ *   sdlc post-check --idle <run-id>     an IDLE result: compare the main checkout, delete the capture
+ *   sdlc post-check <lane> <issue> <run-id> [--head <sha>] [--audited-sha <sha>] [--doc-path <p>]... [--apply]
+ *                                     the five post-pass checks on a worker's result (#89); --apply
+ *                                     parks on a fail, verify-before-write, and deletes the capture
+ *   sdlc held-finding <issue> <run-id> [--file <path>]
+ *                                     private sink: --file (else stdin) → .git/sdlc-held/<file>; prints the path only
+ *   sdlc git-maint [--apply]         fetch --prune (always), ff default branch, prune ancestry/squash-merged
  *                                     branches, PR state (dry run unless --apply)
  *   sdlc node-modules [--apply]       sync the main checkout's shared node_modules to package-lock.json
  *                                     (drift-gated by a lockfile hash stamp; never inside a worktree, never npm ci)
- *   sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/PR-merged or issue closed (never a live sdlc:wip claim)
+ *   sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/merged or issue closed
  *   sdlc conflict-scan [--apply]      comment + bounce-to-build issues whose open PR conflicts with the default branch
  *   sdlc deps     [--apply]           readiness labels (blocked/ready) DERIVED from native dependency edges, + lint;
  *                                     `--migrate` proposes edges from prose `Depends on #n` lines (dry run unless --apply)
  *   sdlc sweep    [--state <file>]    read-only close-sweep work-list for intake step 0:
  *                                     closed issues → open issues they were blocking (native edges); `sweep: clear`
  *                                     if none; writes nothing — `sweep --ack` (run after processing) marks closes swept
- *   sdlc cycle-prep [--apply] [--issue <N>]  the whole pre-dispatch sequence (mint→maint-lock→lanes→gate --reap→deps-migrate→deps→
+ *   sdlc cycle-prep [--apply] [--issue <N>]  the whole pre-dispatch sequence (mint→maint-lock→lanes→gate --reap→trust-park→deps-migrate→deps→
  *                                     sweep→git-maint→node-modules→worktree-sweep→conflict-scan→maint-release) in one
  *                                     delimited, machine-readable report; --issue focuses the cycle: only the
  *                                     lanes section's eligibility is filtered to <N>, every other section stays global
- *   sdlc digest   [--state <file>]    queue depths, parked/hold lists, arrivals-diff vs last cycle
+ *   sdlc digest   [--state <file>]    queue depths, parked/hold lists, awaiting approval (untrusted,
+ *                                     unvouched), arrivals-diff vs last cycle
+ *
+ * Commands (human-only):
+ *   sdlc vouch    <issue>             approve an issue by an untrusted author: add sdlc:vouched and,
+ *                                     for the zero-stage trust park, drop sdlc:needs-human in the same
+ *                                     edit; refused unless stdin is a terminal, a guard against accidental
+ *                                     automated use beside the rule that automation never vouches (#88)
  *
  * The stage graph (forward pipeline edges + the documented bounces):
  *   intake → design → queued → build → verify → audit → ship
@@ -85,6 +106,7 @@ import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import tty from 'tty';
 import { fileURLToPath } from 'url';
 
 // --- Adapt to your repo -------------------------------------------------------
@@ -393,8 +415,172 @@ export function formatAuthorTrust(login, association) {
   return `${who} (${assoc}, ${isTrustedAssociation(association) ? 'trusted' : 'untrusted'})`;
 }
 
+// --- Trust park and vouch (#88) ----------------------------------------------------
+
+/**
+ * True only for a POSITIVELY untrusted association: a non-empty string outside
+ * `TRUSTED_ASSOCIATIONS`. A missing, null or empty value is unknown, not
+ * untrusted — it never drives a write (the read gate still treats it as
+ * untrusted via `isIssueTrusted`). Pure.
+ */
+export function isUntrustedAssociation(association) {
+  return typeof association === 'string' && association !== ''
+    && !TRUSTED_ASSOCIATIONS.includes(association);
+}
+
+/** The fixed opening of the trust-park comment; the dedup key. */
+export const TRUST_PARK_COMMENT_PREFIX =
+  'sdlc-dispatch: this issue was not filed by a trusted author of this repository, so the '
+  + 'pipeline will not work it until an authorized user approves it';
+
+/**
+ * The trust-park comment: one fixed line that quotes nothing from the issue.
+ * `<issue>` is the only substitution (`trustParkComment`). It is not a
+ * human-review boundary (`DISPATCH_PARK`) and settles nothing.
+ */
+export const TRUST_PARK_COMMENT =
+  `${TRUST_PARK_COMMENT_PREFIX} (gh-issue: \`sdlc vouch <issue>\`, run by a human).`;
+
+/** `TRUST_PARK_COMMENT` for one issue; refuses anything but a canonical number. Pure. */
+export function trustParkComment(issue) {
+  const n = typeof issue === 'number' ? String(issue) : issue;
+  if (typeof n !== 'string' || !/^[1-9]\d*$/.test(n)) {
+    throw new SdlcError(`trust-park: expected a canonical issue number, got "${oneLine(issue)}"`);
+  }
+  return TRUST_PARK_COMMENT.replace('<issue>', n);
+}
+
+/**
+ * True when a TRUSTED comment already starts with the trust-park prefix, so a
+ * re-park adds the label only. A copy by an untrusted author never counts. Pure.
+ */
+export function hasTrustParkComment(comments) {
+  return (Array.isArray(comments) ? comments : []).some(
+    (c) => isTrustedComment(c) && String(c?.body ?? '').startsWith(TRUST_PARK_COMMENT_PREFIX),
+  );
+}
+
+const labelNamesOf = (labels) =>
+  (Array.isArray(labels) ? labels : [])
+    .map((l) => (typeof l === 'string' ? l : l?.name))
+    .filter((n) => typeof n === 'string');
+
+/**
+ * The trust-park work-list from one open-issue snapshot (`[{ number, labels,
+ * authorAssociation, pullRequest?|isPullRequest? }]`). A candidate is an issue
+ * (never a pull request) whose author is positively untrusted
+ * (`isUntrustedAssociation`), that has no `stage:*` label and none of
+ * `sdlc:wip`, `sdlc:shipped`, `sdlc:vouched`, `sdlc:hold`, `sdlc:needs-human` —
+ * so the trust park is exactly the state `vouch` removes. A staged, locked or
+ * shipped untrusted issue stays ineligible through the lane gate instead. With
+ * `available: false` (the association query failed) nothing is planned.
+ * `skipped` counts every other issue once, in the order pullRequest › trusted ›
+ * unknown › vouched › hold › needs-human › wip › shipped › staged. Pure.
+ */
+export function planTrustPark(issues, { available = true } = {}) {
+  const skipped = {
+    pullRequest: 0, unknown: 0, trusted: 0, vouched: 0, hold: 0, 'needs-human': 0,
+    wip: 0, shipped: 0, staged: 0,
+  };
+  if (!available) return { available: false, candidates: [], skipped };
+  const candidates = [];
+  for (const i of issues ?? []) {
+    const labels = labelNamesOf(i?.labels);
+    const a = i?.authorAssociation;
+    if (i?.pullRequest === true || i?.isPullRequest === true) skipped.pullRequest += 1;
+    else if (isTrustedAssociation(a)) skipped.trusted += 1;
+    else if (!isUntrustedAssociation(a)) skipped.unknown += 1;
+    else if (labels.includes(VOUCHED_LABEL)) skipped.vouched += 1;
+    else if (labels.includes('sdlc:hold')) skipped.hold += 1;
+    else if (labels.includes('sdlc:needs-human')) skipped['needs-human'] += 1;
+    else if (labels.includes(WIP_LABEL)) skipped.wip += 1;
+    else if (labels.includes(SHIPPED_LABEL)) skipped.shipped += 1;
+    else if (stagesOf(labels).length > 0) skipped.staged += 1;
+    else candidates.push(Number(i.number));
+  }
+  candidates.sort((x, y) => x - y);
+  return { available: true, candidates, skipped };
+}
+
+/**
+ * Verify-before-write for one trust park, from the issue as re-read
+ * immediately before the write: `{ write, comment, reason }`. Writes nothing
+ * for a pull request, a closed issue, an author now trusted or of unknown
+ * association, or an issue now `sdlc:vouched`, `sdlc:hold`,
+ * `sdlc:needs-human`, `sdlc:wip` or `sdlc:shipped`, or now carrying a `stage:*`
+ * label.
+ * `comment` is false when a trusted copy of the comment is already on the
+ * issue (`alreadyCommented`). Pure.
+ */
+export function planTrustParkWrite({ state, isPullRequest, labels, authorAssociation, alreadyCommented } = {}) {
+  const skip = (reason) => ({ write: false, comment: false, reason });
+  const names = labelNamesOf(labels);
+  if (isPullRequest === true) return skip('is a pull request');
+  if (String(state ?? '').toUpperCase() !== 'OPEN') return skip('issue is not open');
+  if (isTrustedAssociation(authorAssociation)) return skip('author is trusted');
+  if (!isUntrustedAssociation(authorAssociation)) return skip('author association unknown');
+  if (names.includes(VOUCHED_LABEL)) return skip(`now ${VOUCHED_LABEL}`);
+  if (names.includes('sdlc:hold')) return skip('now on sdlc:hold');
+  if (names.includes('sdlc:needs-human')) return skip('already sdlc:needs-human');
+  if (names.includes(WIP_LABEL)) return skip(`now ${WIP_LABEL}`);
+  if (names.includes(SHIPPED_LABEL)) return skip(`now ${SHIPPED_LABEL}`);
+  if (stagesOf(names).length > 0) return skip('now has a stage label');
+  return { write: true, comment: alreadyCommented !== true, reason: null };
+}
+
+/**
+ * What `sdlc vouch` does to an issue as read live: `{ action, reason,
+ * removePark, parkLeft }`, `action` one of `refuse` (a pull request or a
+ * closed issue; `reason` says which), `noop` (`reason` `trusted`: the author
+ * is trusted; or `vouched`: already vouched with nothing to remove) or `edit`
+ * (add `sdlc:vouched`). `removePark` is true for the trust park: `sdlc:needs-human`
+ * on an issue with zero stage labels that is not `sdlc:shipped` (that is the
+ * ship-check park). `parkLeft` is true when `sdlc:needs-human` stays because
+ * it may be for another reason. An unknown association counts as untrusted:
+ * vouching is a human's explicit decision. Pure.
+ */
+export function planVouch({ state, isPullRequest, labels, authorAssociation } = {}) {
+  const names = labelNamesOf(labels);
+  if (isPullRequest === true) {
+    return { action: 'refuse', reason: 'pull request', removePark: false, parkLeft: false };
+  }
+  if (String(state ?? '').toUpperCase() !== 'OPEN') {
+    return { action: 'refuse', reason: 'not open', removePark: false, parkLeft: false };
+  }
+  if (isTrustedAssociation(authorAssociation)) {
+    return { action: 'noop', reason: 'trusted', removePark: false, parkLeft: false };
+  }
+  const parked = names.includes('sdlc:needs-human');
+  const removePark = parked && stagesOf(names).length === 0 && !names.includes(SHIPPED_LABEL);
+  const parkLeft = parked && !removePark;
+  if (names.includes(VOUCHED_LABEL) && !removePark) {
+    return { action: 'noop', reason: 'vouched', removePark: false, parkLeft };
+  }
+  return { action: 'edit', reason: null, removePark, parkLeft };
+}
+
 /** The wip-lock reap threshold: two full hourly cycles. */
 export const WIP_STALE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Progress-stall thresholds (#26), read by `detectProgressStalls`. Adapt like
+ * `DEFAULT_BRANCH`. They add to the lock-age reaper above, never replace it.
+ *   NO_PROGRESS_CONTINUE_LIMIT  CONTINUE passes in a row that left the branch
+ *                               head where the previous CONTINUE left it (2 =
+ *                               three CONTINUEs on one head)
+ *   REPEATED_CLASS_LIMIT        newest classed outcomes carrying one failure
+ *                               class (3, so the README bounce cap, which
+ *                               parks on the third same-pair bounce, stays
+ *                               authoritative within a stage pair)
+ *   PING_PONG_CYCLES            full A/B cycles of ADVANCE/BOUNCE targets
+ *                               alternating between exactly two stages
+ */
+export const NO_PROGRESS_CONTINUE_LIMIT = 2;
+export const REPEATED_CLASS_LIMIT = 3;
+export const PING_PONG_CYCLES = 3;
+/** A failure class: a kebab-case category name, at most 40 characters. */
+export const FAILURE_CLASS_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const FAILURE_CLASS_MAX = 40;
 
 /** Priority ordering for CLAIM: lower rank sorts first. Unlabeled sorts last. */
 export const PRIORITY_RANK = {
@@ -607,6 +793,227 @@ export function planEmit(labelNames, outcome, toStage) {
   return { removeLabels: wipRemove, addLabels: [], close: true };
 }
 
+/** The literal prefix of the canonical clarification marker (sdlc/README.md, #29). */
+export const CLARIFICATION_PREFIX = '[NEEDS CLARIFICATION:';
+
+/**
+ * The body sections whose open clarification markers block an ADVANCE, per
+ * lane (#29 gate, enforced by `emit` since #46). Every other lane is
+ * grandfathered and never checked.
+ */
+export const MARKER_GATED_SECTIONS = Object.freeze({
+  intake: Object.freeze(['Requirements', 'Acceptance criteria']),
+  design: Object.freeze(['Requirements', 'Acceptance criteria', 'Implementation plan']),
+});
+
+/**
+ * Blank out fenced code blocks (#46), keeping the line count so later headings
+ * stay in place. Pure. A fence opens on a line with ≤3 spaces of indent and 3+
+ * backticks or tildes (a backtick fence's info string may hold no backtick),
+ * and closes on a line with ≤3 spaces of indent, a run of the same character
+ * at least as long, and nothing else but whitespace. An unclosed fence runs to
+ * the end. Fence lines are blanked too. A fence indented 4+ spaces is not
+ * recognised: it reads as prose, erring toward a refusal.
+ */
+export function stripFencedBlocks(text) {
+  const lines = String(text ?? '').split('\n');
+  let fence = null; // { ch, len } while inside a block
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+      lines[i] = '';
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { ch: open[1][0], len: open[1].length };
+      lines[i] = '';
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Remove inline code spans (#46), delimiters included, within each paragraph
+ * (a maximal run of non-blank lines — a span never crosses a block boundary).
+ * Pure. A run of N backticks closes only at the next run of exactly N; a run
+ * with no such closer is literal text and hides nothing. Backslash escapes are
+ * not modelled.
+ */
+export function stripCodeSpans(text) {
+  const stripParagraph = (p) => {
+    let out = '';
+    let i = 0;
+    while (i < p.length) {
+      if (p[i] !== '`') {
+        out += p[i++];
+        continue;
+      }
+      let j = i;
+      while (p[j] === '`') j++;
+      const n = j - i;
+      // Find the next run of exactly n backticks.
+      let k = j;
+      let closeEnd = -1;
+      while (k < p.length) {
+        if (p[k] !== '`') {
+          k++;
+          continue;
+        }
+        let m = k;
+        while (p[m] === '`') m++;
+        if (m - k === n) {
+          closeEnd = m;
+          break;
+        }
+        k = m;
+      }
+      if (closeEnd < 0) {
+        out += p.slice(i, j); // unmatched run: literal
+        i = j;
+      } else {
+        i = closeEnd;
+      }
+    }
+    return out;
+  };
+  const lines = String(text ?? '').split('\n');
+  const out = [];
+  let para = [];
+  const flush = () => {
+    if (para.length) out.push(...stripParagraph(para.join('\n')).split('\n'));
+    para = [];
+  };
+  for (const line of lines) {
+    if (/^\s*$/.test(line)) {
+      flush();
+      out.push(line);
+    } else {
+      para.push(line);
+    }
+  }
+  flush();
+  return out.join('\n');
+}
+
+/**
+ * Normalise heading text for comparison (#77): every run of spaces or tabs
+ * becomes one space, both ends are trimmed, and the result is lower-cased.
+ * Pure.
+ */
+export function normaliseHeadingText(text) {
+  return String(text ?? '').replace(/[ \t]+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * The heading text of an ATX level-2 heading (#77), or `null` when the line is
+ * not one. Pure. Expects a line with trailing whitespace already trimmed. The
+ * line must start with ≤3 spaces of indent, `##`, then at least one space or
+ * tab (`##` alone, `##x` and `###` are not level-2 headings). An optional
+ * closing sequence — a run of `#` that is the whole text or is preceded by a
+ * space or tab — is dropped. Uses string scans, not a backtracking regex, so a
+ * long line stays linear time (#78).
+ */
+export function atxLevel2Text(line) {
+  const s = String(line ?? '');
+  let i = 0;
+  while (i < 3 && s[i] === ' ') i++;
+  if (s[i] !== '#' || s[i + 1] !== '#' || (s[i + 2] !== ' ' && s[i + 2] !== '\t')) return null;
+  let text = s.slice(i + 3);
+  let end = text.length;
+  while (end > 0 && text[end - 1] === '#') end--;
+  if (end === 0) return '';
+  if (end < text.length && (text[end - 1] === ' ' || text[end - 1] === '\t')) {
+    text = text.slice(0, end).trimEnd();
+  }
+  return text;
+}
+
+/**
+ * The underline character of a setext heading underline (#77): `'-'` for a
+ * line of `-` only, `'='` for a line of `=` only (≤3 spaces of indent, no
+ * internal spaces), else `null`. Pure. Expects trailing whitespace trimmed.
+ */
+export function setextUnderline(line) {
+  const m = /^ {0,3}(-+|=+)$/.exec(String(line ?? ''));
+  return m ? m[1][0] : null;
+}
+
+/**
+ * Find open clarification markers in the named `## <name>` sections of an
+ * issue body — the #29 gate that `emit` enforces for intake and design
+ * ADVANCEs (#46). Pure.
+ *
+ * Fenced blocks are stripped over the whole body first (so a heading inside a
+ * fence is not a heading); then each named section — from its heading to the
+ * next ATX `#` or `##` heading — has its inline code spans stripped per
+ * paragraph, and the literal `CLARIFICATION_PREFIX` is counted in what remains.
+ * A repeated heading is scanned each time and summed. Text above the first
+ * heading (the author text) and unnamed sections are never scanned. Indented
+ * code blocks and backslash escapes are not modelled: both read as prose,
+ * erring toward a refusal (owner's spec comment on #46).
+ *
+ * Heading match (#77): heading text is compared after `normaliseHeadingText`
+ * (case-insensitive, runs of spaces/tabs collapsed, ends trimmed). An ATX
+ * level-2 heading (`atxLevel2Text`: ≤3 spaces indent, `##`, a space or tab,
+ * an optional closing `#` run) opens a named section. A setext `---` underline
+ * opens one when the single line above it is non-blank and normalises to a
+ * named section; the text is that one line, so the last line of a longer
+ * paragraph can open a section. Setext headings only open sections, never end
+ * them: a setext heading for any other name, any `===` underline and a `---`
+ * thematic break leave the current section running. So a marker under an
+ * unrelated setext heading after a named section is counted — a false refusal,
+ * never a bypass (owner's decision on #77).
+ *
+ * Returns `[{section, count}]` for sections with count > 0, in `sectionNames`
+ * order; `[]` for an empty or missing body.
+ */
+export function findOpenMarkers(body, sectionNames) {
+  if (!body) return [];
+  const lines = stripFencedBlocks(String(body).replace(/\r\n?/g, '\n')).split('\n');
+  const names = [...(sectionNames ?? [])];
+  const texts = new Map(names.map((n) => [n, []]));
+  const byKey = new Map(names.map((n) => [normaliseHeadingText(n), n]));
+  let current = null;
+  let prev = '';
+  for (const line of lines) {
+    const trimmed = line.trimEnd();
+    const lastLine = prev;
+    prev = trimmed;
+    const atx = atxLevel2Text(trimmed);
+    if (atx !== null && byKey.has(normaliseHeadingText(atx))) {
+      current = byKey.get(normaliseHeadingText(atx));
+      texts.get(current).push([]);
+      continue;
+    }
+    if (/^ {0,3}#{1,2}(\s|$)/.test(line)) {
+      current = null;
+      continue;
+    }
+    if (
+      setextUnderline(trimmed) === '-' &&
+      lastLine.trim() !== '' &&
+      byKey.has(normaliseHeadingText(lastLine))
+    ) {
+      current = byKey.get(normaliseHeadingText(lastLine));
+      texts.get(current).push([]);
+      continue;
+    }
+    if (current) texts.get(current).at(-1).push(line);
+  }
+  const result = [];
+  for (const name of names) {
+    let count = 0;
+    for (const chunk of texts.get(name)) {
+      count += stripCodeSpans(chunk.join('\n')).split(CLARIFICATION_PREFIX).length - 1;
+    }
+    if (count > 0) result.push({ section: name, count });
+  }
+  return result;
+}
+
 /**
  * Count an issue's prior BOUNCE emits per lane pair — the deterministic half of
  * the core's bounce cap (`sdlc/README.md` EMIT step). The *class* of a failure
@@ -643,6 +1050,150 @@ export function summarizeBounces(comments) {
     || (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)
     || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
   ));
+}
+
+/** True for a failure-class slug `emit --class` accepts (#26). Pure. */
+export function isValidFailureClass(slug) {
+  return typeof slug === 'string' && slug.length <= FAILURE_CLASS_MAX
+    && FAILURE_CLASS_PATTERN.test(slug);
+}
+
+/** Any outcome marker on a comment's first line (summarizeBounces' regex, all outcomes). */
+const OUTCOME_MARKER =
+  /^sdlc:emit\s+(\S+)\s+(ADVANCE|BOUNCE|PARK|CONTINUE|CLOSE)(?:\s+(?:→|->)\s*stage:(\S+))?/;
+/** An attribute line `sdlc emit` writes directly under the marker (#26). */
+const OUTCOME_ATTR = /^sdlc:(head|class) (\S+)$/;
+/** A dispatcher park comment's first line: a human-review boundary (#26). */
+const DISPATCH_PARK = /^sdlc-dispatch:.*parked for human review/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * The trusted outcome records after the last human-review boundary (#26),
+ * chronological: `[{ runId, outcome, to, head, cls, createdAt }]`.
+ *
+ * The boundary is the newest trusted comment that is an `sdlc:emit … PARK`
+ * marker, or whose first line starts `sdlc-dispatch:` and contains `parked for
+ * human review`: lifting a park is a human act, so the history before it is
+ * reviewed and never re-trips a signal. Only first lines are matched, and
+ * attribute lines (`sdlc:head <sha>`, `sdlc:class <slug>`) are read only from
+ * the contiguous block directly under the marker, which ends at the blank line
+ * `emit` writes before the body — a forged attribute in quoted body text is
+ * never read. `runId` passes `formatOwner`; `to` is a valid stage or null;
+ * `head` is a 40-hex sha or null (`unknown`, malformed); `cls` passes
+ * `isValidFailureClass` or is null. Untrusted comments and legacy bare outcome
+ * lines are ignored. Pure.
+ */
+export function parseOutcomeRecords(comments) {
+  let records = [];
+  for (const c of (Array.isArray(comments) ? comments : []).filter(isTrustedComment)) {
+    const lines = String(c?.body ?? '').split(/\r?\n/);
+    if (DISPATCH_PARK.test(lines[0])) {
+      records = [];
+      continue;
+    }
+    const m = lines[0].match(OUTCOME_MARKER);
+    if (!m) continue;
+    if (m[2] === 'PARK') {
+      records = [];
+      continue;
+    }
+    const attrs = {};
+    for (const line of lines.slice(1)) {
+      const a = line.match(OUTCOME_ATTR);
+      if (!a) break;
+      if (!(a[1] in attrs)) attrs[a[1]] = a[2];
+    }
+    records.push({
+      runId: formatOwner(m[1]),
+      outcome: m[2],
+      to: m[3] && isValidStage(m[3]) ? m[3] : null,
+      head: FULL_SHA.test(attrs.head ?? '') ? attrs.head : null,
+      cls: isValidFailureClass(attrs.class) ? attrs.class : null,
+      createdAt: c.createdAt ?? null,
+    });
+  }
+  return records;
+}
+
+/**
+ * Progress-stall signals over an issue's comments (#26). Returns `null` when
+ * the input is not an array (unavailable — never a trip), else
+ * `[{ signal, detail, runIds }]` in fixed order, `runIds` oldest first:
+ *   no-progress-continue  the trailing CONTINUE run on one known head has
+ *                         more than `noProgress` repeats (`3 CONTINUE at head <sha7>`)
+ *   repeated-class        the newest `repeatedClass`+ classed records share
+ *                         one class; unclassed records are transparent
+ *                         (`class <slug> x<n>`)
+ *   ping-pong             the last 2 × `pingPongCycles` ADVANCE/BOUNCE targets
+ *                         alternate between exactly two stages (`<a>/<b> x<n> cycles`)
+ * Pure.
+ */
+export function detectProgressStalls(comments, limits = {}) {
+  if (!Array.isArray(comments)) return null;
+  const noProgress = limits.noProgress ?? NO_PROGRESS_CONTINUE_LIMIT;
+  const repeatedClass = limits.repeatedClass ?? REPEATED_CLASS_LIMIT;
+  const pingPongCycles = limits.pingPongCycles ?? PING_PONG_CYCLES;
+  const records = parseOutcomeRecords(comments);
+  const stalls = [];
+
+  // No-progress CONTINUE: trailing CONTINUEs on one known head.
+  const last = records.at(-1);
+  if (last?.outcome === 'CONTINUE' && last.head) {
+    let i = records.length - 1;
+    while (i > 0 && records[i - 1].outcome === 'CONTINUE' && records[i - 1].head === last.head) i -= 1;
+    const run = records.slice(i);
+    if (run.length - 1 >= noProgress) {
+      stalls.push({
+        signal: 'no-progress-continue',
+        detail: `${run.length} CONTINUE at head ${last.head.slice(0, 7)}`,
+        runIds: run.map((r) => r.runId),
+      });
+    }
+  }
+
+  // Repeated failure class: newest classed records, one class.
+  const classed = records.filter((r) => r.cls);
+  const newestCls = classed.at(-1)?.cls;
+  if (newestCls) {
+    let i = classed.length - 1;
+    while (i > 0 && classed[i - 1].cls === newestCls) i -= 1;
+    const streak = classed.slice(i);
+    if (streak.length >= repeatedClass) {
+      stalls.push({
+        signal: 'repeated-class',
+        detail: `class ${newestCls} x${streak.length}`,
+        runIds: streak.map((r) => r.runId),
+      });
+    }
+  }
+
+  // Ping-pong: the trailing ADVANCE/BOUNCE targets alternate between two stages.
+  const moves = records.filter((r) => (r.outcome === 'ADVANCE' || r.outcome === 'BOUNCE') && r.to);
+  const span = 2 * pingPongCycles;
+  if (pingPongCycles > 0 && moves.length >= span) {
+    const window = moves.slice(-span);
+    const [a, b] = [window[0].to, window[1].to];
+    const alternates = a !== b && window.every((r, k) => r.to === (k % 2 === 0 ? a : b));
+    if (alternates) {
+      stalls.push({
+        signal: 'ping-pong',
+        detail: `${a}/${b} x${pingPongCycles} cycles`,
+        runIds: window.map((r) => r.runId),
+      });
+    }
+  }
+  return stalls;
+}
+
+/**
+ * The shared progress text for `heal --progress` and `context` (#26): `none`,
+ * `unavailable` (null input), or `<signal> — <detail> (<run-ids>)` per stall,
+ * joined with `; `. Pure.
+ */
+export function formatProgressLine(stalls) {
+  if (!Array.isArray(stalls)) return 'unavailable';
+  if (stalls.length === 0) return 'none';
+  return stalls.map((s) => `${s.signal} — ${s.detail} (${s.runIds.join(', ')})`).join('; ');
 }
 
 /**
@@ -731,7 +1282,11 @@ export function openBlockers(blockedBy) {
  * `sdlc:hold` and not `sdlc:shipped`. `enrolSkipped` counts the zero-stage
  * issues left alone (`{ hold, untrusted, shipped }`, in that precedence); an
  * untrusted zero-stage issue is not an integrity fault. `sdlc:shipped` beside a
- * stage label changes nothing: the stage label wins.
+ * stage label changes nothing: the stage label wins. A zero-stage issue
+ * carrying `sdlc:shipped` and `sdlc:needs-human` but not `sdlc:wip` is the
+ * post-pass ship-check park (#89) and is not an integrity fault either; nor is
+ * a zero-stage `sdlc:needs-human` issue that is untrusted, unvouched and not
+ * `sdlc:wip` — the trust park (#88).
  *
  * The blocked gate is re-evaluated from live edge state on every snapshot —
  * no sweep, window, or ack is involved — so a blocker closed by its PR merging
@@ -774,9 +1329,25 @@ export function computeLanes(issues) {
     // Multiple stage labels are always corrupt. Zero is only corrupt when the
     // issue still carries a machine flag (wip/needs-human) — a stage-less open
     // issue is otherwise a legitimate state: post-ship awaiting PR merge
-    // (`sdlc:shipped`), or simply not (yet) in the pipeline.
+    // (`sdlc:shipped`), or simply not (yet) in the pipeline. The ship-check
+    // park and the trust park below are the flagged zero-stage states that are
+    // legitimate.
+    // One exemption (#89): zero stages + `sdlc:shipped` + `sdlc:needs-human`
+    // and no `sdlc:wip` is the post-pass ship-check park, awaiting a human
+    // before merge — not corrupt. A zero-stage `sdlc:wip` is a fault whatever
+    // else it carries.
+    const shipCheckPark =
+      issue.labels.includes(SHIPPED_LABEL) && issue.labels.includes('sdlc:needs-human')
+      && !issue.labels.includes(WIP_LABEL);
+    // Likewise (#88): zero stages + `sdlc:needs-human` on an untrusted,
+    // unvouched issue without `sdlc:wip` is the trust park, awaiting a human's
+    // vouch. Trust fails closed, so an outage that hides associations adds no
+    // fault here either.
+    const trustPark =
+      !issue.trusted && issue.labels.includes('sdlc:needs-human')
+      && !issue.labels.includes(WIP_LABEL);
     const zeroButFlagged =
-      stages.length === 0 &&
+      stages.length === 0 && !shipCheckPark && !trustPark &&
       (issue.labels.includes(WIP_LABEL) || issue.labels.includes('sdlc:needs-human'));
     if (stages.length > 1 || zeroButFlagged) {
       integrity.push({ number: issue.number, stages });
@@ -981,36 +1552,70 @@ export function mintRunId(now = new Date(), hex = null) {
  * branch. Pure — the caller still re-confirms each with
  * `git merge-base --is-ancestor` before deleting.
  */
-export function planBranchPrune(mergedBranches, currentBranch) {
-  const keep = new Set([DEFAULT_BRANCH, PROD_BRANCH, currentBranch]);
-  return (mergedBranches ?? [])
+export function planBranchPrune(mergedBranches, currentBranch, heldBranches = []) {
+  const entries = (mergedBranches ?? [])
     .map((line) => {
       // `git branch` marks the current branch with `* ` and a branch checked
       // out in a linked worktree with `+ `. Capture the marker + name.
-      const m = line.match(/^([*+]?)\s*(\S+)/);
+      const m = String(line).match(/^([*+]?)\s*(\S+)/);
       return m ? { marker: m[1], name: m[2] } : null;
     })
-    .filter((b) => b && b.name)
+    .filter((b) => b && b.name);
+  const keep = pruneKeepSet(currentBranch, heldBranches, entries);
+  return entries
     // A `+ ` worktree-held branch is off-limits: `git branch -D` refuses it,
     // exactly like the current branch — never a prune candidate.
     .filter((b) => b.marker !== '+')
     .map((b) => b.name)
-    .filter((b) => !keep.has(b));
+    .filter((b) => !keep.has(b.toLowerCase()));
 }
 
-/** Branch names whose upstream shows `[gone]` in `git branch -vv` output. Pure. */
-export function parseGoneBranches(branchVvOutput, currentBranch) {
-  const keep = new Set([DEFAULT_BRANCH, PROD_BRANCH, currentBranch]);
+/**
+ * The case-folded names no prune may delete (#103): the default, prod and
+ * current branches, every branch checked out in any worktree (`heldBranches`,
+ * from `worktreeBranches`), and every `*`/`+`-marked entry. On a
+ * case-insensitive filesystem `FIX/17-x` and a checked-out `fix/17-x` share one
+ * ref path, so deleting the twin deletes the held branch. Folding on every
+ * platform only ever spares a branch — the safe direction.
+ */
+function pruneKeepSet(currentBranch, heldBranches, entries) {
+  const names = [DEFAULT_BRANCH, PROD_BRANCH, currentBranch, ...(heldBranches ?? [])];
+  for (const e of entries) if (e.marker) names.push(e.name);
+  return new Set(names.filter((s) => typeof s === 'string' && s).map((s) => s.toLowerCase()));
+}
+
+/**
+ * Branch names whose upstream shows `[gone]` in `git branch -vv` output, minus
+ * every case-folded name `pruneKeepSet` holds (#103). Pure.
+ */
+export function parseGoneBranches(branchVvOutput, currentBranch, heldBranches = []) {
+  const entries = [];
   const gone = [];
   for (const line of (branchVvOutput ?? '').split(/\r?\n/)) {
     if (!line.trim()) continue;
     // `  branch  <sha> [origin/branch: gone] msg` — leading `* ` marks the
     // current branch, `+ ` a branch checked out in a linked worktree.
+    const any = line.match(/^([*+]?)\s*(\S+)/);
+    if (any) entries.push({ marker: any[1], name: any[2] });
     const m = line.match(/^([*+]?)\s*(\S+)\s+[0-9a-f]+\s+\[[^\]]*: gone\]/);
     // Skip `+ ` worktree-held branches: `git branch -D` refuses them.
-    if (m && m[1] !== '+' && !keep.has(m[2])) gone.push(m[2]);
+    if (m && m[1] !== '+') gone.push(m[2]);
   }
-  return gone;
+  const keep = pruneKeepSet(currentBranch, heldBranches, entries);
+  return gone.filter((b) => !keep.has(b.toLowerCase()));
+}
+
+/**
+ * The branches checked out in every worktree, for git-maint's prune guard
+ * (#103): `{ branches }`, or `{ error }` (first line) when the list can't be
+ * read — the caller then prunes nothing (fail closed).
+ */
+function readHeldBranches(git) {
+  try {
+    return { branches: worktreeBranches(git(['worktree', 'list', '--porcelain'])) };
+  } catch (err) {
+    return { error: oneLine(String(err.message).split('\n')[0]) };
+  }
 }
 
 /**
@@ -1087,6 +1692,65 @@ export function parseWorktrees(porcelain, mainRoot, platform = process.platform)
     if (issue !== null) trees.push({ path: wtPath, branch, issue });
   }
   return trees;
+}
+
+/**
+ * Every block of `git worktree list --porcelain` as `{ path, branch, detached }`
+ * (main checkout included; `branch` is null for a detached or bare block). Pure.
+ */
+function worktreeBlocks(porcelain) {
+  const blocks = [];
+  for (const block of String(porcelain ?? '').split(/\r?\n\r?\n/)) {
+    let wtPath = null;
+    let branch = null;
+    let detached = false;
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) wtPath = line.slice('worktree '.length).trim();
+      else if (line.startsWith('branch ')) {
+        branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+      } else if (line === 'detached') detached = true;
+    }
+    if (wtPath) blocks.push({ path: wtPath, branch, detached });
+  }
+  return blocks;
+}
+
+/**
+ * The branch checked out in every worktree `git worktree list --porcelain`
+ * names, main checkout included; detached and bare blocks contribute nothing
+ * (#103). git-maint's prune guard holds these, case-folded. Pure.
+ *
+ * @param {string} porcelain raw `git worktree list --porcelain` output
+ * @returns {string[]}
+ */
+export function worktreeBranches(porcelain) {
+  return worktreeBlocks(porcelain).map((b) => b.branch).filter(Boolean);
+}
+
+/**
+ * What `sdlc worktree <issue> <branch>` finds already registered (#103):
+ * - `same` — `<WORKTREE_ROOT>/<issue>` is registered on exactly `branch`;
+ * - `other-branch` / `detached` — that tree is registered on something else;
+ * - `held-elsewhere` — `branch` (compared case-folded) is checked out in a
+ *   different worktree, so `git worktree add` would fail;
+ * - `none` — neither.
+ * Directory existence is the caller's check. Pure.
+ *
+ * @returns {{ kind: 'same'|'other-branch'|'detached'|'held-elsewhere'|'none', path?: string, branch?: string }}
+ */
+export function findWorktreeFor(porcelain, mainRoot, issue, branch, platform = process.platform) {
+  const blocks = worktreeBlocks(porcelain);
+  const n = Number(issue);
+  const own = blocks.find((b) => matchIssueWorktree(b.path, mainRoot, platform) === n);
+  if (own) {
+    if (own.branch === branch) return { kind: 'same', path: own.path };
+    if (!own.branch) return { kind: 'detached', path: own.path };
+    return { kind: 'other-branch', path: own.path, branch: own.branch };
+  }
+  const folded = String(branch).toLowerCase();
+  const holder = blocks.find((b) => b.branch && b.branch.toLowerCase() === folded);
+  if (holder) return { kind: 'held-elsewhere', path: holder.path, branch: holder.branch };
+  return { kind: 'none' };
 }
 
 /**
@@ -1223,22 +1887,18 @@ export function linkWorktreeNodeModules(root, target, log = () => {}) {
 
 /**
  * Decide which issue-scoped worktrees to remove. A tree is removable ONLY when
- * it is clean AND done — done meaning its branch is gone or PR-merged OR its
- * issue is closed. Dirty-but-done trees and still-active trees are left with a reason, so
+ * it is clean AND done — done meaning its branch is gone/merged OR its issue is
+ * closed. Dirty-but-done trees and still-active trees are left with a reason, so
  * uncommitted work is never destroyed. Pure — the caller gathers each tree's
- * status and executes the plan.
+ * `clean` / `branchGone` / `issueClosed` status and executes the plan.
  *
- * Two guards run before the done test, because a worktree can look done while a
- * worker is inside it:
+ * Local adaptation (upstream model-repo#113): two guards run before the done
+ * test, because a worktree can look done while a worker is inside it:
  *   `issueWip`      the issue is open and carries `sdlc:wip` — a live claim, so
  *                   the tree is in use whatever its branch looks like.
  *   `issueUnknown`  the issue state could not be read — fail closed.
- * `unlanded` only sharpens the LEAVE reason: the branch has nothing beyond the
- * default branch (freshly cut, zero commits) and no merged PR. The caller must
- * NOT report that as `branchGone`: a zero-commit branch is an ancestor of the
- * default branch without ever having been merged.
  *
- * @param {Array<{path,branch,issue,clean,branchGone,issueClosed,issueWip?,issueUnknown?,unlanded?}>} trees
+ * @param {Array<{path,branch,issue,clean,branchGone,issueClosed,issueWip?,issueUnknown?}>} trees
  * @returns {{ remove: Array, leave: Array }} each entry carries a `reason`
  */
 export function planWorktreeSweep(trees) {
@@ -1257,12 +1917,7 @@ export function planWorktreeSweep(trees) {
     if (t.branchGone) done.push('branch gone/merged');
     if (t.issueClosed) done.push('issue closed');
     if (done.length === 0) {
-      leave.push({
-        ...t,
-        reason: t.unlanded
-          ? `active (branch has no commits beyond ${DEFAULT_BRANCH} and no merged PR, issue open)`
-          : 'active (branch present, issue open)',
-      });
+      leave.push({ ...t, reason: 'active (branch present, issue open)' });
     } else if (!t.clean) {
       leave.push({ ...t, reason: `dirty — ${done.join(', ')} but uncommitted changes present` });
     } else {
@@ -1273,20 +1928,51 @@ export function planWorktreeSweep(trees) {
 }
 
 /**
+ * Whether a local branch whose tip is an ancestor of `origin/<DEFAULT_BRANCH>`
+ * counts as landed. Ancestry alone is not enough (#101): a branch freshly cut
+ * from the default branch, with no commits of its own, is an ancestor too, so
+ * ancestry counts only for a branch that was pushed — its remote-tracking ref
+ * `refs/remotes/origin/<branch>` exists, or its configured upstream is that
+ * same-named origin ref (the config survives a post-merge remote delete and
+ * prune). A fresh branch has no upstream or tracks `origin/<DEFAULT_BRANCH>`,
+ * so it never passes. Pure.
+ *
+ * @param {{branch: string, ancestor: boolean, remoteBranchExists: boolean, upstream: string}} input
+ * @returns {boolean}
+ */
+export function isLandedByAncestry({ branch, ancestor, remoteBranchExists, upstream } = {}) {
+  if (ancestor !== true || typeof branch !== 'string' || branch === '') return false;
+  if (remoteBranchExists === true) return true;
+  return typeof upstream === 'string' && upstream === `refs/remotes/origin/${branch}`;
+}
+
+/**
  * Digest numbers from a snapshot: per-lane depth, parked/hold lists, and — when
  * a previous snapshot is supplied — the arrivals/departures diff vs last cycle
  * plus per-list parked/hold deltas (so the near-identical parked/hold lists can
  * be reported as "no change" instead of re-listing every cycle). `issues` is
- * `[{ number, labels }]`. `prev` is either the legacy array of last cycle's open
- * issue numbers, or `{ current, parked, hold }` from the persisted state. Pure.
+ * `[{ number, labels, authorAssociation? }]`. `prev` is either the legacy array
+ * of last cycle's open issue numbers, or `{ current, parked, hold }` from the
+ * persisted state. `awaitingApproval` lists the open issues whose author is
+ * positively untrusted and that are not `sdlc:vouched` (#88), or is null when
+ * `trustAvailable` is false. Pure.
  */
-export function computeDigest(issues, prev = null) {
+export function computeDigest(issues, prev = null, { trustAvailable = true } = {}) {
   const prevObj = Array.isArray(prev) ? { current: prev } : prev;
   const prevNumbers = prevObj ? (prevObj.current ?? null) : null;
   const norm = (issues ?? []).map((i) => ({
     number: i.number,
     labels: (i.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
+    authorAssociation: i.authorAssociation,
   }));
+  // Awaiting approval (#88): positively untrusted and unvouched, held or
+  // parked or not; null when the associations could not be read.
+  const awaitingApproval = trustAvailable
+    ? norm
+      .filter((i) => isUntrustedAssociation(i.authorAssociation) && !i.labels.includes(VOUCHED_LABEL))
+      .map((i) => i.number)
+      .sort((a, b) => a - b)
+    : null;
 
   const depths = {};
   for (const lane of WORKER_LANES.concat('queued')) depths[lane] = 0;
@@ -1320,7 +2006,9 @@ export function computeDigest(issues, prev = null) {
   const parkedDelta = prevObj && Array.isArray(prevObj.parked) ? diffSet(prevObj.parked, parked) : null;
   const holdDelta = prevObj && Array.isArray(prevObj.hold) ? diffSet(prevObj.hold, hold) : null;
 
-  return { depths, parked, hold, current, arrivals, departures, parkedDelta, holdDelta };
+  return {
+    depths, parked, hold, current, arrivals, departures, parkedDelta, holdDelta, awaitingApproval,
+  };
 }
 
 /**
@@ -1757,6 +2445,511 @@ export function scoreDupCandidates(query, issues, opts = {}) {
   return limit && limit > 0 ? scored.slice(0, limit) : scored;
 }
 
+// --- Discoveries (#19) ---------------------------------------------------------
+// A build, verify or audit worker that notices an unrelated defect files it as a
+// new `stage:intake` issue on `sdlc:hold` (#94) through `sdlc discover`, while it
+// owns the claim and before its EMIT. Nothing here touches the origin's labels,
+// outcome or lock.
+
+/** Writes (filed issues + notes) one run-id may make per pass. Adapt here. */
+export const DISCOVERY_CAP = 3;
+/** The human keep-off marker `discover` sets on every issue it files (#94). */
+export const HOLD_LABEL = 'sdlc:hold';
+/** The fixed line a record comment ends with when it lists a filed issue (#94). */
+export const DISCOVERY_HELD_NOTE = 'Filed issues carry sdlc:hold: a human removes it to release each one into stage:intake.';
+/** The origin stages a discovery may be filed from. */
+export const DISCOVERY_STAGES = Object.freeze(['build', 'verify', 'audit']);
+export const DISCOVERY_TITLE_MAX = 100;
+export const DISCOVERY_BODY_MAX = 2000;
+/** First line of the record comment `discover` posts on the origin. */
+export const DISCOVERY_RECORD = /^sdlc:discovery (\S+)/;
+/** The fixed first line of a filed issue body or a note: `sdlc:discovery-key <key> from #<origin>`. */
+export const DISCOVERY_KEY_LINE = (key, origin) => `sdlc:discovery-key ${key} from #${Number(origin)}`;
+/** One write line inside a record comment. */
+const DISCOVERY_RECORD_LINE = /^- ([0-9a-f]{12}) (filed|noted|overflow)(?: #(\d+))?$/;
+const DISCOVERY_KEYS = new Set(['title', 'body', 'duplicate_of']);
+const RECORD_ACTION = { file: 'filed', note: 'noted', overflow: 'overflow' };
+
+/**
+ * Parse and validate a worker's discoveries file: a JSON array of
+ * `{ title, body, duplicate_of? }`. Returns `[{ title, body, duplicateOf }]`
+ * with title and body trimmed and `duplicateOf` a positive integer or null.
+ * Any malformed input throws `SdlcError` naming the entry index, so the caller
+ * writes nothing. Pure.
+ */
+export function parseDiscoveries(text) {
+  let data;
+  try {
+    data = JSON.parse(String(text ?? ''));
+  } catch (err) {
+    throw new SdlcError(`discover refused: entries file is not JSON (${String(err.message).split('\n')[0]}); nothing written`);
+  }
+  if (!Array.isArray(data)) {
+    throw new SdlcError('discover refused: entries file is not a JSON array; nothing written');
+  }
+  const bad = (i, why) => new SdlcError(`discover refused: entry ${i}: ${why}; nothing written`, {
+    next: 'fix the entries file (a JSON array of {"title","body","duplicate_of"?}) and re-run; nothing was written.',
+  });
+  return data.map((e, i) => {
+    if (e === null || typeof e !== 'object' || Array.isArray(e)) throw bad(i, 'not an object');
+    for (const k of Object.keys(e)) {
+      if (!DISCOVERY_KEYS.has(k)) throw bad(i, `unknown key "${oneLine(k).slice(0, 40)}"`);
+    }
+    if (typeof e.title !== 'string') throw bad(i, 'title must be a string');
+    const title = e.title.trim();
+    if (!title) throw bad(i, 'title is empty');
+    if (title.length > DISCOVERY_TITLE_MAX) throw bad(i, `title longer than ${DISCOVERY_TITLE_MAX} characters`);
+    if (LINE_BREAK.test(title) || new RegExp(CONTROL_CHARS.source).test(title)) {
+      throw bad(i, 'title contains a line break or control character');
+    }
+    if (typeof e.body !== 'string') throw bad(i, 'body must be a string');
+    const body = e.body.trim();
+    if (!body) throw bad(i, 'body is empty');
+    if (body.length > DISCOVERY_BODY_MAX) throw bad(i, `body longer than ${DISCOVERY_BODY_MAX} characters`);
+    let duplicateOf = null;
+    if (Object.hasOwn(e, 'duplicate_of')) {
+      const d = e.duplicate_of;
+      if (typeof d !== 'number' || !Number.isSafeInteger(d) || d <= 0) {
+        throw bad(i, 'duplicate_of must be a positive integer issue number');
+      }
+      duplicateOf = d;
+    }
+    return { title, body, duplicateOf };
+  });
+}
+
+/**
+ * The idempotency key of a discovery: the first 12 hex chars of SHA-256 over
+ * `<origin>\n<title lowercased, whitespace collapsed, trimmed>`. Pure.
+ */
+export function discoveryKey(origin, title) {
+  const norm = String(title ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return createHash('sha256').update(`${Number(origin)}\n${norm}`).digest('hex').slice(0, 12);
+}
+
+/**
+ * Read the trusted `sdlc:discovery <run-id>` record comments on an origin.
+ * Returns `{ byKey: Map<key, { issue, action, runId }>, countByRun: Map<runId, n> }`
+ * where only writes (`filed`, `noted`) count; an `overflow` line is a report,
+ * not a write, so a later pass may still file it. Untrusted comments are
+ * ignored. Pure.
+ */
+export function parseDiscoveryRecords(comments) {
+  const byKey = new Map();
+  const countByRun = new Map();
+  for (const c of (comments ?? []).filter(isTrustedComment)) {
+    const lines = String(c.body ?? '').split(/\r?\n/);
+    const head = lines[0].match(DISCOVERY_RECORD);
+    if (!head) continue;
+    const runId = head[1];
+    for (const line of lines.slice(1)) {
+      const m = line.match(DISCOVERY_RECORD_LINE);
+      if (!m || m[2] === 'overflow') continue;
+      if (!byKey.has(m[1])) byKey.set(m[1], { issue: m[3] ? Number(m[3]) : null, action: m[2], runId });
+      countByRun.set(runId, (countByRun.get(runId) ?? 0) + 1);
+    }
+  }
+  return { byKey, countByRun };
+}
+
+/**
+ * Plan one `discover` pass. Pure. Each entry gets an action:
+ *   `existing` — its key is already in a trusted origin record, or heads the
+ *                body of a trusted open issue (closes the crash window between
+ *                filing and recording); no write, no cap use;
+ *   `file` / `note` — a write (a new issue, or a comment on `duplicate_of`),
+ *                while this run-id's writes stay under `cap`;
+ *   `overflow` — past the cap; never written.
+ * Throws `SdlcError` on two entries with one key, or a `duplicate_of` that is
+ * the origin or not an open issue in `openIssues`.
+ */
+export function planDiscoveries({ origin, runId, entries, records, openIssues, cap = DISCOVERY_CAP }) {
+  const originNum = Number(origin);
+  const open = openIssues ?? [];
+  const openNums = new Set(open.map((i) => Number(i.number)));
+  const filedByHeader = new Map();
+  for (const i of open) {
+    if (!isIssueTrusted(i)) continue;
+    const first = String(i.body ?? '').split(/\r?\n/)[0];
+    const m = first.match(/^sdlc:discovery-key ([0-9a-f]{12}) from #(\d+)$/);
+    if (m && Number(m[2]) === originNum && !filedByHeader.has(m[1])) filedByHeader.set(m[1], Number(i.number));
+  }
+  let remaining = Math.max(0, cap - (records?.countByRun?.get(runId) ?? 0));
+  const seen = new Set();
+  return (entries ?? []).map((e, i) => {
+    const key = discoveryKey(originNum, e.title);
+    if (seen.has(key)) {
+      throw new SdlcError(`discover refused: entry ${i} has the same key as an earlier entry (same title); nothing written`);
+    }
+    seen.add(key);
+    if (e.duplicateOf != null && (e.duplicateOf === originNum || !openNums.has(e.duplicateOf))) {
+      throw new SdlcError(
+        `discover refused: entry ${i}: duplicate_of #${e.duplicateOf} is ${e.duplicateOf === originNum ? 'the origin' : 'not an open issue'}; nothing written`,
+      );
+    }
+    const candidates = scoreDupCandidates(`${e.title} ${e.body}`, open, { exclude: originNum, limit: 3 })
+      .map(({ number, title, score }) => ({ number, title, score }));
+    const base = { key, title: e.title, body: e.body, candidates };
+    const recorded = records?.byKey?.get(key);
+    if (recorded) return { ...base, action: 'existing', target: recorded.issue };
+    if (filedByHeader.has(key)) return { ...base, action: 'existing', target: filedByHeader.get(key) };
+    if (remaining <= 0) return { ...base, action: 'overflow', target: null };
+    remaining -= 1;
+    return e.duplicateOf != null
+      ? { ...base, action: 'note', target: e.duplicateOf }
+      : { ...base, action: 'file', target: null };
+  });
+}
+
+/** Worker text as a fenced `text` block, every line `quoteBlock`ed. Pure. */
+function fencedWorkerText(...parts) {
+  return ['```text', ...parts.flatMap((p, i) => (i ? ['|', ...quoteBlock(p)] : quoteBlock(p))), '```'];
+}
+
+/** The body of a filed discovery issue: CLI header, origin link, fenced worker text, dup-search line. Pure. */
+export function discoveryIssueBody({ origin, key, body, candidates }) {
+  const dups = (candidates ?? []).map((c) => `#${Number(c.number)} (score ${Number(c.score)})`);
+  return [
+    DISCOVERY_KEY_LINE(key, origin),
+    '',
+    `Discovered while working on #${Number(origin)}. The text below is the worker's report, quoted as data.`,
+    '',
+    ...fencedWorkerText(body),
+    '',
+    `Dup-search at filing: ${dups.length ? dups.join(', ') : 'none'}`,
+  ].join('\n');
+}
+
+/** The comment posted on a worker-judged duplicate: CLI header, origin link, fenced title and body. Pure. */
+export function discoveryNoteBody({ origin, key, title, body }) {
+  return [
+    DISCOVERY_KEY_LINE(key, origin),
+    '',
+    `A worker on #${Number(origin)} reported a finding it judged a duplicate of this issue, quoted as data.`,
+    '',
+    ...fencedWorkerText(title, body),
+  ].join('\n');
+}
+
+/**
+ * The record comment on the origin: `sdlc:discovery <run-id>`, then one
+ * `- <key> <action> [#n]` line per item; when an item was filed, a blank line
+ * and `DISCOVERY_HELD_NOTE` follow (#94). Pure.
+ */
+export function discoveryRecordBody(runId, items) {
+  const list = items ?? [];
+  const lines = list.map((it) => {
+    const action = RECORD_ACTION[it.action];
+    if (!action) return null;
+    return `- ${it.key} ${action}${it.target != null ? ` #${Number(it.target)}` : ''}`;
+  }).filter(Boolean);
+  const held = list.some((it) => it.action === 'file') ? ['', DISCOVERY_HELD_NOTE] : [];
+  return [`sdlc:discovery ${runId}`, '', ...lines, ...held].join('\n');
+}
+
+// --- Post-pass checks and held findings (#89) ----------------------------------
+
+/** `post-check --capture` files: one per in-flight worker, under the main checkout's `.git/`. */
+export const STATUS_CAPTURE_DIR = 'sdlc-status';
+/** `held-finding` files: never swept; the human deletes each after reading it. */
+export const HELD_FINDING_DIR = 'sdlc-held';
+/** The five post-pass checks, in report order. */
+export const POST_CHECKS = Object.freeze([
+  'main-checkout', 'claim-before-outcome', 'remote-head', 'intake-sections', 'ship-evidence',
+]);
+/** A head or audited SHA `post-check` accepts: 7 to 40 lowercase hex. */
+export const POST_CHECK_SHA = /^[0-9a-f]{7,40}$/;
+
+const CANONICAL_ISSUE = /^[1-9]\d*$/;
+
+/**
+ * The added and removed lines between two `git status --porcelain` outputs,
+ * compared as sets (order-insensitive; blank lines and a trailing `\r`
+ * ignored). Each list is sorted. Pure.
+ */
+export function diffStatusLines(before, after) {
+  const set = (text) => new Set(
+    String(text ?? '').split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim() !== ''),
+  );
+  const a = set(before);
+  const b = set(after);
+  return {
+    added: [...b].filter((l) => !a.has(l)).sort(),
+    removed: [...a].filter((l) => !b.has(l)).sort(),
+  };
+}
+
+/**
+ * The newest trusted outcome record by `runId`: `{ outcome, to, createdAt,
+ * index }` (`index` into `comments`; `to` a valid stage or null), or null when
+ * that run-id posted none. Unlike `parseOutcomeRecords` no PARK boundary
+ * applies: a PARK is itself an outcome. Pure.
+ */
+export function findRunOutcome(comments, runId) {
+  const list = Array.isArray(comments) ? comments : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const c = list[i];
+    if (!isTrustedComment(c)) continue;
+    const m = String(c?.body ?? '').split(/\r?\n/)[0].match(OUTCOME_MARKER);
+    if (!m || m[1] !== runId) continue;
+    return {
+      outcome: m[2],
+      to: m[3] && isValidStage(m[3]) ? m[3] : null,
+      createdAt: c.createdAt ?? null,
+      index: i,
+    };
+  }
+  return null;
+}
+
+/**
+ * Check 2: the newest trusted outcome record by `runId` is preceded, after the
+ * previous settle marker, by a trusted, non-superseded `sdlc:claim <runId> …`
+ * strictly older than it (`createdAt`; a tie fails). Returns `{ result,
+ * detail }` with `result` pass | fail | skip (no outcome record). Pure.
+ */
+export function checkClaimBeforeOutcome(comments, runId) {
+  const rec = findRunOutcome(comments, runId);
+  if (!rec) return { result: 'skip', detail: `no outcome record by ${formatOwner(runId)}` };
+  let claims = [];
+  for (const c of comments.slice(0, rec.index).filter(isTrustedComment)) {
+    const body = String(c.body ?? '');
+    if (CLAIM_SETTLE.test(body)) {
+      claims = [];
+      continue;
+    }
+    const m = body.match(/^sdlc:claim\s+(\S+)/);
+    if (!m || SUPERSEDED_CLAIM.test(body)) continue;
+    claims.push({ runId: m[1], createdAt: c.createdAt ?? null });
+  }
+  const ok = claims.some((c) => c.runId === runId && c.createdAt && rec.createdAt
+    && c.createdAt < rec.createdAt);
+  return ok
+    ? { result: 'pass', detail: null }
+    : { result: 'fail', detail: `no trusted claim by ${formatOwner(runId)} before its outcome` };
+}
+
+/**
+ * The issue branches in a `git ls-remote --heads origin` output:
+ * `[{ branch, sha }]` for each ref `refs/heads/<name>` whose name passes
+ * `isIssueBranch(name, issue)`. Pure.
+ */
+export function issueBranchHeads(lsRemoteOut, issue) {
+  return String(lsRemoteOut ?? '').split(/\r?\n/)
+    .map((line) => line.trim().match(/^([0-9a-f]{40})\s+refs\/heads\/(\S+)$/))
+    .filter((m) => m && isIssueBranch(m[2], issue))
+    .map((m) => ({ branch: m[2], sha: m[1] }));
+}
+
+/**
+ * The issue branch (#100): the one remote branch named `<type>/<issue>-<slug>`,
+ * design's `docs/<issue>-design` excluded. Exactly one → `{ branch, sha }`;
+ * zero or several → `{ count }` (unreadable — never a guess). The rule
+ * `fetchBranchHead` applies to `gh api` output, over `git ls-remote --heads`
+ * output. Pure.
+ */
+export function soleIssueBranch(lsRemoteOut, issue) {
+  const heads = issueBranchHeads(lsRemoteOut, issue)
+    .filter((h) => h.branch !== `docs/${Number(issue)}-design`);
+  return heads.length === 1 ? { ...heads[0] } : { count: heads.length };
+}
+
+/**
+ * Check 3: the head a worker reported is the remote head of the issue branch
+ * (`soleIssueBranch`; `sha` a prefix of it). No issue branch on the remote →
+ * unavailable; several → fail (the lanes keep exactly one). Pure.
+ */
+export function matchRemoteHead(lsRemoteOut, issue, sha) {
+  const sole = soleIssueBranch(lsRemoteOut, issue);
+  if (sole.count === 0) return { result: 'unavailable', detail: 'no issue branch on origin' };
+  if (sole.count) return { result: 'fail', detail: `${sole.count} issue branches on origin` };
+  const want = String(sha ?? '').toLowerCase();
+  if (POST_CHECK_SHA.test(want) && sole.sha.startsWith(want)) {
+    return { result: 'pass', detail: `remote head of ${sole.branch}` };
+  }
+  return {
+    result: 'fail',
+    detail: `reported head ${want.slice(0, 7)} is not the remote head of ${sole.branch}`,
+  };
+}
+
+/** The two headings check 4 requires, each at column 0 exactly as written. */
+export const INTAKE_HEADINGS = Object.freeze(['## Requirements', '## Acceptance criteria']);
+
+/**
+ * Check 4: after an intake ADVANCE the body holds a line that is exactly
+ * `## Requirements` and one exactly `## Acceptance criteria` (column 0,
+ * trailing whitespace ignored, case as written) outside fenced blocks.
+ * Stricter than `findOpenMarkers` on purpose: no indent, no setext — a
+ * doubtful heading fails, which parks. Pure.
+ */
+export function checkIntakeHeadings(body) {
+  const lines = stripFencedBlocks(body).split('\n').map((l) => l.replace(/\s+$/, ''));
+  const missing = INTAKE_HEADINGS.filter((h) => !lines.includes(h));
+  return { result: missing.length ? 'fail' : 'pass', missing };
+}
+
+/**
+ * Whether a repo-relative `file` is under one of `docPaths`: equal to it, under
+ * it as a directory (a value ending `/`, or any value as prefix + `/`), or
+ * matched by it as a glob whose `*` matches within one path segment. Pure.
+ */
+export function matchDocPath(file, docPaths) {
+  const f = String(file ?? '');
+  if (!f) return false;
+  return (docPaths ?? []).some((raw) => {
+    const p = String(raw ?? '');
+    if (!p) return false;
+    if (p.includes('*')) {
+      const re = p.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*');
+      return new RegExp(`^${re}$`).test(f);
+    }
+    if (p.endsWith('/')) return f.startsWith(p);
+    return f === p || f.startsWith(`${p}/`);
+  });
+}
+
+/**
+ * Check 5's commit rule (`lanes/ship.md` evidence-at-HEAD): every commit after
+ * the audited SHA touches only doc paths, or is a merge whose hand-resolved
+ * paths (`remergePaths[sha]`, from `git show --remerge-diff --name-only`; an
+ * empty list is a clean merge) are all doc paths. `commits` is
+ * `[{ sha, parents:[], files:[] }]`. A merge whose `remergePaths[sha]` is null
+ * or missing (old git) is judged on its own `files` instead, so any non-doc
+ * path there fails it as un-reviewed. Returns `{ result: pass|fail,
+ * offending: [sha] }`. Pure.
+ */
+export function classifyShipCommits(commits, remergePaths, docPaths) {
+  const offending = [];
+  for (const c of commits ?? []) {
+    const isMerge = (c.parents ?? []).length > 1;
+    const resolved = isMerge ? remergePaths?.[c.sha] : null;
+    const files = isMerge && Array.isArray(resolved) ? resolved : (c.files ?? []);
+    if (!files.every((f) => matchDocPath(f, docPaths))) offending.push(c.sha);
+  }
+  return { result: offending.length ? 'fail' : 'pass', offending };
+}
+
+/**
+ * The audited SHA: the `sdlc:head` attribute directly under the newest trusted
+ * `sdlc:emit <run-id> ADVANCE → stage:ship` record (only audit advances to
+ * ship). Its head `unknown` or malformed → null; an older record is never used
+ * in its place. Pure.
+ */
+export function auditedHeadFrom(comments) {
+  const list = (Array.isArray(comments) ? comments : []).filter(isTrustedComment);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const lines = String(list[i].body ?? '').split(/\r?\n/);
+    const m = lines[0].match(OUTCOME_MARKER);
+    if (!m || m[2] !== 'ADVANCE' || m[3] !== 'ship') continue;
+    for (const line of lines.slice(1)) {
+      const a = line.match(OUTCOME_ATTR);
+      if (!a) break;
+      if (a[1] === 'head') return FULL_SHA.test(a[2]) ? a[2] : null;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * `emit --audited-sha` (#91): the SHA audit reviewed against the issue
+ * branch's remote head read at emit time. `{ ok: true }` on a match;
+ * `{ ok: false, reason: 'unreadable' }` when no head could be read (null);
+ * `{ ok: false, reason: 'mismatch' }` when a push landed since. Pure.
+ */
+export function checkAuditedHead(audited, remoteHead) {
+  if (!remoteHead) return { ok: false, reason: 'unreadable' };
+  return remoteHead === audited ? { ok: true } : { ok: false, reason: 'mismatch' };
+}
+
+/**
+ * The run-id of a trusted outcome record by a run other than `runId` that is
+ * newer than the judged pass (#91): newer than `runId`'s own newest trusted
+ * outcome record, or, when it has none, than its newest trusted,
+ * non-superseded `sdlc:claim`. Comment order decides "newer". An outcome that
+ * predates the judged run's claim never counts. No claim and no outcome by
+ * `runId` → null (nothing to compare against). Returns the newest such
+ * run-id, or null. Pure.
+ */
+export function newerOutcomeRunId(comments, runId) {
+  const list = Array.isArray(comments) ? comments : [];
+  const own = findRunOutcome(list, runId);
+  let ref = own ? own.index : -1;
+  if (ref < 0) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const c = list[i];
+      if (!isTrustedComment(c)) continue;
+      const body = String(c?.body ?? '');
+      const m = body.match(/^sdlc:claim\s+(\S+)/);
+      if (m && m[1] === runId && !SUPERSEDED_CLAIM.test(body)) {
+        ref = i;
+        break;
+      }
+    }
+  }
+  if (ref < 0) return null;
+  for (let i = list.length - 1; i > ref; i--) {
+    const c = list[i];
+    if (!isTrustedComment(c)) continue;
+    const m = String(c?.body ?? '').split(/\r?\n/)[0].match(OUTCOME_MARKER);
+    if (m && m[1] !== runId) return m[1];
+  }
+  return null;
+}
+
+/**
+ * Verify-before-write for a post-check park: `{ write, reason }` from the
+ * issue's state, labels, live owner and newer outcome (`newerOutcomeRunId`)
+ * read immediately before the write. Skips a closed issue, one already
+ * `sdlc:needs-human`, one another run has settled an outcome on since the
+ * judged pass (#91), and one locked by a run other than `runId` (owner
+ * unknown counts as another). A stage-less issue is not skipped: a failed
+ * ship check parks the shipped issue on purpose. Pure.
+ */
+export function planPostCheckPark({ state, labels, owner, newerOutcome } = {}, runId) {
+  const names = labels ?? [];
+  if (String(state ?? '').toUpperCase() !== 'OPEN') return { write: false, reason: 'issue is not open' };
+  if (names.includes('sdlc:needs-human')) return { write: false, reason: 'already sdlc:needs-human' };
+  if (newerOutcome && newerOutcome !== runId) {
+    return { write: false, reason: `newer outcome by ${formatOwner(newerOutcome)} since` };
+  }
+  if (names.includes(WIP_LABEL) && owner !== runId) {
+    return { write: false, reason: `claimed by ${formatOwner(owner)} since` };
+  }
+  return { write: true, reason: null };
+}
+
+/** One check's report line: `post-check: #<n> (<lane>) <check> <result>[ — <detail>]`. Pure. */
+export function formatPostCheckLine(issue, lane, check, { result, detail } = {}) {
+  return `post-check: #${Number(issue)} (${lane}) ${check} ${result}${detail ? ` — ${oneLine(detail)}` : ''}`;
+}
+
+function requirePathParts(issue, runId, op) {
+  if (issue !== null && !CANONICAL_ISSUE.test(String(issue))) {
+    throw new SdlcError(`${op}: issue number must be a positive integer without leading zeros, got "${issue}"`);
+  }
+  if (!isValidRunId(runId)) {
+    throw new SdlcError(`${op}: invalid run-id "${oneLine(String(runId ?? '')).slice(0, 60)}"`);
+  }
+}
+
+/** `<main>/.git/sdlc-status/<run-id>.txt`; refuses an invalid run-id. Pure. */
+export function statusCapturePath(mainRoot, runId) {
+  requirePathParts(null, runId, 'post-check');
+  return path.join(mainRoot, '.git', STATUS_CAPTURE_DIR, `${runId}.txt`);
+}
+
+/**
+ * `<main>/.git/sdlc-held/<yyyymmddThhmmssZ>-<issue>-<run-id>.md` (UTC);
+ * refuses a non-canonical issue or an invalid run-id. Pure.
+ */
+export function heldFindingPath(mainRoot, issue, runId, now) {
+  requirePathParts(String(issue), runId, 'held-finding');
+  const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  return path.join(mainRoot, '.git', HELD_FINDING_DIR, `${stamp}-${issue}-${runId}.md`);
+}
+
 // --- I/O boundary: gh / git executors (injectable for tests) -------------------
 
 // 64 MB buffer: a GraphQL page of 100 issues with bodies can exceed Node's 1 MB
@@ -1901,6 +3094,16 @@ function fetchIssueGraph(gh, states, { stopWhen = null, maxPages = 20, withBody 
  * eligible.
  */
 function snapshotOpenIssuesWithDeps(gh, log = () => {}, fields = 'number,labels,createdAt,title') {
+  return snapshotOpenIssuesWithTrust(gh, log, fields).issues;
+}
+
+/**
+ * `snapshotOpenIssuesWithDeps` plus whether the association query answered:
+ * `{ issues, associationsAvailable }`. `associationsAvailable` is false when
+ * the GraphQL pass failed (every association is then null); a writer keyed on
+ * an untrusted association must write nothing in that case (#88).
+ */
+function snapshotOpenIssuesWithTrust(gh, log = () => {}, fields = 'number,labels,createdAt,title') {
   const snapshot = snapshotOpenIssues(gh, fields);
   let graph;
   try {
@@ -1908,12 +3111,16 @@ function snapshotOpenIssuesWithDeps(gh, log = () => {}, fields = 'number,labels,
   } catch (err) {
     log(`deps: edge query FAILED (${String(err.message).split('\n')[0]}) — blocked gate NOT applied this cycle; eligibility is label-only`);
     log(`trust: author associations unavailable — only ${VOUCHED_LABEL} issues are eligible`);
-    return snapshot.map((i) => ({ ...i, authorAssociation: null }));
+    return {
+      issues: snapshot.map((i) => ({ ...i, authorAssociation: null })),
+      associationsAvailable: false,
+    };
   }
-  return snapshot.map((i) => {
+  const issues = snapshot.map((i) => {
     const g = graph.get(Number(i.number));
     return { ...i, blockedBy: g?.blockedBy ?? [], authorAssociation: g?.authorAssociation ?? null };
   });
+  return { issues, associationsAvailable: true };
 }
 
 /** Human-readable lock age. */
@@ -1935,6 +3142,52 @@ const COMMENTS_JQ =
 function fetchLockComments(gh, issue) {
   const args = ['issue', 'view', String(issue), '--json', 'comments', '--jq', COMMENTS_JQ];
   return JSON.parse(gh(args));
+}
+
+/**
+ * True only for a branch named `<type>/<issue>-<slug>` (#83): `<type>` and
+ * `<slug>` each start with a lower-case ASCII letter or digit, then
+ * `[a-z0-9._-]*`; exactly one `/`, no whitespace, `<issue>` = `Number(issue)`
+ * exactly. Anchored, so `feat/830-x` is not #83's and an option-shaped value
+ * (`-b…`) never matches. Non-string `name` → false. Pure.
+ *
+ * Lower-case only (#103): on a case-insensitive filesystem `FIX/17-x` and
+ * `fix/17-x` (or `fix/17-X`) share one ref path. It must also pass git's ref
+ * rules the charset leaves open: no `..`, no component ending `.lock`, and no
+ * component ending `.` (Windows drops a trailing dot, so `fix./12-x` collides
+ * with `fix/`).
+ */
+export function isIssueBranch(name, issue) {
+  if (typeof name !== 'string') return false;
+  const n = Number(issue);
+  if (!Number.isSafeInteger(n) || n < 1) return false;
+  const part = '[a-z0-9][a-z0-9._-]*';
+  if (!new RegExp(`^${part}/${n}-${part}$`).test(name)) return false;
+  if (name.includes('..')) return false;
+  return name.split('/').every((c) => !c.endsWith('.lock') && !c.endsWith('.'));
+}
+
+/**
+ * The remote head of issue `<issue>`'s branch, for a CONTINUE's `sdlc:head`
+ * line (#26): the one remote branch named `<type>/<issue>-<slug>` (design's
+ * `docs/<issue>-design` excluded) with a 40-hex sha. Zero or several matches,
+ * or any read/parse failure → null. A read only: never a reason to refuse.
+ */
+function fetchBranchHead(gh, issue) {
+  try {
+    const out = gh([
+      'api', 'repos/{owner}/{repo}/branches', '--paginate',
+      '--jq', '.[] | [.name, .commit.sha] | @tsv',
+    ]);
+    const hits = String(out ?? '').split(/\r?\n/)
+      .map((line) => line.split('\t'))
+      .filter(([name]) => isIssueBranch(name, issue) && name !== `docs/${Number(issue)}-design`);
+    if (hits.length !== 1) return null;
+    const sha = (hits[0][1] ?? '').trim();
+    return FULL_SHA.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2163,21 +3416,53 @@ function cmdEmit(args, { gh, log }) {
   const toIdx = args.indexOf('--to');
   const bodyIdx = args.indexOf('--body');
   const bodyFileIdx = args.indexOf('--body-file');
+  const classIdx = args.indexOf('--class');
+  const auditedIdx = args.indexOf('--audited-sha');
   const toStage = toIdx >= 0 ? args[toIdx + 1] : null;
   const bodyText = bodyIdx >= 0 ? args[bodyIdx + 1] : null;
   const bodyFile = bodyFileIdx >= 0 ? args[bodyFileIdx + 1] : null;
+  const failureClass = classIdx >= 0 ? (args[classIdx + 1] ?? '') : null;
+  const auditedSha = auditedIdx >= 0 ? (args[auditedIdx + 1] ?? '') : null;
   const flagValueIdx = new Set(
-    [toIdx, bodyIdx, bodyFileIdx].filter((i) => i >= 0).map((i) => i + 1),
+    [toIdx, bodyIdx, bodyFileIdx, classIdx, auditedIdx].filter((i) => i >= 0).map((i) => i + 1),
   );
   const positional = args.filter((a, i) => !a.startsWith('--') && !flagValueIdx.has(i));
   const issue = requireIssue(positional[0]);
   const runId = positional[1];
   const outcome = positional[2];
   if (!runId || !outcome) {
-    throw new SdlcError('emit requires a run-id and outcome: sdlc emit <issue> <run-id> <outcome> [--to <stage>] [--body <text>|--body-file <file>]');
+    throw new SdlcError('emit requires a run-id and outcome: sdlc emit <issue> <run-id> <outcome> [--to <stage>] [--class <slug>] [--audited-sha <sha>] [--body <text>|--body-file <file>]');
   }
   if (bodyText !== null && bodyFile !== null) {
     throw new SdlcError('emit takes --body or --body-file, not both');
+  }
+  // Failure class (#26): a category slug, on BOUNCE or CONTINUE only; checked
+  // before any read, so a refusal writes nothing and the claim stays live.
+  if (failureClass !== null) {
+    if (outcome !== 'BOUNCE' && outcome !== 'CONTINUE') {
+      throw new SdlcError(`emit refused: --class applies to BOUNCE or CONTINUE, not ${oneLine(outcome)}`, {
+        next: 'drop --class and rerun; nothing was written.',
+      });
+    }
+    if (!isValidFailureClass(failureClass)) {
+      throw new SdlcError(`emit refused: --class "${oneLine(failureClass).slice(0, 60)}" is not a kebab-case slug of at most 40 characters`, {
+        next: 'rerun with a category name such as red-tests or merge-conflict (never finding detail); nothing was written.',
+      });
+    }
+  }
+  // Audited SHA (#91): on an ADVANCE only, a full lowercase SHA; checked
+  // before any read, so a refusal writes nothing and the claim stays live.
+  if (auditedSha !== null) {
+    if (outcome !== 'ADVANCE') {
+      throw new SdlcError(`emit refused: --audited-sha applies to an ADVANCE from stage:audit, not ${oneLine(outcome)}`, {
+        next: 'drop --audited-sha and rerun; nothing was written.',
+      });
+    }
+    if (!FULL_SHA.test(auditedSha)) {
+      throw new SdlcError('emit refused: --audited-sha must be a full 40-character lowercase hex SHA', {
+        next: 'rerun with the full branch HEAD SHA the audit diff was taken at (git rev-parse HEAD); nothing was written.',
+      });
+    }
   }
 
   // Ownership: only the live claim's winner may settle it. A worker that lost
@@ -2200,12 +3485,76 @@ function cmdEmit(args, { gh, log }) {
   const labels = fetchLabelNames(gh, issue);
   const plan = planEmit(labels, outcome, toStage);
 
+  // Clarification-marker gate (#46, enforcing #29): an intake or design
+  // ADVANCE is refused while a section that lane checks holds an open marker.
+  // It runs before any write, so the claim stays live and the run can PARK.
+  // planEmit has already validated the stage for an ADVANCE; other outcomes
+  // never read it, so a stage-less PARK still works.
+  const fromStage = outcome === 'ADVANCE' ? currentStage(labels) : null;
+  if (fromStage && Object.hasOwn(MARKER_GATED_SECTIONS, fromStage)) {
+    const issueBody = gh(['issue', 'view', issue, '--json', 'body', '--jq', '.body']);
+    const open = findOpenMarkers(issueBody, MARKER_GATED_SECTIONS[fromStage]);
+    if (open.length) {
+      const where = open.map((o) => `## ${o.section}: ${o.count}`).join(', ');
+      throw new SdlcError(
+        `emit refused: #${issue} has open clarification markers (${where}); nothing written`,
+        {
+          next: `PARK instead: sdlc emit ${issue} ${runId} PARK, with every open marker gathered `
+            + 'into one checklist comment, one item per marker with its recommended answer; '
+            + 'ADVANCE only after a trusted human answers and the markers are replaced in place.',
+        },
+      );
+    }
+  }
+
+  // Audited head (#91): audit's ADVANCE records the SHA audit reviewed, and
+  // only when the remote head still is that SHA; a push since, or an
+  // unreadable head, refuses before any write so audit re-reviews.
+  let auditedHead = null;
+  if (fromStage === 'audit') {
+    if (auditedSha === null) {
+      throw new SdlcError(`emit refused: an ADVANCE from stage:audit needs --audited-sha <the HEAD SHA audit reviewed>; nothing written`, {
+        next: `rerun: sdlc emit ${issue} ${runId} ADVANCE --to ship --audited-sha <full SHA of the branch HEAD the audit diff was taken at> with the same body.`,
+      });
+    }
+    const remoteHead = fetchBranchHead(gh, issue);
+    const verdict = checkAuditedHead(auditedSha, remoteHead);
+    if (!verdict.ok) {
+      throw new SdlcError(
+        verdict.reason === 'unreadable'
+          ? `emit refused: could not read the remote head of #${issue}'s issue branch; nothing written`
+          : `emit refused: remote head ${remoteHead.slice(0, 7)} differs from audited ${auditedSha.slice(0, 7)}; nothing written`,
+        {
+          next: verdict.reason === 'unreadable'
+            ? 'retry once; if the branch is missing or several issue branches exist, PARK for a human.'
+            : 'a push landed after the review: re-review at the new head once and emit with its SHA; a second mismatch is a PARK.',
+        },
+      );
+    }
+    auditedHead = auditedSha;
+  } else if (auditedSha !== null) {
+    throw new SdlcError(`emit refused: --audited-sha applies to an ADVANCE from stage:audit, not from ${fromStage ? `stage:${fromStage}` : 'no stage'}`, {
+      next: 'drop --audited-sha and rerun; nothing was written.',
+    });
+  }
+
   // The marker comment precedes the label edit that releases the lock: it is
   // the completion record claim --verify keys off. If that edit then fails,
   // heal reports STALLED but no later claimer can falsely lose to this (now
   // settled) claim.
   const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8') : (bodyText ?? '');
   const marker = `sdlc:emit ${runId} ${outcome}${toStage ? ` → stage:${toStage}` : ''}`;
+  // Progress-stall inputs (#26): attribute lines directly under the marker,
+  // ended by the blank line before the body. Absent attributes leave the
+  // comment exactly as before.
+  const attrs = [];
+  // Audit's ADVANCE records the audited head too (#89, #91): the SHA audit
+  // reviewed, already checked against the remote head above — the post-pass
+  // ship check's base.
+  if (auditedHead) attrs.push(`sdlc:head ${auditedHead}`);
+  else if (outcome === 'CONTINUE') attrs.push(`sdlc:head ${fetchBranchHead(gh, issue) ?? 'unknown'}`);
+  if (failureClass !== null) attrs.push(`sdlc:class ${failureClass}`);
+  const head = [marker, ...attrs].join('\n');
 
   // Ship's terminal ADVANCE (#61): add sdlc:shipped on its own, before anything
   // else, so a missing label refuses the emit with nothing written (the claim
@@ -2223,7 +3572,7 @@ function cmdEmit(args, { gh, log }) {
       });
     }
   }
-  gh(['issue', 'comment', issue, '--body', body ? `${marker}\n\n${body}` : marker]);
+  gh(['issue', 'comment', issue, '--body', body ? `${head}\n\n${body}` : head]);
 
   const addLater = plan.addLabels.filter((l) => !preAdd.includes(l));
   if (plan.removeLabels.length || addLater.length) {
@@ -2310,6 +3659,145 @@ function cmdStageRepair(args, { gh, log }) {
   log(`stage-repair: #${issue} added stage:intake`);
 }
 
+/**
+ * `sdlc trust-park [--apply]` (#88): give each open issue by a positively
+ * untrusted author that has no stage label, is not `sdlc:wip` or
+ * `sdlc:shipped`, and is not vouched, held or already parked a visible
+ * `sdlc:needs-human` park and one fixed comment naming the approve command.
+ * Dry run unless `--apply`. An association outage parks nothing (one
+ * `unavailable` line); an issue whose association is unknown is never a
+ * candidate. Each write is verify-before-write against a live re-read
+ * (`planTrustParkWrite`); the comment is posted once per issue — a trusted
+ * copy already on the issue means the label alone goes back.
+ */
+function cmdTrustPark(args, { gh, log }) {
+  const apply = args.includes('--apply');
+  const { issues, associationsAvailable } = snapshotOpenIssuesWithTrust(gh);
+  const plan = planTrustPark(issues, { available: associationsAvailable });
+  if (!plan.available) {
+    log('trust-park: unavailable — author associations could not be read; nothing parked');
+    return;
+  }
+  const s = plan.skipped;
+  const counts = [
+    ['vouched', s.vouched], ['hold', s.hold], ['needs-human', s['needs-human']],
+    ['wip', s.wip], ['shipped', s.shipped], ['staged', s.staged],
+    ['association unknown', s.unknown],
+  ].filter(([, n]) => n > 0);
+  if (counts.length) log(`trust-park: skipped: ${counts.map(([k, n]) => `${k} ${n}`).join(', ')}`);
+  if (!plan.candidates.length) {
+    log('trust-park: nothing to park');
+    return;
+  }
+  if (!apply) {
+    log(`trust-park: would park ${plan.candidates.map((n) => `#${n}`).join(', ')}`);
+    return;
+  }
+  let parked = 0;
+  let skipped = 0;
+  for (const n of plan.candidates) {
+    const issue = String(n);
+    let write;
+    try {
+      const live = fetchIssueTrust(gh, issue);
+      const comments = fetchLockComments(gh, issue);
+      if (!Array.isArray(comments)) throw new Error('comments are not a list');
+      write = planTrustParkWrite({
+        state: live.state,
+        isPullRequest: live.pullRequest,
+        labels: live.labels,
+        authorAssociation: live.authorAssociation,
+        alreadyCommented: hasTrustParkComment(comments),
+      });
+    } catch (err) {
+      write = { write: false, reason: `could not re-read #${issue} (${oneLine(String(err.message).split('\n')[0])})` };
+    }
+    if (!write.write) {
+      skipped += 1;
+      log(`trust-park: #${issue} skipped — ${write.reason}`);
+      continue;
+    }
+    try {
+      gh(['issue', 'edit', issue, '--add-label', 'sdlc:needs-human']);
+    } catch (err) {
+      skipped += 1;
+      log(`trust-park: #${issue} skipped — label write failed (${oneLine(String(err.message).split('\n')[0])})`);
+      continue;
+    }
+    parked += 1;
+    if (!write.comment) {
+      log(`trust-park: #${issue} parked (comment already present)`);
+      continue;
+    }
+    try {
+      gh(['issue', 'comment', issue, '--body', trustParkComment(issue)]);
+      log(`trust-park: #${issue} parked`);
+    } catch (err) {
+      // The label alone keeps the wait visible; the next cycle sees
+      // sdlc:needs-human and leaves the issue alone.
+      log(`trust-park: #${issue} parked (comment not posted — ${oneLine(String(err.message).split('\n')[0])})`);
+    }
+  }
+  log(`trust-park: parked ${parked}, skipped ${skipped}`);
+}
+
+const VOUCH_TTY_REFUSAL =
+  'vouch refused: run it yourself in a terminal — vouching is a human\'s decision and '
+  + 'automation never does it';
+
+/**
+ * `sdlc vouch <issue>` (#88): a human's approval of an issue by an untrusted
+ * author. Refuses unless stdin is a terminal (checked before any call; a guard
+ * against accidental automated use, beside the rule that automation never
+ * vouches), then
+ * re-reads the issue live and refuses a pull request or a closed issue. A
+ * trusted author, or an issue already vouched with nothing to remove, is a
+ * logged no-op. Otherwise ONE edit adds `sdlc:vouched` and, for the trust park
+ * (`sdlc:needs-human` with zero stage labels, not shipped), removes
+ * `sdlc:needs-human`; a park beside a stage label is left (`planVouch`).
+ */
+function cmdVouch(args, { gh, log, isTTY }) {
+  const atTerminal = typeof isTTY === 'function' ? isTTY() : isTTY;
+  if (atTerminal !== true) {
+    throw new SdlcError(VOUCH_TTY_REFUSAL, {
+      next: 'a human runs this command in their own terminal; never script it.',
+    });
+  }
+  const issue = requireIssue(args[0]);
+  let info;
+  try {
+    info = fetchIssueTrust(gh, issue);
+  } catch (err) {
+    const why = String(err.message).split('\n')[0];
+    throw new SdlcError(`vouch refused: could not read #${issue} (${why})`, {
+      next: 'retry; if it persists, check `gh` auth.',
+    });
+  }
+  const plan = planVouch({
+    state: info.state,
+    isPullRequest: info.pullRequest,
+    labels: info.labels,
+    authorAssociation: info.authorAssociation,
+  });
+  const leftNote = 'sdlc:needs-human left in place — the issue has a stage label or is shipped, '
+    + 'so the park may be for another reason';
+  if (plan.action === 'refuse') {
+    throw new SdlcError(plan.reason === 'pull request'
+      ? `vouch refused: #${issue} is a pull request, not an issue`
+      : `vouch refused: #${issue} is not open`);
+  }
+  if (plan.action === 'noop') {
+    log(plan.reason === 'trusted'
+      ? `vouch: #${issue} is by a trusted author — nothing to do`
+      : `vouch: #${issue} already ${VOUCHED_LABEL} — nothing to do${plan.parkLeft ? `; ${leftNote}` : ''}`);
+    return;
+  }
+  const editArgs = ['issue', 'edit', issue, '--add-label', VOUCHED_LABEL];
+  if (plan.removePark) editArgs.push('--remove-label', 'sdlc:needs-human');
+  gh(editArgs);
+  log(`vouch: #${issue} vouched${plan.removePark ? '; trust park removed' : ''}${plan.parkLeft ? `; ${leftNote}` : ''}`);
+}
+
 function cmdContext(args, { gh, git, log }) {
   const issue = requireIssue(args[0]);
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
@@ -2332,13 +3820,17 @@ function cmdContext(args, { gh, git, log }) {
     log(`prs (head ${branch}): none`);
   }
   // Advisory only (core bounce cap): never fail a worker's context step over it.
+  // The progress line (#26) shares the same single comments read.
   try {
-    const bounces = summarizeBounces(fetchLockComments(gh, issue));
+    const comments = fetchLockComments(gh, issue);
+    const bounces = summarizeBounces(comments);
     log(bounces.length
       ? `bounces: ${bounces.map((b) => `${b.from}→${b.to} ×${b.count}`).join(', ')}`
       : 'bounces: none');
+    log(`progress: ${formatProgressLine(detectProgressStalls(comments))}`);
   } catch {
     log('bounces: unavailable');
+    log('progress: unavailable');
   }
 }
 
@@ -2436,7 +3928,7 @@ function cmdThread(args, { gh, log }) {
   for (const line of lines) log(line);
 }
 
-function cmdWorktree(args, { git, log }) {
+function cmdWorktree(args, { git, log, files = fs }) {
   const issue = requireIssue(args[0]);
   // The sweep only matches canonical numbers (`matchIssueWorktree`), so never
   // create a tree it could not find again.
@@ -2445,7 +3937,23 @@ function cmdWorktree(args, { git, log }) {
       `worktree: issue number must be a positive integer without leading zeros, got "${args[0]}"`,
     );
   }
-  const branch = args[1] ?? `feat/${issue}`;
+  // No default branch (#83): the CLI cannot know a slug, and a branch off the
+  // `<type>/<N>-<slug>` convention is invisible to everything keyed on it.
+  // Both refusals come before any git call.
+  const form = `<type>/${issue}-<slug>`;
+  const next = `rerun as \`sdlc worktree ${issue} ${form}\`, e.g. fix/${issue}-short-name`;
+  const branch = args[1];
+  if (branch === undefined || branch === '') {
+    throw new SdlcError(`worktree: a branch is required (sdlc worktree ${issue} ${form})`, { next });
+  }
+  if (!isIssueBranch(branch, issue)) {
+    throw new SdlcError(
+      `worktree: branch "${oneLine(branch)}" does not match ${form} for #${issue} `
+        + '(lower-case ASCII letters, digits, ".", "_" and "-" only; no "..", '
+        + 'and no part ending in "." or ".lock")',
+      { next },
+    );
+  }
   // The MAIN checkout, not `root`: run from an issue worktree, `root` is
   // `<repo>-wt/<N>` and would derive a different WORKTREE_ROOT.
   const main = resolveMainCheckout(git);
@@ -2456,6 +3964,48 @@ function cmdWorktree(args, { git, log }) {
   }
   const mainRoot = main.root;
   const target = issueWorktreePath(mainRoot, issue);
+  // A repeat call (#103): read what is already registered before any fetch,
+  // so a refused repeat mutates nothing and never fails inside git (exit 70).
+  const exists = (p) => (files?.existsSync ?? fs.existsSync)(p);
+  let porcelain;
+  try {
+    porcelain = git(['worktree', 'list', '--porcelain']);
+  } catch (err) {
+    throw new SdlcError(
+      `worktree: could not read the worktree list (${oneLine(String(err.message).split('\n')[0])})`,
+      { next: 'retry; if it persists, run `git worktree list` by hand and fix what it reports.' },
+    );
+  }
+  const found = findWorktreeFor(porcelain, mainRoot, issue, branch);
+  const b = oneLine(branch);
+  if (found.kind === 'same') {
+    if (!exists(target)) {
+      throw new SdlcError(
+        `worktree: ${target} is registered on ${b} but its directory is missing`,
+        { next: 'run `git worktree prune` to drop the stale registration, then rerun this command.' },
+      );
+    }
+    log(`worktree: ${target} (branch ${b}) already present — nothing to do`);
+    linkWorktreeNodeModules(mainRoot, target, log);
+    return;
+  }
+  if (found.kind === 'other-branch' || found.kind === 'detached') {
+    const on = found.kind === 'detached' ? 'detached HEAD' : oneLine(found.branch);
+    throw new SdlcError(`worktree: ${target} already exists on ${on}, not ${b}`, {
+      next: 'use the existing tree\'s branch, or remove that tree with `git worktree remove` once its work is merged.',
+    });
+  }
+  if (found.kind === 'held-elsewhere') {
+    throw new SdlcError(
+      `worktree: branch "${b}" is already checked out at ${oneLine(found.path)}`,
+      { next: 'treat it as a lost claim race and release the lock (sdlc/README.md, WORK: worktree isolation).' },
+    );
+  }
+  if (exists(target)) {
+    throw new SdlcError(`worktree: ${target} exists but is not a registered worktree`, {
+      next: 'inspect and remove the directory by hand, or run `git worktree prune` if it is a stale registration.',
+    });
+  }
   git(['fetch', 'origin']);
   // Reuse an existing branch if present; otherwise create it off the default branch.
   const existing = git(['branch', '--list', branch]).trim();
@@ -2537,6 +4087,118 @@ function cmdDupCheck(args, { gh, log }) {
   }
   log('dup-check: judge each — the CLI ranks, you decide. Exit 2 = candidates found.');
   process.exitCode = 2; // candidates found — caller must judge
+}
+
+/**
+ * `sdlc discover <origin> <run-id> <file> [--apply]` (#19): file a worker's
+ * out-of-scope findings as new `stage:intake` issues on `sdlc:hold` linked to
+ * the origin, or note them on a worker-judged duplicate. Dry run by default;
+ * `--apply` writes. Every refusal is checked before the first write. Writes are
+ * only `issue create` (exactly `--label stage:intake --label sdlc:hold`, in that
+ * one call, so the issue is never eligible before a human removes the hold —
+ * #94), `issue comment` on a `duplicate_of`
+ * issue, and one record comment on the origin per write — never a label edit,
+ * a close, or anything touching the origin's lock or outcome.
+ */
+function cmdDiscover(args, { gh, log }) {
+  const apply = args.includes('--apply');
+  const unknown = args.filter((a) => a.startsWith('--') && a !== '--apply');
+  const usage = 'sdlc discover <issue> <run-id> <file> [--apply]';
+  if (unknown.length) throw new SdlcError(`discover: unknown flag ${oneLine(unknown[0])}: ${usage}`);
+  const positional = args.filter((a) => !a.startsWith('--'));
+  const origin = requireIssue(positional[0]);
+  const runId = positional[1];
+  const file = positional[2];
+  if (!runId || !file || positional.length > 3) throw new SdlcError(`discover requires an issue, a run-id and a file: ${usage}`);
+  if (!isValidRunId(runId)) throw new SdlcError(`discover refused: "${oneLine(runId)}" is not a valid run-id`);
+
+  // Ownership: the same live-claim rule as emit. Only the worker holding the
+  // claim, inside its pass, may file.
+  const comments = fetchLockComments(gh, origin);
+  const verdict = planClaimVerify(comments, runId, fetchClaimBoundary(gh, origin));
+  if (!verdict.won) {
+    throw new SdlcError(
+      verdict.reason === 'own claim not found'
+        ? `discover refused: no live sdlc:claim for ${runId} on #${origin} (already settled or never claimed); nothing written`
+        : `discover refused: #${origin} is owned by ${verdict.winner}, not ${runId}; nothing written`,
+      { next: 'file discoveries only while you own the claim, before your EMIT; list them in the emit body instead.' },
+    );
+  }
+  const stage = currentStage(fetchLabelNames(gh, origin));
+  if (!DISCOVERY_STAGES.includes(stage)) {
+    throw new SdlcError(
+      `discover refused: #${origin} is at stage:${stage}; discoveries are filed from ${DISCOVERY_STAGES.map((s) => `stage:${s}`).join(', ')} only; nothing written`,
+    );
+  }
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    throw new SdlcError(`discover refused: could not read ${oneLine(file)} (${String(err.message).split('\n')[0]}); nothing written`);
+  }
+  const entries = parseDiscoveries(text);
+  if (entries.length === 0) {
+    log('discover: nothing to file');
+    return;
+  }
+  let openIssues;
+  try {
+    openIssues = fetchIssueGraph(gh, 'OPEN', { withBody: true });
+  } catch (err) {
+    throw new SdlcError(`discover refused: could not read open issues for the dup-search (${String(err.message).split('\n')[0]}); nothing written`, {
+      next: 'retry; if it persists, list the discoveries in the emit body only.',
+    });
+  }
+  const plan = planDiscoveries({ origin, runId, entries, records: parseDiscoveryRecords(comments), openIssues });
+  const byNumber = new Map(openIssues.map((i) => [Number(i.number), i]));
+  const candidateLine = (c) => {
+    const i = byNumber.get(c.number);
+    return isIssueTrusted(i)
+      ? `    candidate #${c.number} ${oneLine(c.title)} (score ${c.score})`
+      : `    candidate #${c.number} [title withheld: untrusted, not ${VOUCHED_LABEL}] (score ${c.score})`;
+  };
+
+  if (!apply) {
+    for (const p of plan) {
+      const what = {
+        file: `would file at stage:intake on ${HOLD_LABEL}`,
+        note: `would note on #${p.target}`,
+        existing: `existing${p.target != null ? ` #${p.target}` : ''}`,
+        overflow: 'over cap, would not file',
+      }[p.action];
+      log(`discover: ${p.key} ${what} — ${oneLine(p.title)}`);
+      for (const c of p.candidates) log(candidateLine(c));
+    }
+    log('discover: dry run — judge each candidate (set duplicate_of for a real duplicate), then re-run with --apply.');
+    return;
+  }
+
+  const writes = plan.filter((p) => p.action === 'file' || p.action === 'note');
+  const overflow = plan.filter((p) => p.action === 'overflow');
+  const lastWrite = writes[writes.length - 1];
+  for (const p of writes) {
+    if (p.action === 'file') {
+      const out = gh([
+        'issue', 'create', '--title', p.title,
+        '--body', discoveryIssueBody({ origin, key: p.key, body: p.body, candidates: p.candidates }),
+        '--label', 'stage:intake', '--label', HOLD_LABEL,
+      ]);
+      const m = String(out ?? '').match(/\/issues\/(\d+)\s*$/);
+      p.target = m ? Number(m[1]) : null;
+    } else {
+      gh(['issue', 'comment', String(p.target), '--body', discoveryNoteBody({ origin, key: p.key, title: p.title, body: p.body })]);
+    }
+    gh(['issue', 'comment', origin, '--body', discoveryRecordBody(runId, p === lastWrite ? [p, ...overflow] : [p])]);
+  }
+  for (const p of plan) {
+    const what = {
+      file: `filed ${p.target != null ? `#${p.target}` : '(issue number not read)'} on ${HOLD_LABEL}`,
+      note: `noted on #${p.target}`,
+      existing: `existing${p.target != null ? ` #${p.target}` : ''}`,
+      overflow: 'over cap, not filed',
+    }[p.action];
+    log(`discover: ${p.key} ${what} — ${oneLine(p.title)}`);
+  }
 }
 
 function cmdGate(args, { gh, log }) {
@@ -2866,11 +4528,15 @@ function cmdLanes(args, { gh, log }) {
 /** A `heal` STALLED line's verdict; the live claim's owner follows it (#62). */
 const HEAL_STALLED = `STALLED — still carries ${WIP_LABEL}; worker did not emit an outcome.`;
 
-function cmdHeal(args, { gh, log }) {
+function cmdHeal(rawArgs, { gh, log }) {
   // Three forms:
   //   heal <lane> <issue>  explicit issue, lane advisory (self-heal after a known worker)
   //   heal <issue>         explicit issue, no lane
   //   heal <lane>          NO issue → auto-discover every stalled wip issue in the lane
+  // `--progress` (#26, issue forms only) adds the progress-stall check; without
+  // it the output and the reads are unchanged.
+  const progress = rawArgs.includes('--progress');
+  const args = rawArgs.filter((a) => a !== '--progress');
   const isIssueArg = (a) => /^#?\d+$/.test(String(a ?? ''));
   let lane = null;
   let issueArg = null;
@@ -2880,6 +4546,10 @@ function cmdHeal(args, { gh, log }) {
   } else if (args.length === 1) {
     if (isIssueArg(args[0])) issueArg = args[0];
     else lane = args[0];
+  }
+
+  if (progress && !issueArg) {
+    throw new SdlcError('heal --progress needs an issue: sdlc heal [<lane>] <issue> --progress');
   }
 
   if (issueArg) {
@@ -2893,6 +4563,22 @@ function cmdHeal(args, { gh, log }) {
       log(`heal: #${issue}${laneNote} ${HEAL_STALLED} ${ownerNote(gh, issue)}`);
     } else {
       log(`heal: #${issue}${laneNote} OK — lock cleared; ${stagesOf(labels)[0] ? `now stage:${stagesOf(labels)[0]}` : 'no stage label'}.`);
+    }
+    if (progress) {
+      // Advisory (#26): an unreadable history is `unavailable`, never a trip.
+      let stalls = null;
+      try {
+        stalls = detectProgressStalls(fetchLockComments(gh, issue));
+      } catch {
+        stalls = null;
+      }
+      if (stalls === null) log(`heal: #${issue}${laneNote} progress unavailable`);
+      else if (stalls.length === 0) log(`heal: #${issue}${laneNote} progress OK`);
+      else {
+        for (const s of stalls) {
+          log(`heal: #${issue}${laneNote} progress-stall ${formatProgressLine([s])}`);
+        }
+      }
     }
     return;
   }
@@ -2912,6 +4598,406 @@ function cmdHeal(args, { gh, log }) {
   for (const number of stalled) {
     log(`heal: #${number} (${lane}) ${HEAL_STALLED} ${ownerNote(gh, number)}`);
   }
+}
+
+const POST_CHECK_USAGE =
+  'post-check --capture <run-id> | post-check --idle <run-id> | post-check <lane> <issue> <run-id> '
+  + '[--head <sha>] [--audited-sha <sha>] [--doc-path <path>]... [--apply]';
+
+/**
+ * Check 1 (main-checkout), shared by the per-issue form and `--idle` (#91) so
+ * the two never drift: the run's capture against the main checkout's status
+ * now. `{ result: pass|warn|unavailable, detail, changed: [entry], captured }`
+ * (`captured` false when no capture could be read). Never fails.
+ */
+function compareMainCheckout({ files, gitm, mainRoot, runId }) {
+  let captured = null;
+  try {
+    if (mainRoot) captured = files.readFileSync(statusCapturePath(mainRoot, runId), 'utf8');
+  } catch {
+    captured = null;
+  }
+  if (captured === null) {
+    return { result: 'unavailable', detail: 'no status capture for this run-id', changed: [], captured: false };
+  }
+  try {
+    const diff = diffStatusLines(captured, gitm(['status', '--porcelain']));
+    if (!diff.added.length && !diff.removed.length) {
+      return { result: 'pass', detail: null, changed: [], captured: true };
+    }
+    return {
+      result: 'warn',
+      detail: `main checkout changed (${diff.added.length} entries added, ${diff.removed.length} removed)`,
+      changed: [...diff.added, ...diff.removed],
+      captured: true,
+    };
+  } catch {
+    return { result: 'unavailable', detail: 'git status failed', changed: [], captured: true };
+  }
+}
+
+/** A `--doc-path` value: repo-relative, no `..` segment, no backslash, not absolute. */
+function isSafeDocPath(p) {
+  return typeof p === 'string' && p !== '' && !/^[\\/]/.test(p) && !/^[A-Za-z]:/.test(p)
+    && !p.includes('\\') && !p.split('/').includes('..') && !LINE_BREAK.test(p);
+}
+
+/** The main checkout's root for `post-check` / `held-finding`; refuses when unresolvable. */
+function requireMainRoot(git, op) {
+  const main = resolveMainCheckout(git);
+  if (main.error) {
+    throw new SdlcError(`${op} refused: could not resolve the main checkout (${main.error})`);
+  }
+  return main.root;
+}
+
+/** Parse `git log --format=%x00%H %P --name-only` output into `[{ sha, parents, files }]`. */
+function parseNameOnlyLog(out) {
+  return String(out ?? '').split('\0').filter((chunk) => chunk.trim() !== '').map((chunk) => {
+    const lines = chunk.split(/\r?\n/);
+    const [sha, ...parents] = lines[0].trim().split(/\s+/);
+    return { sha, parents, files: lines.slice(1).map((l) => l.trim()).filter(Boolean) };
+  });
+}
+
+/**
+ * Check 5 (ship-evidence) I/O: labels, PR state, and the commits after the
+ * audited SHA. Returns `{ result, detail }`; any sub-check failing fails, else
+ * any missing input makes it unavailable.
+ */
+function runShipEvidence({ gh, gitm, issue, labels, comments, auditedFlag, docPaths }) {
+  const fails = [];
+  const missing = [];
+  if (!labels.includes(SHIPPED_LABEL) || stagesOf(labels).length) {
+    fails.push(`labels are not ${SHIPPED_LABEL} with no stage label`);
+  }
+  const audited = auditedFlag ?? auditedHeadFrom(comments);
+  if (!audited) missing.push('no audited SHA');
+  if (!docPaths.length) missing.push('no --doc-path');
+  let branch = null;
+  try {
+    const sole = soleIssueBranch(gitm(['ls-remote', '--heads', 'origin']), issue);
+    if (sole.branch) branch = sole.branch;
+    else missing.push(`${sole.count} issue branches on origin`);
+  } catch {
+    missing.push('ls-remote failed');
+  }
+  if (branch) {
+    try {
+      const state = String(gh(['pr', 'view', branch, '--json', 'state', '--jq', '.state'])).trim();
+      if (state !== 'OPEN') fails.push(`PR is ${state || 'missing'}`);
+    } catch {
+      missing.push('PR state unreadable');
+    }
+  }
+  if (branch && audited && docPaths.length) {
+    try {
+      gitm(['fetch', 'origin', '--quiet']);
+      const commits = parseNameOnlyLog(gitm([
+        'log', '--format=%x00%H %P', '--name-only', `${audited}..origin/${branch}`,
+        '--not', `origin/${DEFAULT_BRANCH}`,
+      ]));
+      const remerge = {};
+      for (const c of commits.filter((x) => x.parents.length > 1)) {
+        try {
+          remerge[c.sha] = gitm(['show', '--remerge-diff', '--format=', '--name-only', c.sha])
+            .split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        } catch {
+          // Old git: judge the merge on its first-parent diff, un-reviewed (lanes/ship.md).
+          remerge[c.sha] = null;
+          try {
+            c.files = gitm(['diff', '--name-only', `${c.sha}^1`, c.sha])
+              .split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          } catch {
+            c.files = ['(unreadable merge)'];
+          }
+        }
+      }
+      const verdict = classifyShipCommits(commits, remerge, docPaths);
+      if (verdict.result === 'fail') {
+        fails.push(`non-doc commits after ${audited.slice(0, 7)}: `
+          + verdict.offending.map((s) => s.slice(0, 7)).join(', '));
+      }
+    } catch {
+      missing.push('commit history unreadable');
+    }
+  }
+  if (fails.length) return { result: 'fail', detail: fails.join('; ') };
+  if (missing.length) return { result: 'unavailable', detail: missing.join('; ') };
+  return { result: 'pass', detail: null };
+}
+
+/**
+ * `sdlc post-check` (#89): the dispatcher's five post-pass checks on one
+ * non-IDLE worker result.
+ *
+ *   post-check --capture <run-id>   write the main checkout's `git status
+ *                                    --porcelain` to `.git/sdlc-status/<run-id>.txt`
+ *                                    (run immediately before the worker spawns)
+ *   post-check --idle <run-id>      an IDLE result (#91): check 1 only, then
+ *                                    delete that run's capture; no tracker call
+ *   post-check <lane> <issue> <run-id> [--head <sha>] [--audited-sha <sha>]
+ *              [--doc-path <p>]... [--apply]
+ *
+ * Prints one line per check (`POST_CHECKS` order), the main-checkout changed
+ * entries, a verdict line and `notes` lines for warn/unavailable. Only `fail`
+ * parks, and only with `--apply` (verify-before-write, `planPostCheckPark`,
+ * which also skips when another run has recorded a newer outcome, #91);
+ * the park comment names check names only. With `--apply` the capture file is
+ * then deleted unless the worker still holds its lock. Exit 0 unless refused.
+ */
+function cmdPostCheck(args, { gh, git, log, files }) {
+  if (args[0] === '--capture') {
+    if (args.length !== 2) throw new SdlcError(`post-check: usage: ${POST_CHECK_USAGE}`);
+    const runId = args[1];
+    requirePathParts(null, runId, 'post-check');
+    const mainRoot = requireMainRoot(git, 'post-check');
+    const status = git(['-C', mainRoot, 'status', '--porcelain']);
+    const file = statusCapturePath(mainRoot, runId);
+    files.mkdirSync(path.dirname(file), { recursive: true });
+    files.writeFileSync(file, status);
+    const n = diffStatusLines('', status).added.length;
+    log(`post-check: captured main-checkout status for ${runId} (${n} entries)`);
+    return;
+  }
+  if (args[0] === '--idle') {
+    // An IDLE result (#91): no issue, so only the main-checkout comparison,
+    // then the run's own capture file is deleted. No tracker read or write.
+    if (args.length !== 2) throw new SdlcError(`post-check: usage: ${POST_CHECK_USAGE}`);
+    const runId = args[1];
+    requirePathParts(null, runId, 'post-check');
+    const mainRoot = requireMainRoot(git, 'post-check');
+    const gitm = (a) => git(['-C', mainRoot, ...a]);
+    const main = compareMainCheckout({ files, gitm, mainRoot, runId });
+    log(`post-check: idle ${runId} main-checkout ${main.result}${main.detail ? ` — ${oneLine(main.detail)}` : ''}`);
+    for (const entry of main.changed) log(`post-check: idle ${runId} main-checkout changed ${oneLine(entry)}`);
+    if (main.captured) {
+      try {
+        files.rmSync(statusCapturePath(mainRoot, runId), { force: true });
+        log(`post-check: idle ${runId} capture deleted`);
+      } catch (err) {
+        log(`post-check: idle ${runId} capture not deleted — ${oneLine(String(err.message).split('\n')[0])}`);
+      }
+    }
+    return;
+  }
+
+  const flags = { '--head': null, '--audited-sha': null };
+  const docPaths = [];
+  let apply = false;
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--apply') apply = true;
+    else if (a === '--doc-path') docPaths.push(args[++i]);
+    else if (a in flags) flags[a] = args[++i] ?? '';
+    else if (a.startsWith('--')) throw new SdlcError(`post-check: unknown flag "${oneLine(a).slice(0, 40)}"; usage: ${POST_CHECK_USAGE}`);
+    else positional.push(a);
+  }
+  if (positional.length !== 3) throw new SdlcError(`post-check: usage: ${POST_CHECK_USAGE}`);
+  const [lane, issueArg, runId] = positional;
+  if (!WORKER_LANES.includes(lane)) {
+    throw new SdlcError(`post-check: unknown lane "${oneLine(lane).slice(0, 40)}" (valid: ${WORKER_LANES.join(', ')})`, { next: NEXT_PICK_LISTED });
+  }
+  const issue = String(issueArg).replace(/^#/, '');
+  requirePathParts(issue, runId, 'post-check');
+  for (const [flag, value] of Object.entries(flags)) {
+    if (value !== null && !POST_CHECK_SHA.test(value)) {
+      throw new SdlcError(`post-check: ${flag} must be 7 to 40 lowercase hex characters`);
+    }
+  }
+  for (const p of docPaths) {
+    if (!isSafeDocPath(p)) {
+      throw new SdlcError('post-check: --doc-path must be a repo-relative path with forward slashes and no ".." segment');
+    }
+  }
+
+  let info;
+  let comments;
+  try {
+    info = fetchIssueTrust(gh, issue);
+    if (!Number.isInteger(info.number) || !info.state) throw new Error('not an issue payload');
+    comments = fetchLockComments(gh, issue);
+    if (!Array.isArray(comments)) throw new Error('comments are not a list');
+  } catch (err) {
+    const why = String(err.message).split('\n')[0];
+    throw new SdlcError(`post-check refused: could not read #${issue} (${why}); nothing written`, {
+      next: 'retry once; if it persists, check `gh` auth and record the check as not run.',
+    });
+  }
+
+  const resolved = resolveMainCheckout(git);
+  const mainRoot = resolved.root ?? null;
+  const gitm = (a) => git(mainRoot ? ['-C', mainRoot, ...a] : a);
+  const results = {};
+  let skipAll = null;
+  let stillLocked = false;
+  if (info.labels.includes(WIP_LABEL)) {
+    let owner = null;
+    try {
+      owner = liveClaimOwner(comments, lastUnlabeledAt(fetchTimeline(gh, issue), WIP_LABEL));
+    } catch {
+      owner = liveClaimOwner(comments);
+    }
+    if (owner === runId) {
+      stillLocked = true;
+      skipAll = "still locked (self-heal's domain)";
+    }
+  }
+  const outcome = skipAll ? null : findRunOutcome(comments, runId);
+  if (!skipAll && !outcome) skipAll = `no outcome record by ${runId}`;
+
+  const changed = [];
+  if (skipAll) {
+    for (const check of POST_CHECKS) results[check] = { result: 'skip', detail: skipAll };
+  } else {
+    // 1. main-checkout — never fails: a human may edit the main checkout meanwhile.
+    const main = compareMainCheckout({ files, gitm, mainRoot, runId });
+    results['main-checkout'] = { result: main.result, detail: main.detail };
+    changed.push(...main.changed);
+    // 2. claim-before-outcome
+    results['claim-before-outcome'] = checkClaimBeforeOutcome(comments, runId);
+    // 3. remote-head
+    if (flags['--head'] === null) {
+      results['remote-head'] = { result: 'skip', detail: 'no head reported' };
+    } else {
+      try {
+        results['remote-head'] = matchRemoteHead(gitm(['ls-remote', '--heads', 'origin']), issue, flags['--head']);
+      } catch {
+        results['remote-head'] = { result: 'unavailable', detail: 'ls-remote failed' };
+      }
+    }
+    // 4. intake-sections
+    if (lane === 'intake' && outcome.outcome === 'ADVANCE') {
+      const h = checkIntakeHeadings(info.body);
+      results['intake-sections'] = h.result === 'pass'
+        ? { result: 'pass', detail: null }
+        : { result: 'fail', detail: `missing heading(s) ${h.missing.join(', ')} at line start` };
+    } else {
+      results['intake-sections'] = { result: 'skip', detail: 'not an intake ADVANCE' };
+    }
+    // 5. ship-evidence
+    if (lane === 'ship' && outcome.outcome === 'ADVANCE' && outcome.to === null) {
+      results['ship-evidence'] = runShipEvidence({
+        gh, gitm, issue, labels: info.labels, comments, auditedFlag: flags['--audited-sha'], docPaths,
+      });
+    } else {
+      results['ship-evidence'] = { result: 'skip', detail: "not ship's terminal ADVANCE" };
+    }
+  }
+
+  for (const check of POST_CHECKS) log(formatPostCheckLine(issue, lane, check, results[check]));
+  for (const entry of changed) log(`post-check: #${issue} (${lane}) main-checkout changed ${oneLine(entry)}`);
+  const failed = POST_CHECKS.filter((c) => results[c].result === 'fail');
+  log(failed.length
+    ? `post-check: #${issue} (${lane}) FAILED ${failed.join(', ')}`
+    : `post-check: #${issue} (${lane}) OK`);
+  for (const check of POST_CHECKS.filter((c) => ['warn', 'unavailable'].includes(results[c].result))) {
+    const r = results[check];
+    log(`post-check: #${issue} (${lane}) notes ${check}: ${r.result}${r.detail ? ` — ${oneLine(r.detail)}` : ''}`);
+  }
+  if (!apply) return;
+
+  if (failed.length) {
+    // Verify-before-write: re-read state, labels and the live owner now.
+    let plan;
+    try {
+      const live = fetchIssueTrust(gh, issue);
+      const owner = live.labels.includes(WIP_LABEL)
+        ? fetchLiveOwner(gh, issue, fetchTimeline(gh, issue))
+        : null;
+      const newerOutcome = newerOutcomeRunId(fetchLockComments(gh, issue), runId);
+      plan = planPostCheckPark({ state: live.state, labels: live.labels, owner, newerOutcome }, runId);
+    } catch (err) {
+      plan = { write: false, reason: `could not re-read #${issue}` };
+    }
+    if (plan.write) {
+      gh(['issue', 'edit', issue, '--add-label', 'sdlc:needs-human']);
+      gh(['issue', 'comment', issue, '--body',
+        `sdlc-dispatch: post-pass check failed — ${failed.join(', ')} (worker ${runId}); parked for human review.`]);
+      log(`post-check: #${issue} parked (+sdlc:needs-human)`);
+    } else {
+      log(`post-check: #${issue} park skipped — ${plan.reason}`);
+    }
+  }
+  if (!stillLocked && mainRoot) {
+    try {
+      files.rmSync(statusCapturePath(mainRoot, runId), { force: true });
+    } catch (err) {
+      log(`post-check: #${issue} capture not deleted — ${oneLine(String(err.message).split('\n')[0])}`);
+    }
+  }
+}
+
+/**
+ * `sdlc held-finding <issue> <run-id> [--file <path>]` (#89): the private sink
+ * for a worker's held security-sensitive finding. Reads the detail from the
+ * `--file` path (the dispatcher's form: the text never passes through a shell
+ * string) or else from stdin (manual use), writes it verbatim to
+ * `<main>/.git/sdlc-held/<utc>-<issue>-<run-id>.md` (directory mode 0o700,
+ * exclusive create, file mode 0o600 — both best-effort on Windows) and prints
+ * only the path. No `gh` call, no git write: the detail never reaches the
+ * tracker or stdout. The `--file` source is read, never modified or deleted.
+ */
+function cmdHeldFinding(args, { git, log, files, readStdin, now }) {
+  const usage = 'held-finding requires an issue and a run-id: sdlc held-finding <issue> <run-id> [--file <path>] (detail in the file, else on stdin)';
+  const positional = [];
+  let source = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    let value;
+    if (a === '--file') {
+      if (i + 1 >= args.length) throw new SdlcError('held-finding: --file needs a path');
+      value = String(args[++i]);
+    } else if (a.startsWith('--file=')) {
+      value = a.slice('--file='.length);
+    } else if (a.startsWith('-')) {
+      throw new SdlcError(`held-finding: unknown option ${oneLine(a)}`);
+    } else {
+      positional.push(a);
+      continue;
+    }
+    if (source !== null) throw new SdlcError('held-finding: --file given more than once');
+    if (value === '' || /[\x00-\x1f\x7f]/.test(value)) {
+      throw new SdlcError('held-finding: --file needs a non-empty path with no control characters');
+    }
+    source = value;
+  }
+  if (positional.length !== 2) throw new SdlcError(usage);
+  const issue = positional[0].replace(/^#/, '');
+  const runId = positional[1];
+  requirePathParts(issue, runId, 'held-finding');
+  const mainRoot = requireMainRoot(git, 'held-finding');
+  let detail;
+  if (source !== null) {
+    try {
+      detail = String(files.readFileSync(source, 'utf8') ?? '');
+    } catch (err) {
+      throw new SdlcError(`held-finding refused: cannot read --file (${oneLine(String(err?.code ?? err?.message ?? err))}); nothing written`, {
+        next: "write the worker's held_finding text to that file with a file-write tool, then rerun.",
+      });
+    }
+  } else {
+    detail = String(readStdin() ?? '');
+  }
+  if (detail.trim() === '') {
+    throw new SdlcError(`held-finding refused: no detail ${source !== null ? 'in --file' : 'on stdin'}; nothing written`, {
+      next: "write the worker's held_finding text to a scratch file and pass it with --file.",
+    });
+  }
+  const file = heldFindingPath(mainRoot, issue, runId, now());
+  files.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  try {
+    files.writeFileSync(file, detail, { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      throw new SdlcError(`held-finding refused: ${file} already exists; nothing written`, {
+        next: 'rerun in a second; the file name carries the UTC second.',
+      });
+    }
+    throw err;
+  }
+  log(`held-finding: #${issue} held at ${file}`);
 }
 
 /**
@@ -3118,8 +5204,8 @@ function readInstallStamp(mainRoot) {
 /** Record the installed lockfile hash; a failure to stamp is reported, never fatal. */
 function writeInstallStamp(mainRoot, lockHash) {
   try {
-    // A zero-dependency project's `npm install` creates no node_modules, so
-    // make the stamp's directory: otherwise every cycle reinstalls.
+    // Local adaptation (upstream model-repo#102): a zero-dependency project's
+    // `npm install` creates no node_modules, so make the stamp's directory.
     const stampPath = path.join(mainRoot, ...INSTALL_STAMP_PATH);
     fs.mkdirSync(path.dirname(stampPath), { recursive: true });
     fs.writeFileSync(
@@ -3231,9 +5317,18 @@ function cmdGitMaint(args, deps) {
     log(`${DEFAULT_BRANCH} update: skipped (${String(err.message).split('\n')[0]})`);
   }
 
+  // Branches checked out in any worktree: neither prune pass may delete one or
+  // its case-folded twin (#103). Unreadable → prune nothing.
+  const held = readHeldBranches(git);
+  if (held.error) {
+    log(`pruned: skipped (worktree list unavailable — ${held.error})`);
+    logOpenPrs({ gh, log });
+    return;
+  }
+
   // Ancestry-merged prune.
   const merged = git(['branch', '--merged', DEFAULT_BRANCH]).split(/\r?\n/);
-  const candidates = planBranchPrune(merged, current);
+  const candidates = planBranchPrune(merged, current, held.branches);
   const pruned = [];
   for (const b of candidates) {
     try {
@@ -3247,7 +5342,7 @@ function cmdGitMaint(args, deps) {
   log(pruned.length ? `pruned (ancestry-merged): ${pruned.join(', ')}` : 'pruned (ancestry-merged): none');
 
   // Squash-merged prune (3-condition safety).
-  const gone = parseGoneBranches(git(['branch', '-vv']), current);
+  const gone = parseGoneBranches(git(['branch', '-vv']), current, held.branches);
   const squashPruned = [];
   const leftGone = [];
   for (const b of gone) {
@@ -3313,10 +5408,18 @@ function gitMaintDryRun({ git, gh, log }) {
     }
   }
 
+  const held = readHeldBranches(git);
+  if (held.error) {
+    log(`would prune: skipped (worktree list unavailable — ${held.error})`);
+    logOpenPrs({ gh, log });
+    log(`git-maint: dry run — re-run with --apply to update ${DEFAULT_BRANCH} and delete the listed branches.`);
+    return;
+  }
+
   // Ancestry-merged candidates (same double check as --apply, minus the delete).
   const merged = git(['branch', '--merged', mergeRef]).split(/\r?\n/);
   const wouldPrune = [];
-  for (const b of planBranchPrune(merged, current)) {
+  for (const b of planBranchPrune(merged, current, held.branches)) {
     try {
       git(['merge-base', '--is-ancestor', b, mergeRef]);
       wouldPrune.push(b);
@@ -3329,7 +5432,7 @@ function gitMaintDryRun({ git, gh, log }) {
   // Squash-merged candidates (3-condition safety, read-only).
   const wouldSquash = [];
   const leftGone = [];
-  for (const b of parseGoneBranches(git(['branch', '-vv']), current)) {
+  for (const b of parseGoneBranches(git(['branch', '-vv']), current, held.branches)) {
     try {
       const pr = JSON.parse(gh(['pr', 'view', b, '--json', 'state,headRefOid']));
       const localTip = git(['rev-parse', b]).trim();
@@ -3420,59 +5523,78 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
       strays = [];
     }
 
-    // branchGone: no branch ref, OR the branch's PR is MERGED. Ancestry alone is
-    // NOT a landed signal: a branch just cut from <DEFAULT_BRANCH> has zero
-    // commits, so its tip is an ancestor of origin/<DEFAULT_BRANCH> while a
-    // worker is still inside the tree. Ancestry with no merged PR is reported as
-    // `unlanded` and removes nothing by itself — the issue must be closed.
+    // branchGone/merged: no branch ref, OR the branch was pushed and is
+    // ancestry-merged into origin/<DEFAULT_BRANCH>, OR its PR is MERGED.
+    // Ancestry counts only for a pushed branch (isLandedByAncestry): a fresh
+    // never-pushed branch is an ancestor of origin/<DEFAULT_BRANCH> too, so
+    // ancestry alone would remove a just-created, commit-less worktree (#101).
+    // Residual edge: a branch pushed before it has any commits of its own still
+    // looks landed by ancestry while its issue is open.
     let branchGone = false;
-    let unlanded = false;
     if (!t.branch) {
       branchGone = true; // detached worktree with no branch
     } else {
-      let refExists = true;
       try {
         git(['show-ref', '--verify', '--quiet', `refs/heads/${t.branch}`]);
-      } catch {
-        refExists = false; // branch ref no longer exists
-      }
-      if (!refExists) {
-        branchGone = true;
-      } else {
+        // branch exists locally — check merged / PR state
+        let merged = false;
+        let ancestor = false;
         try {
-          const prs = JSON.parse(gh(['pr', 'list', '--head', t.branch, '--state', 'merged', '--json', 'number']));
-          branchGone = Array.isArray(prs) && prs.length > 0;
+          git(['merge-base', '--is-ancestor', t.branch, `origin/${DEFAULT_BRANCH}`]);
+          ancestor = true;
         } catch {
-          branchGone = false;
+          ancestor = false;
         }
-        if (!branchGone) {
+        if (ancestor) {
+          let remoteBranchExists = false;
           try {
-            git(['merge-base', '--is-ancestor', t.branch, `origin/${DEFAULT_BRANCH}`]);
-            unlanded = true;
+            git(['show-ref', '--verify', '--quiet', `refs/remotes/origin/${t.branch}`]);
+            remoteBranchExists = true;
           } catch {
-            unlanded = false;
+            remoteBranchExists = false;
+          }
+          let upstream = '';
+          try {
+            upstream = String(
+              git(['for-each-ref', '--format=%(upstream)', `refs/heads/${t.branch}`]) ?? '',
+            ).split(/\r?\n/)[0].trim();
+          } catch {
+            upstream = '';
+          }
+          merged = isLandedByAncestry({ branch: t.branch, ancestor, remoteBranchExists, upstream });
+        }
+        if (!merged) {
+          try {
+            const prs = JSON.parse(gh(['pr', 'list', '--head', t.branch, '--state', 'merged', '--json', 'number']));
+            merged = Array.isArray(prs) && prs.length > 0;
+          } catch {
+            merged = false;
           }
         }
+        branchGone = merged;
+      } catch {
+        branchGone = true; // branch ref no longer exists
       }
     }
 
-    // Issue state and labels in one read. CLOSED is a done signal; OPEN with
-    // sdlc:wip is a live claim (never swept); unreadable fails closed.
+    // issueClosed: the owning issue is CLOSED. Ambiguous/unreadable → false.
+    // Local adaptation (upstream model-repo#113): the same read also yields
+    // issueWip (open + sdlc:wip — a live claim) and issueUnknown (read failed).
     let issueClosed = false;
     let issueWip = false;
-    let issueUnknown = true;
+    let issueUnknown = false;
     try {
-      const issue = JSON.parse(gh(['issue', 'view', String(t.issue), '--json', 'state,labels']));
-      if (issue.state === 'CLOSED' || issue.state === 'OPEN') {
-        issueUnknown = false;
-        issueClosed = issue.state === 'CLOSED';
-        issueWip = !issueClosed && (issue.labels ?? []).some((l) => (l?.name ?? l) === WIP_LABEL);
-      }
+      const info = JSON.parse(gh(['issue', 'view', String(t.issue), '--json', 'state,labels']));
+      issueClosed = info.state === 'CLOSED';
+      issueWip = info.state === 'OPEN'
+        && (info.labels ?? []).some((l) => l?.name === WIP_LABEL);
+      issueUnknown = info.state !== 'OPEN' && info.state !== 'CLOSED';
     } catch {
+      issueClosed = false;
       issueUnknown = true;
     }
 
-    return { ...t, clean, strays, branchGone, unlanded, issueClosed, issueWip, issueUnknown };
+    return { ...t, clean, strays, branchGone, issueClosed, issueWip, issueUnknown };
   });
 
   const plan = planWorktreeSweep(enriched);
@@ -3645,8 +5767,11 @@ function cmdDigest(args, { gh, log }, root) {
     prev = null;
   }
 
-  const snapshot = snapshotOpenIssues(gh, 'number,labels');
-  const d = computeDigest(snapshot, prev);
+  // The trust-carrying snapshot (#88), read quietly: an association outage is
+  // reported by the `awaiting approval: unavailable` line alone.
+  const { issues: snapshot, associationsAvailable } =
+    snapshotOpenIssuesWithTrust(gh, () => {}, 'number,labels');
+  const d = computeDigest(snapshot, prev, { trustAvailable: associationsAvailable });
 
   const fmtList = (nums) => (nums.length ? nums.map((n) => `#${n}`).join(', ') : 'none');
   // Diff-style: the parked/hold lists barely change cycle-to-cycle, so report
@@ -3671,6 +5796,7 @@ function cmdDigest(args, { gh, log }, root) {
   );
   log(fmtParkLine('parked (needs-human)', d.parked, d.parkedDelta));
   log(fmtParkLine('hold', d.hold, d.holdDelta));
+  log(`awaiting approval: ${d.awaitingApproval === null ? 'unavailable' : fmtList(d.awaitingApproval)}`);
   if (d.arrivals !== null) {
     log(`arrivals vs last cycle: ${d.arrivals.length ? d.arrivals.map((n) => `#${n}`).join(', ') : 'none'}`);
     log(`departures vs last cycle: ${d.departures.length ? d.departures.map((n) => `#${n}`).join(', ') : 'none'}`);
@@ -3848,7 +5974,7 @@ function cmdDeps(args, { gh, log }) {
 
 /**
  * `sdlc cycle-prep [--apply]`: the whole fixed, zero-judgment pre-dispatch
- * sequence in one shot — mint → maint-lock → lanes → gate --reap → deps-migrate → deps → sweep →
+ * sequence in one shot — mint → maint-lock → lanes → gate --reap → trust-park → deps-migrate → deps → sweep →
  * (git-maint → worktree-sweep → conflict-scan) → maint-release — emitting one
  * delimited, machine-readable report so the dispatcher runs `cycle-prep`,
  * reads it, spawns workers, then `digest`.
@@ -3861,7 +5987,7 @@ function cmdDeps(args, { gh, log }) {
  * held by another live run is a normal outcome (maintenance skipped, cycle
  * continues), NOT a cycle-prep failure, so its exit-1 signal is not propagated.
  * gate always reaps (verify-before-write, as dispatch Step 0 does). `--apply`
- * propagates to git-maint/node-modules/worktree-sweep/conflict-scan/deps
+ * propagates to trust-park/git-maint/node-modules/worktree-sweep/conflict-scan/deps
  * (default: preview — git-maint's `fetch origin --prune` is its one side effect).
  */
 function cmdCyclePrep(args, deps, root) {
@@ -3900,6 +6026,16 @@ function cmdCyclePrep(args, deps, root) {
 
     section('gate');
     cmdGate(['--reap'], deps, root);
+
+    // Visible park for issues by untrusted authors (#88): verify-before-write,
+    // one comment per issue, nothing at all when associations are unavailable.
+    // Follows --apply; a failure is logged and never fails the cycle.
+    section('trust-park');
+    try {
+      cmdTrustPark(apply ? ['--apply'] : [], deps, root);
+    } catch (err) {
+      log(`trust-park: skipped (${oneLine(String(err.message).split('\n')[0])})`);
+    }
 
     // Prose `Depends on #n` declarations → native edges, every cycle (not only
     // at adoption): an issue filed between cycles carries its dependencies as
@@ -3975,14 +6111,19 @@ const USAGE = `sdlc — deterministic SDLC pipeline one-shots (reference impleme
   Worker-side:
   sdlc claim    <issue> [<run-id> <lane>] [--verify]  add ${WIP_LABEL} + claim comment; --verify exits 1 on a lost race
   sdlc claim    --next <lane> <run-id>                CLI picks the next eligible issue for the lane + claims it; exits 1 with idle if none
-  sdlc emit     <issue> <run-id> <ADVANCE|BOUNCE|PARK|CONTINUE|CLOSE> [--to <stage>] [--body <text>|--body-file <file>]
-                                    post the sdlc:emit marker comment + do the outcome's label math
+  sdlc emit     <issue> <run-id> <ADVANCE|BOUNCE|PARK|CONTINUE|CLOSE> [--to <stage>] [--class <slug>] [--audited-sha <sha>] [--body <text>|--body-file <file>]
+                                    post the sdlc:emit marker comment + do the outcome's label math;
+                                    --class (BOUNCE/CONTINUE) adds "sdlc:class <slug>", CONTINUE adds "sdlc:head <sha|unknown>";
+                                    an ADVANCE from stage:audit needs --audited-sha <full SHA> (recorded as sdlc:head;
+                                    refused, nothing written, when the remote branch head differs or is unreadable)
   sdlc advance  <issue> <to-stage>  validate + swap stage label, drop ${WIP_LABEL} (dispatcher-side swaps; workers use emit)
   sdlc context  <issue>             branch + status + issue labels/state + PRs
   sdlc thread   <issue>             issue text + comments with author trust; untrusted text withheld
-  sdlc worktree <issue> [<branch>]  add a git worktree for the branch at ../<repo>-wt/<issue>
+  sdlc worktree <issue> <branch>    add a git worktree for the branch at ../<repo>-wt/<issue>;
+                                    <branch> must be <type>/<issue>-<slug> (missing or other → refused)
   sdlc comment  <issue> <file>      post a body-file comment (plumbing)
   sdlc dup-check "<keywords>" [--limit N] [--exclude <issue>]  rank open-issue dup candidates; exit 2 if any found, 0 if clean
+  sdlc discover <issue> <run-id> <file> [--apply]  file out-of-scope findings as held stage:intake issues (cap ${DISCOVERY_CAP} per pass; dry run unless --apply)
 
   Dispatcher-side:
   sdlc gate     [--reap]            per-issue wip-lock ages (timeline-based) → LIVE/REAP/CLEAR; --reap re-verifies before writing
@@ -3993,18 +6134,36 @@ const USAGE = `sdlc — deterministic SDLC pipeline one-shots (reference impleme
   sdlc maint-release <run-id>       release the maintenance lock (idempotent)
   sdlc lanes    [--issue <N>]       per-lane depth + eligibility + stage-label integrity; --issue filters eligibility to <N> + prints a focus verdict
   sdlc stage-repair <issue>         Step 0b: add stage:intake; refuses untrusted, held, shipped
-  sdlc heal     [<lane>] [<issue>]  post-worker self-heal check (still locked?); lane-only auto-discovers stalled wip issues
-                                    each STALLED line ends "owner <run-id>" or "owner unknown"
+  sdlc trust-park [--apply]         park open issues by untrusted, unvouched authors that have no stage label, no ${WIP_LABEL}, no ${SHIPPED_LABEL}:
+                                    +sdlc:needs-human and one fixed comment (verify-before-write; nothing when associations
+                                    are unavailable; dry run unless --apply)
+  sdlc heal    [<lane>] [<issue>] [--progress]  post-worker self-heal check (still locked?); lane-only auto-discovers stalled wip issues
+                                    each STALLED line ends "owner <run-id>" or "owner unknown";
+                                    --progress (issue forms) adds progress-stall lines, "progress OK" or "progress unavailable"
+  sdlc post-check --capture <run-id>  snapshot the main checkout's git status before a worker spawns (.git/${STATUS_CAPTURE_DIR}/)
+  sdlc post-check --idle <run-id>     an IDLE result: compare the main checkout with the capture, then delete it
+  sdlc post-check <lane> <issue> <run-id> [--head <sha>] [--audited-sha <sha>] [--doc-path <p>]... [--apply]
+                                    the five post-pass checks on a worker's result; --apply parks on a fail
+                                    (verify-before-write; skipped when another run recorded a newer outcome)
+                                    and deletes the capture
+  sdlc held-finding <issue> <run-id> [--file <path>]
+                                    write a held finding's detail (from --file, else stdin) to .git/${HELD_FINDING_DIR}/;
+                                    prints the path only
   sdlc git-maint [--apply]          fetch --prune (always), ff ${DEFAULT_BRANCH}, prune ancestry/squash-merged branches, PR state (dry run unless --apply)
   sdlc node-modules [--apply]       sync the main checkout's shared node_modules to package-lock.json (drift-gated)
-  sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/PR-merged or issue closed (never a live sdlc:wip claim)
+  sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/merged or issue closed
   sdlc conflict-scan [--apply]      nudge + bounce-to-build issues whose open PR conflicts with ${DEFAULT_BRANCH}
   sdlc deps     [--apply]           readiness labels (blocked/ready) derived from native issue dependencies + lint (label-only blocked, cycles)
   sdlc deps --migrate [--apply]     prose "Depends on #n" lines → native blocked_by edges (dry run unless --apply)
   sdlc sweep    [--state <file>] [--window <hours>]  closed issues → the open issues they were blocking (native edges; read-only)
   sdlc sweep --ack [--state <file>] [--window <hours>]  mark the window's closes swept (run AFTER processing the work-list)
-  sdlc cycle-prep [--apply] [--issue <N>]  the whole pre-dispatch sequence in one shot (mint→maint-lock→lanes→gate --reap→deps-migrate→deps→sweep→git-maint→node-modules→worktree-sweep→conflict-scan→maint-release), one delimited report; --issue focuses only the lanes section on <N>
-  sdlc digest   [--state <file>]    depths, parked/hold, arrivals-diff vs last cycle
+  sdlc cycle-prep [--apply] [--issue <N>]  the whole pre-dispatch sequence in one shot (mint→maint-lock→lanes→gate --reap→trust-park→deps-migrate→deps→sweep→git-maint→node-modules→worktree-sweep→conflict-scan→maint-release), one delimited report; --issue focuses only the lanes section on <N>
+  sdlc digest   [--state <file>]    depths, parked/hold, awaiting approval, arrivals-diff vs last cycle
+
+  Human-only:
+  sdlc vouch    <issue>             approve an issue by an untrusted author: +${VOUCHED_LABEL}, and drop the trust park
+                                    (sdlc:needs-human on a zero-stage, unshipped issue) in the same edit; refused
+                                    without a terminal, a guard against accidental automated use (automation never vouches)
 
 Stages: ${STAGES.join(' → ')}`;
 
@@ -4013,11 +6172,14 @@ const COMMANDS = {
   emit: cmdEmit,
   advance: cmdAdvance,
   'stage-repair': cmdStageRepair,
+  'trust-park': cmdTrustPark,
+  vouch: cmdVouch,
   context: cmdContext,
   thread: cmdThread,
   worktree: cmdWorktree,
   comment: cmdComment,
   'dup-check': cmdDupCheck,
+  discover: cmdDiscover,
   gate: cmdGate,
   release: cmdRelease,
   mint: cmdMint,
@@ -4025,6 +6187,8 @@ const COMMANDS = {
   'maint-release': cmdMaintRelease,
   lanes: cmdLanes,
   heal: cmdHeal,
+  'post-check': cmdPostCheck,
+  'held-finding': cmdHeldFinding,
   'git-maint': cmdGitMaint,
   'node-modules': cmdNodeModules,
   'worktree-sweep': cmdWorktreeSweep,
@@ -4048,6 +6212,14 @@ export function runSdlc(argv, deps = {}) {
     log = (msg) => console.log(msg),
     root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..'),
     statSize,
+    files = fs,
+    readStdin = () => fs.readFileSync(0, 'utf8'),
+    now = () => new Date(),
+    // `vouch` refuses without a terminal (#88): a guard against accidental
+    // automated use, beside the rule that automation never vouches. A function, read only
+    // by `vouch`: `tty.isatty(0)` answers like `process.stdin.isTTY` without
+    // opening the stdin stream other commands read with `fs.readFileSync(0)`.
+    isTTY = () => tty.isatty(0),
   } = deps;
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') {
@@ -4058,7 +6230,7 @@ export function runSdlc(argv, deps = {}) {
   if (!handler) {
     throw new SdlcError(`unknown command "${command}"`, { verbatimTail: `\n${USAGE}` });
   }
-  handler(rest, { gh, git, npm, log, statSize }, root);
+  handler(rest, { gh, git, npm, log, statSize, files, readStdin, now, isTTY }, root);
 }
 
 // Only run when invoked directly, so tests can import the pure helpers.

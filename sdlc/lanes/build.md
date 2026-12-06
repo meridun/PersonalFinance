@@ -69,8 +69,15 @@ Decide the sub-case first (idempotency — schedulers fire on a clock, not on ne
   those tests now pass on the merged tree, say so with the output and ADVANCE — do not
   re-advance silently.
 - **A branch exists but is incomplete** — including a pre-existing branch intake or the plan named
-  (adopt it as-is; don't recut or rename it to the standard pattern — the issue link lives in the
-  body and comments, not the branch name) → continue on it in its worktree (merge
+  (one already named `<type>/<issue#>-<slug>` is continued as-is. One off that pattern is
+  **recut**, never adopted as-is: every later lane and the post-pass checks read the issue's one
+  conforming branch, so cut `<type>/<issue#>-<slug>` at the adopted branch's tip — same commits,
+  no rebuild — with `git branch --no-track <type>/<issue#>-<slug> <adopted ref>`, then add its
+  worktree per the README (gh-issue: `sdlc worktree <issue#> <type>/<issue#>-<slug>`, which
+  reuses the local branch), push it, and name both branches in your emit body. Leave the adopted
+  branch untouched: never delete, rename or push to it. Never cut a second conforming branch
+  when one exists; with several conforming branches already, **PARK** naming them) → continue on
+  it in its worktree (merge
   `origin/<DEFAULT_BRANCH>` first per the README staleness rule; build owns conflict resolution).
   If the branch isn't the pipeline's, run the README Prior-work check first: diff it against
   the plan, state what's done with evidence and what remains, then build only the gap — extending
@@ -217,6 +224,9 @@ usually sound; most build failures are implementation or readiness, not "the des
 One-line result (a return value to the dispatcher, **not** a shell command — no redirects,
 no `→` in a shell; EMIT only via `sdlc emit`, per the core loop):
 `BUILD: <#issue> → ADVANCE(verify)|BOUNCE(queued|design|intake)|PARK|CONTINUE — <reason>`.
+When this pass pushed the issue branch (ADVANCE or CONTINUE), set `head` in the JSON result
+block to the pushed SHA (`git rev-parse HEAD` after the push); the dispatcher checks it against
+the remote.
 
 ---
 
