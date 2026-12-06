@@ -227,11 +227,15 @@ that refusal as "in use — leave it", never force.
    FAILED (…)`) and never fails the cycle. It runs here — after step 2, which is what brings a
    merged lockfile into the main tree, and before this cycle's workers spawn. Carry the line into
    the digest. Omit on hosts that install per worktree.
-5. **Worktree sweep:** `git worktree list`. For each `<WORKTREE_ROOT>/<issue#>` worktree whose branch
-   is merged to `<DEFAULT_BRANCH>` (checks in step 6) or deleted upstream with the issue closed: if
-   its tree is clean, `git worktree remove` it; dirty → leave it, record it. Finish with
-   `git worktree prune`. Touch ONLY worktrees matching the `<WORKTREE_ROOT>/<issue#>` pattern —
-   never human worktrees elsewhere.
+5. **Worktree sweep:** `git worktree list`. For each `<WORKTREE_ROOT>/<issue#>` worktree, read its
+   issue first. Issue open with `sdlc:wip` → a worker is in it: leave it, whatever its branch looks
+   like. Issue state unreadable → leave it. Otherwise it is done when its branch's PR is merged, its
+   branch no longer exists, or its issue is closed. **Ancestry is not a merged signal here:** a
+   branch just cut from `<DEFAULT_BRANCH>` has no commits yet, so it is an ancestor of
+   `<DEFAULT_BRANCH>` while its worker is mid-pass — with the issue open and no merged PR, leave
+   it. Done and clean → `git worktree remove` it; dirty → leave it, record it. Record every tree
+   left, with the reason. Finish with `git worktree prune`. Touch ONLY worktrees matching the
+   `<WORKTREE_ROOT>/<issue#>` pattern — never human worktrees elsewhere.
 6. Prune local branches merged to `<DEFAULT_BRANCH>`: for every branch in
    `git branch --merged <DEFAULT_BRANCH>` except `<DEFAULT_BRANCH>`, `<PROD_BRANCH>`, and any branch
    checked out in a worktree — confirm `git merge-base --is-ancestor <branch> <DEFAULT_BRANCH>`, then
