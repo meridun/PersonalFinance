@@ -31,7 +31,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
 | `paths` | read | where the database, inbox, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
-| `import_file` | write | import one OFX/QFX file from the inbox directory into a named account; categorizes the new rows when a rules file is configured (`pf import`) |
+| `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 
@@ -52,8 +52,11 @@ not by its account's current owner.
 1. The statement file is in the inbox directory (`[paths].inbox_dir` / `PF_INBOX_DIR`).
    `import_file` refuses any path outside it.
 2. Run `import_file(file, account, dry_run=true)` and show the owner the counts (new,
-   duplicate, conflict), the statement dates and the ledger balance.
-3. Only after the owner agrees, run `import_file(file, account)`.
+   duplicate, conflict), the statement dates and the ledger balance. For a `.csv` file also
+   pass `profile`, the name of the owner's mapping profile for that institution's export; if
+   you do not know which one, ask the owner. A CSV result has no statement dates or ledger
+   balance.
+3. Only after the owner agrees, run `import_file(file, account)` (with the same `profile`).
 4. If the result is `already_imported`, say so; if `account_matches` is false, tell the owner
    the file's rows are already in the account(s) listed in `batch_accounts`, not the one asked
    for.
@@ -63,6 +66,8 @@ not by its account's current owner.
    account number than the one the account is bound to). Do not work around one by choosing a
    different account; ask the owner. A refusal saying the key file is missing means the owner
    must restore `personalfinance.key` or decide on `--rebind-account`; you cannot fix it.
+7. If a CSV import's `warnings` say the account binding is none, tell the owner: the profile
+   names no account identifier, so only their choice of account guarded the import.
 
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
 the owner. An import that adds rows takes a snapshot automatically when a backup directory is

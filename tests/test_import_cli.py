@@ -359,3 +359,94 @@ def test_lost_key_refusal_and_cli_rebind(pf, inbox):
     rc, out, _ = pf("import", inbox / "bank_v1_overlap.ofx", "--account", "Checking",
                     "--rebind-account")
     assert rc == 0 and "new 2, duplicate 2" in out
+
+
+# --- CSV through a mapping profile ----------------------------------------------------------
+
+CSV_PROFILES = """
+[profile.bank]
+date = "Date"
+date_format = "%Y-%m-%d"
+description = "Description"
+payee = "Payee"
+amount = "Amount"
+positive_means = "in"
+"""
+
+
+@pytest.fixture()
+def csv_setup(tmp_path):
+    """The fabricated CSV fixture and a private profiles file outside any repository."""
+    path = tmp_path / "jan.csv"
+    shutil.copyfile(FIXTURES / "csv_bank_v1.csv", path)
+    profiles = tmp_path / "private" / "profiles.toml"
+    profiles.parent.mkdir()
+    profiles.write_text(CSV_PROFILES, encoding="utf-8")
+    return path, profiles
+
+
+def test_csv_import_human_output_and_unbound_line(pf, csv_setup, tmp_path):
+    path, profiles = csv_setup
+    rc, out, err = pf("--backup-dir", tmp_path / "backups", "import", path, "--account",
+                      "Checking", "--profile", "bank", "--profiles-file", profiles)
+    assert rc == 0 and err == ""
+    assert "imported jan.csv into 'Checking' as batch #1" in out
+    assert "new 3, duplicate 0, conflict 0" in out
+    assert "account binding: none" in out and "--account was the only guard" in out
+    assert "ledger balance" not in out and "snapshot " in out
+
+
+def test_csv_import_json_dry_run_and_already_imported(pf, csv_setup):
+    path, profiles = csv_setup
+    args = ("import", path, "--account", "Checking", "--profile", "bank",
+            "--profiles-file", profiles, "--json")
+    rc, out, _ = pf(*args, "--dry-run")
+    dry = json.loads(out)
+    assert rc == 0 and dry["status"] == "dry_run" and dry["format"] == "csv"
+    assert dry["counts"]["new"] == 3 and dry["snapshot"] is None
+    rc, out, _ = pf(*args)
+    result = json.loads(out)
+    assert result["status"] == "imported" and result["binding"] == "unbound"
+    rc, out, _ = pf(*args)
+    assert json.loads(out)["status"] == "already_imported"
+
+
+def test_profiles_file_resolves_from_env_and_config(pf, csv_setup, tmp_path, monkeypatch):
+    path, profiles = csv_setup
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"[paths]\nprofiles_file = '{profiles}'\n", encoding="utf-8")
+    rc, out, err = pf("--config", cfg, "import", path, "--account", "Checking",
+                      "--profile", "bank", "--dry-run")
+    assert rc == 0, err
+    monkeypatch.setenv("PF_PROFILES_FILE", str(profiles))
+    rc, out, err = pf("import", path, "--account", "Checking", "--profile", "bank",
+                      "--dry-run")
+    assert rc == 0, err
+
+
+@pytest.mark.parametrize("setup,match", [
+    ("none", "PF_PROFILES_FILE"),
+    ("missing", "not found"),
+    ("invalid", "not valid TOML"),
+    ("unknown", "no profile 'other'"),
+])
+def test_profile_problems_are_one_error_line(pf, csv_setup, tmp_path, setup, match):
+    path, profiles = csv_setup
+    argv = ["import", path, "--account", "Checking", "--profile",
+            "other" if setup == "unknown" else "bank"]
+    if setup == "missing":
+        argv += ["--profiles-file", tmp_path / "absent.toml"]
+    elif setup == "invalid":
+        bad = tmp_path / "bad.toml"
+        bad.write_text("not = [valid", encoding="utf-8")
+        argv += ["--profiles-file", bad]
+    elif setup == "unknown":
+        argv += ["--profiles-file", profiles]
+    rc, out, err = pf(*argv)
+    assert rc == 1 and out == "" and match in err and err.count("\n") == 1
+
+
+def test_csv_without_profile_is_refused_with_a_hint(pf, csv_setup):
+    path, _ = csv_setup
+    rc, out, err = pf("import", path, "--account", "Checking")
+    assert rc == 1 and "needs a mapping profile (--profile <name>)" in err
