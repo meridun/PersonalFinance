@@ -40,8 +40,9 @@
 # De-duplication: with an id column, rows are matched by id. Without one, by date, amount and
 # description plus the row's occurrence number among identical rows in the same file. Known
 # limits (see docs/Architecture.md, Ingest, CSV):
-#   (a) an export window that cuts a day in half can double or miss one of several identical
-#       same-day rows on that boundary day;
+#   (a) an export window that cuts a day in half can miss one of several identical same-day
+#       rows on that boundary day (the stored count is the larger of the two exports' counts,
+#       so a row is never doubled);
 #   (b) a description the institution changes between exports (pending then posted, trailing
 #       reference numbers) imports the row again;
 #   (c) two genuinely identical rows differ only by their position in the file;
