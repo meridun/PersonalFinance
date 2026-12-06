@@ -35,6 +35,16 @@
 Default name is `download.qfx` for every account; rename to
 `example-bank-<account-slug>-<from>_<to>.qfx` in the inbox.
 
+## Documents
+
+- Where: "Statements & Documents" in the top menu; tabs "Statements", "Tax Forms", "Notices".
+- How far back: statements 7 years; tax forms 7 years; notices 18 months.
+- Default names: statements are `Statement.pdf`, tax forms `TaxDocument.pdf`; rename to
+  `example-bank-<account-slug>-<kind>-<period-end>.pdf` in the documents directory, e.g.
+  `example-bank-everyday-checking-statement-2026-01-31.pdf`.
+- The year-end tax form covers all accounts:
+  `example-bank-all-accounts-tax-form-2025-12-31.pdf`.
+
 ## Completeness check
 
 The ledger balance in the file should match "Current balance" on the account page as of the
