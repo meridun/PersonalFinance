@@ -45,6 +45,10 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 8. **Categories.** With a rules file (:mod:`personalfinance.rules`), the new rows are
    categorized inside that same transaction. A rules file that is missing or invalid does not
    stop the import: the rows stay uncategorized and ``warnings`` says why.
+9. **Statement balance.** A ledger balance with an amount and a date is recorded as a
+   ``statement`` balance snapshot (:mod:`personalfinance.balances`) in that same transaction.
+   A different balance already stored for the account and date is kept (first wins) and
+   ``warnings`` says so; the same balance is a silent no-op.
 
 Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the account (a
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
@@ -81,7 +85,7 @@ from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
-from . import accounts, backup, config, csvfile, db, extraction, money, ofx, rules
+from . import accounts, backup, balances, config, csvfile, db, extraction, money, ofx, rules
 
 OFX_SYSTEM = "ofx"
 CSV_SYSTEM = "csv"
@@ -463,7 +467,10 @@ def import_ofx(
     or an account with more than one fingerprint): [{ordinal, posted_on, amount_minor,
     txn_ids}]. ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind
     that adds a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else
-    None. No account numbers, only masked tails.
+    None. ``balance_snapshot`` is :func:`balances.record_snapshot`'s result for the ledger
+    balance (``status`` recorded | unchanged | conflict; on a dry run, what would happen), or
+    None when the statement states no balance with a date or for ``already_imported``. No
+    account numbers, only masked tails.
     """
     note = _rebind_note(rebind_account, rebind_label, rebind_from)
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
@@ -534,6 +541,7 @@ def _new_result(acct: sqlite3.Row, fmt: str, filename: str, sha256: str) -> dict
         "conflicts": [],
         "date_range": None,
         "ledger_balance": None,
+        "balance_snapshot": None,
         "first_posted_on": None,
         "last_posted_on": None,
         "batch_accounts": [],
@@ -629,6 +637,7 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
                 applied = rules.apply_rules(conn, loaded, ["t.import_batch_id = ?"],
                                             [batch_id])
                 result["categorized"] = applied["counts"]["assigned"]
+        _record_statement_balance(conn, acct, batch_id, currency, result)
         if dry_run:
             conn.rollback()
             result["status"] = "dry_run"
@@ -639,6 +648,26 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
         conn.rollback()
         raise
     return result
+
+
+def _record_statement_balance(conn: sqlite3.Connection, acct: sqlite3.Row, batch_id: int,
+                              currency: str, result: dict) -> None:
+    """Record the statement's ledger balance as a ``statement`` snapshot, inside the batch's
+    transaction; a stated balance with no date records nothing. A different balance already
+    stored for that account and date is kept, with a warning (first wins)."""
+    bal = result["ledger_balance"]
+    if not bal or bal.get("amount_minor") is None or not bal.get("as_of"):
+        return
+    snap = balances.record_snapshot(
+        conn, account_id=acct["account_id"], as_of=bal["as_of"],
+        balance_minor=bal["amount_minor"], source="statement", import_batch_id=batch_id)
+    result["balance_snapshot"] = snap
+    if snap["status"] == "conflict":
+        new = money.format_minor(snap["balance_minor"], currency)
+        old = money.format_minor(snap["existing_minor"], currency)
+        result["warnings"].append(
+            f"statement balance {new} {currency} for {snap['as_of']} differs from the stored "
+            f"statement balance {old} {currency} - the stored value is kept")
 
 
 def _csv_rows(statement: csvfile.CsvStatement, currency: str) -> list[dict]:
@@ -687,12 +716,12 @@ def import_csv(
     """Import one CSV file, read through ``profile``, into the account named ``account``.
 
     Same result keys and refusals as :func:`import_ofx`; ``format`` is ``csv``,
-    ``date_range`` and ``ledger_balance`` are None, ``currency`` is the account's, and
-    ``binding`` is ``new`` | ``match`` | ``added`` or ``unbound`` when the profile names no
-    account identifier (no fingerprint, so a missing key file does not matter; a malformed one
-    is still refused). A file that does not match its profile raises :class:`csvfile.CsvError`
-    with nothing written. A rebind note (``rebind_label`` / ``rebind_from``) on an ``unbound``
-    import is refused with nothing written.
+    ``date_range``, ``ledger_balance`` and ``balance_snapshot`` are None, ``currency`` is the
+    account's, and ``binding`` is ``new`` | ``match`` | ``added`` or ``unbound`` when the
+    profile names no account identifier (no fingerprint, so a missing key file does not
+    matter; a malformed one is still refused). A file that does not match its profile raises
+    :class:`csvfile.CsvError` with nothing written. A rebind note (``rebind_label`` /
+    ``rebind_from``) on an ``unbound`` import is refused with nothing written.
     """
     note = _rebind_note(rebind_account, rebind_label, rebind_from)
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
@@ -788,7 +817,8 @@ def import_extraction(
     Same result keys, guards and refusals as :func:`import_ofx`, except: ``format`` is
     ``extraction``, ``binding`` is always ``unbound`` (no key file is read or created),
     ``currency`` is the account's, ``date_range`` is the stated period, ``ledger_balance`` is
-    the closing balance as of the period end, and ``reconciliation`` (None for
+    the closing balance as of the period end (recorded as a ``statement`` balance snapshot
+    when both are given, see ``balance_snapshot``), and ``reconciliation`` (None for
     ``already_imported``) is :func:`extraction.reconcile`'s result; ``not_reconciled`` adds
     :data:`extraction.NOT_RECONCILED_WARNING` to ``warnings``. An invalid or mismatching
     submission raises :class:`extraction.ExtractionError` with nothing written.

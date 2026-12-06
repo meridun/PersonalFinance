@@ -4,7 +4,7 @@ Commands: migrate, status, owner add|list|rename, account add|list|set-owner|own
 unset-owner-change|binding-history, category add|list|rename, tag add|list|rename, categorize,
 backup, restore, import, import-extraction, paths, txn list|set-owner|set-category|set-tags,
 transfer candidates|confirm|unlink|list, batch list|lookup|record-filed,
-report spending|cashflow|owner-ledger.
+balance add|remove|list, report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -44,6 +44,7 @@ from . import (
     __version__,
     accounts,
     backup,
+    balances,
     categories,
     config,
     csvfile,
@@ -499,6 +500,15 @@ def _print_import(result: dict) -> None:
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
         print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
+    snap = result.get("balance_snapshot")
+    if snap:
+        if snap["status"] == "recorded":
+            print("  balance would be recorded" if status == "dry_run" else "  balance recorded")
+        elif snap["status"] == "unchanged":
+            print("  balance already recorded")
+        else:
+            print(f"  balance not recorded: {snap['as_of']} already has "
+                  f"{money.format_minor(snap['existing_minor'], currency)} {currency} - kept")
     rec = result.get("reconciliation")
     if rec and rec["status"] == "reconciled":
         parts = []
@@ -961,6 +971,64 @@ def _cmd_batch_lookup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_balance(s: dict) -> None:
+    batch = f"  batch #{s['import_batch_id']}" if s["import_batch_id"] is not None else ""
+    print(f"{s['as_of']}  {sanitize_text(s['account'])}  "
+          f"{money.format_minor(s['balance_minor'], s['currency'])} {s['currency']}  "
+          f"{s['source']}{batch}")
+
+
+def _cmd_balance_add(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = balances.add_snapshot(conn, account=args.account, as_of=args.date,
+                                       amount=args.amount)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = "added" if result["status"] == "recorded" else "already recorded:"
+    print(f"{verb} balance {money.format_minor(result['balance_minor'], result['currency'])} "
+          f"{result['currency']} for {sanitize_text(result['account'])!r} on {result['as_of']}")
+    return 0
+
+
+def _cmd_balance_remove(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        removed = balances.remove_snapshot(conn, account=args.account, as_of=args.date,
+                                           source=args.source)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(removed, indent=2))
+        return 0
+    print(f"removed {removed['source']} balance "
+          f"{money.format_minor(removed['balance_minor'], removed['currency'])} "
+          f"{removed['currency']} for {sanitize_text(removed['account'])!r} on "
+          f"{removed['as_of']}")
+    return 0
+
+
+def _cmd_balance_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = balances.list_snapshots(conn, account=args.account)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no balance snapshots - imports record statement balances; "
+              "`pf balance add` records one by hand")
+        return 0
+    for s in rows:
+        _print_balance(s)
+    return 0
+
+
 def _cmd_paths(args: argparse.Namespace) -> int:
     report = config.resolve_paths(args.db, args.backup_dir, args.inbox_dir,
                                   args.playbooks_dir, args.config, args.rules_file,
@@ -1301,6 +1369,30 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--sha256", help="a FilingCabinet document's sha256")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_lookup)
+
+    p_balance = sub.add_parser("balance", help="balance snapshots: what an account was worth "
+                               "on a date (statement imports record them too)")
+    balance_sub = p_balance.add_subparsers(dest="balance_command", required=True)
+    p = balance_sub.add_parser("add", help="record an account's balance on a date by hand")
+    p.add_argument("--account", required=True, help="account name")
+    p.add_argument("--date", required=True, help="YYYY-MM-DD, not in the future")
+    p.add_argument("--amount", required=True,
+                   help="balance in the account's currency, ledger sign (a card balance owed "
+                   "is negative), e.g. -12.34")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_add)
+    p = balance_sub.add_parser("remove", help="remove a hand-entered (or backfilled) balance "
+                               "so it can be entered again; statement balances are kept")
+    p.add_argument("--account", required=True, help="account name")
+    p.add_argument("--date", required=True, help="YYYY-MM-DD")
+    p.add_argument("--source", choices=list(balances.REMOVABLE), default="manual",
+                   help="which balance to remove (default manual)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_remove)
+    p = balance_sub.add_parser("list", help="list balance snapshots by account and date")
+    p.add_argument("--account", help="only this account (name)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_list)
 
     p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
     report_sub = p_report.add_subparsers(dest="report_command", required=True)

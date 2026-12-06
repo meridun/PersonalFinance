@@ -708,7 +708,7 @@ def test_overlapping_exports_with_other_fitids_are_reported(books, fx):
             {"ordinal": 2, "posted_on": "2026-01-15", "amount_minor": -75,
              "txn_ids": [existing[("2026-01-15", -75)]]},
         ]
-        assert len(r["warnings"]) == 1
+        assert len(r["warnings"]) == 2
         assert "2 new transaction(s) match existing rows" in r["warnings"][0]
         assert "(2026-01-10 to 2026-01-15)" in r["warnings"][0]
     assert "would be imported" in dry["warnings"][0]
@@ -721,12 +721,15 @@ def test_identical_fitids_still_dedup_without_a_possible_duplicate(books, fx):
     imp(books, fx("bank_v2_newplatform.ofx"), account="Checking", rebind_account=True)
     result = imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
     assert result["counts"] == {"new": 2, "duplicate": 2, "conflict": 0}
-    assert result["possible_duplicates"] == [] and result["warnings"] == []
+    assert result["possible_duplicates"] == [] and result["warnings"] == [
+        "statement balance 2379.05 USD for 2026-01-31 differs from the stored statement "
+        "balance 2457.25 USD - the stored value is kept"]
 
 
 def test_single_fingerprint_account_never_runs_the_overlap_check(books, fx, write_ofx):
     imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
-    same_day = write_ofx("same.ofx", build_ofx([txn("OTHER-1", dt="20260110", amt="1500.00")]))
+    same_day = write_ofx("same.ofx", build_ofx([txn("OTHER-1", dt="20260110", amt="1500.00")],
+                                                 balance=None))
     result = imp(books, same_day, account="Checking")
     assert result["counts"]["new"] == 1
     assert result["possible_duplicates"] == [] and result["warnings"] == []

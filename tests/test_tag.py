@@ -74,7 +74,8 @@ def test_migration_007_on_a_populated_006_database(tmp_path, db_path):
         objects = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
-        assert db.migrate(conn) == ["007_tag.sql"]
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / "007_tag.sql", migs)
+        assert db.migrate(conn, migs) == ["007_tag.sql"]
 
         assert [tuple(r) for r in conn.execute("SELECT * FROM txn ORDER BY txn_id")] == before
         after = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
@@ -105,7 +106,7 @@ def test_cli_migrate_upgrades_and_status_ignores_tags(capsys, tmp_path):
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     rc, out, _ = run(capsys, "--db", db_path, "status", "--json")
     result = json.loads(out)
-    assert rc == 0 and result["schema_version"] == "007_tag.sql"
+    assert rc == 0 and result["schema_version"] == "008_balance_snapshot.sql"
     assert "tag" not in result["counts"] and "txn_tag" not in result["counts"]
 
 
