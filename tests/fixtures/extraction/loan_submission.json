@@ -1,0 +1,12 @@
+{
+  "currency": "USD",
+  "period_start": "2026-01-01",
+  "period_end": "2026-01-31",
+  "opening_balance": "-1000.00",
+  "closing_balance": "-900.00",
+  "rows": [
+    {"posted_on": "2026-01-15", "amount": "150.00", "description": "Payment - thank you",
+     "payee": "Example Lending Co."},
+    {"posted_on": "2026-01-31", "amount": "-50.00", "description": "Interest charge"}
+  ]
+}

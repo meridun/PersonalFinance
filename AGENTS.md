@@ -35,6 +35,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `report_owner_ledger` | read | linked transfers between different derived owners, with a running balance per owner pair and currency; the carried balance at owner changes (#25) is not included (`pf report owner-ledger`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
+| `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download; the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 
@@ -88,6 +89,39 @@ the bindings and their notes, never the account numbers. History before the conv
 usually exists only on the old platform; record the change, its date and what history is
 where in the institution's playbook, without any identifiers.
 
+## Extraction procedure
+
+Only for an account whose institution offers no OFX/QFX or CSV export (commonly a loan or a
+credit line): the statement exists only as a document (a PDF) or an on-screen list. You read
+the document; the engine validates what you submit and records the document only by its hash.
+
+1. Put a copy of the statement document in the inbox directory, with the owner's agreement;
+   `import_extraction` refuses any path outside it. The kept copy stays in the documents
+   directory.
+2. Transcribe every transaction on the statement as a row: `posted_on` (`YYYY-MM-DD`),
+   `amount` as decimal **text** with its account-relative sign (positive into the account,
+   e.g. a loan payment; negative out, e.g. interest, a fee or a draw), `description`, and
+   `payee` when the statement shows one. Never send an amount as a number.
+3. Always give the statement's totals when the document shows them: `opening_balance` and
+   `closing_balance` together, in the ledger sign (a debt owed is **negative**: a loan balance
+   of 1,000.00 is `"-1000.00"`), and/or `period_total` (the net change), plus `period_start`
+   and `period_end`. Rows that do not sum to the totals are refused; never adjust a row or a
+   total to make them agree: re-read the document, and if it still does not reconcile, tell
+   the owner.
+4. Mask any account or card number in a description or payee to its last 4 digits (a run of
+   9 or more digits is refused); there is no field for one, and never send it.
+5. **Always run `import_extraction(..., dry_run=true)` first and have the owner review it**:
+   the counts (new, duplicate, conflict), the statement dates, the closing balance and the
+   `reconciliation` (or the not-reconciled warning). Only after the owner agrees, run it again
+   without `dry_run`, with exactly the same rows and totals.
+6. Report every refusal and every warning verbatim, in particular the warning that the
+   extraction was not reconciled (no statement totals given) and that the account binding is
+   none (only the owner's choice of account guarded the import). `already_imported` means this
+   document was imported before.
+
+The CLI equivalent, for the owner: `pf import-extraction <document> --account <name>
+--submission <file.json> [--dry-run]`, the JSON file holding the same `rows` and totals.
+
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
 the owner. An import that adds rows takes a snapshot automatically when a backup directory is
 configured; pass any `warnings` from the result on to the owner.
@@ -137,7 +171,8 @@ repository. These rules apply to any browser session:
   directory (`[paths].documents_dir` / `PF_DOCUMENTS_DIR`; see `paths`) as
   `<institution-slug>-<account-slug>-<kind>-<period-end>.pdf` (the skill's naming scheme),
   never into this repository or the inbox.
-- Never import a PDF as transactions; documents are kept, not passed to `import_file`.
+- Never pass a PDF to `import_file`; documents are kept. A statement for an account with no
+  download is transcribed through the Extraction procedure above, never parsed by the engine.
 
 ## Privacy
 

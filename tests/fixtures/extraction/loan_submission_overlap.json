@@ -1,0 +1,14 @@
+{
+  "period_start": "2026-01-14",
+  "period_end": "2026-02-15",
+  "opening_balance": "-1000.00",
+  "closing_balance": "-750.00",
+  "period_total": "250.00",
+  "rows": [
+    {"posted_on": "2026-01-15", "amount": "150.00", "description": "Payment - thank you",
+     "payee": "Example Lending Co."},
+    {"posted_on": "2026-01-31", "amount": "-50.00", "description": "Interest charge"},
+    {"posted_on": "2026-02-14", "amount": "150.00", "description": "Payment - thank you",
+     "payee": "Example Lending Co."}
+  ]
+}

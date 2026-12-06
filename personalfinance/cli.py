@@ -2,8 +2,8 @@
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
 unset-owner-change|binding-history, category add|list|rename, categorize, backup, restore,
-import, paths, txn list|set-owner|set-category, transfer candidates|confirm|unlink|list,
-batch list, report spending|cashflow|owner-ledger.
+import, import-extraction, paths, txn list|set-owner|set-category,
+transfer candidates|confirm|unlink|list, batch list, report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -26,6 +26,8 @@ inserted any, snapshots the database; a missing backup directory or a failed sna
 ``warning:`` line, not an error, because the import is already committed. With a rules file
 configured, `import` categorizes the new rows; a missing or invalid rules file is a
 ``warning:`` and the rows stay uncategorized. `categorize` re-applies the rules file.
+`import-extraction` does the same with the rows an agent extracted from a statement document
+(see :mod:`personalfinance.extraction`).
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from . import (
     config,
     csvfile,
     db,
+    extraction,
     importer,
     ledger,
     money,
@@ -350,10 +353,11 @@ _INBOX_DIR_HINT = (
 )
 
 
-def _import_path(args: argparse.Namespace) -> Path:
-    """The file argument; a bare file name not found in cwd is looked up in the inbox dir."""
-    path = Path(args.file)
-    if path.name != args.file or path.exists():
+def _import_path(name: str, args: argparse.Namespace) -> Path:
+    """The file argument ``name``; a bare file name not found in cwd is looked up in the inbox
+    dir."""
+    path = Path(name)
+    if path.name != name or path.exists():
         return path
     try:
         return config.resolve_inbox_dir(args.inbox_dir, args.config) / path
@@ -402,7 +406,7 @@ def _csv_profile(args: argparse.Namespace) -> csvfile.Profile | None:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     db_path = _db_path(args)
-    file_path = _import_path(args)
+    file_path = _import_path(args.file, args)
     rules_file = _rules_file(args, required=False)
     profile = _csv_profile(args)
     conn = db.open_existing(db_path, readonly=False)
@@ -414,6 +418,26 @@ def _cmd_import(args: argparse.Namespace) -> int:
         )
     finally:
         conn.close()
+    return _finish_import(args, db_path, result)
+
+
+def _cmd_import_extraction(args: argparse.Namespace) -> int:
+    db_path = _db_path(args)
+    document = _import_path(args.document, args)
+    submission = extraction.load_submission_file(args.submission)
+    rules_file = _rules_file(args, required=False)
+    conn = db.open_existing(db_path, readonly=False)
+    try:
+        result = importer.import_extraction(conn, document, account=args.account,
+                                            submission=submission, dry_run=args.dry_run,
+                                            rules_file=rules_file)
+    finally:
+        conn.close()
+    return _finish_import(args, db_path, result)
+
+
+def _finish_import(args: argparse.Namespace, db_path: Path, result: dict) -> int:
+    """Snapshot after a committed import with new rows, warnings to stderr, then the output."""
     result["snapshot"] = None
     if result["status"] == "imported" and result["counts"]["new"] > 0:
         result["snapshot"], warnings = importer.snapshot_after_import(
@@ -473,8 +497,20 @@ def _print_import(result: dict) -> None:
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
         print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
+    rec = result.get("reconciliation")
+    if rec and rec["status"] == "reconciled":
+        parts = []
+        if rec["closing_minor"] is not None:
+            parts.append(f"closing {money.format_minor(rec['closing_minor'], currency)} - "
+                         f"opening {money.format_minor(rec['opening_minor'], currency)}")
+        if rec["total_minor"] is not None:
+            parts.append(f"period total {money.format_minor(rec['total_minor'], currency)}")
+        print(f"  reconciled: rows sum {money.format_minor(rec['row_sum_minor'], currency)} = "
+              + " = ".join(parts))
+    elif rec:
+        print("  NOT reconciled - no statement totals given")
     if result["binding"] == "unbound":
-        print(f"  {importer.UNBOUND_NOTICE}")
+        print(f"  {importer.unbound_notice(result['format'])}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
 
@@ -1005,6 +1041,19 @@ def build_parser() -> argparse.ArgumentParser:
                    "[paths].profiles_file)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import)
+
+    p = sub.add_parser("import-extraction", help="import the rows an agent extracted from a "
+                       "statement document (an account with no OFX/QFX or CSV download)")
+    p.add_argument("document", help="the statement document (only hashed, never parsed); a bare "
+                   "file name not in the current directory is looked up in the inbox directory")
+    p.add_argument("--account", required=True, help="name of the account to import into")
+    p.add_argument("--submission", required=True, metavar="PATH",
+                   help="the extracted rows and statement totals as one JSON object (see "
+                   "AGENTS.md, Extraction procedure)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="check everything and report the counts, but write nothing")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_import_extraction)
 
     p = sub.add_parser("paths", help="where the database, inbox, documents, backups and "
                        "playbooks are "

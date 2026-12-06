@@ -1,0 +1,383 @@
+"""Agent-extracted statements end to end: importer.import_extraction, `pf import-extraction`
+and the MCP tool `import_extraction`, on real SQLite databases.
+
+The statement documents and rows are fabricated (tests/fixtures/extraction/); the documents
+are only hashed, never parsed.
+"""
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from personalfinance import accounts, backup, cli, db, extraction, importer, mcp_server
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "extraction"
+STMT = FIXTURES / "loan_stmt.pdf"
+OVERLAP = FIXTURES / "loan_stmt_overlap.pdf"
+FAKE_ACCOUNT_NUMBER = "00009876543210"  # in the fabricated PDFs' bytes
+TABLES = ("import_batch", "txn", "external_ref")
+
+
+def load(name):
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+SUB = load("loan_submission.json")
+SUB_OVERLAP = load("loan_submission_overlap.json")
+
+
+def state(conn):
+    return {t: conn.execute(f"SELECT * FROM {t} ORDER BY 1").fetchall() for t in TABLES}
+
+
+def dump(conn):
+    """Every stored text value, for the no-account-number check."""
+    out = []
+    for table in ("import_batch", "txn", "external_ref", "account"):
+        for row in conn.execute(f"SELECT * FROM {table}"):
+            out.extend(str(v) for v in tuple(row))
+    return " ".join(out)
+
+
+@pytest.fixture()
+def loan(conn):
+    accounts.add_account(conn, name="Loan", type="loan")
+    accounts.add_account(conn, name="Euro", type="loan", currency="EUR")
+    return conn
+
+
+def imp(conn, document=STMT, submission=None, **kwargs):
+    return importer.import_extraction(conn, document, account=kwargs.pop("account", "Loan"),
+                                      submission=SUB if submission is None else submission,
+                                      **kwargs)
+
+
+# --- engine ---------------------------------------------------------------------------------
+
+def test_dry_run_writes_nothing_and_reports_counts(loan):
+    before = state(loan)
+    result = imp(loan, dry_run=True)
+    assert result["status"] == "dry_run"
+    assert result["counts"] == {"new": 2, "duplicate": 0, "conflict": 0}
+    assert result["reconciliation"]["status"] == "reconciled"
+    assert state(loan) == before
+
+
+def test_real_run_records_one_extraction_batch(loan):
+    result = imp(loan)
+    assert result["status"] == "imported"
+    assert result["format"] == "extraction"
+    assert result["binding"] == "unbound"
+    assert result["currency"] == "USD"
+    assert result["date_range"] == {"start": "2026-01-01", "end": "2026-01-31"}
+    assert result["ledger_balance"] == {"amount_minor": -90000, "as_of": "2026-01-31"}
+    assert (result["first_posted_on"], result["last_posted_on"]) == ("2026-01-15", "2026-01-31")
+    assert result["reconciliation"] == {"status": "reconciled", "row_sum_minor": 10000,
+                                        "opening_minor": -100000, "closing_minor": -90000,
+                                        "total_minor": None}
+    assert result["warnings"] == []
+    batch = loan.execute("SELECT * FROM import_batch").fetchone()
+    assert batch["format"] == "extraction"
+    assert batch["source_sha256"] == hashlib.sha256(STMT.read_bytes()).hexdigest()
+    rows = loan.execute("SELECT posted_on, amount_minor, payee, description, dedup_key "
+                        "FROM txn ORDER BY txn_id").fetchall()
+    assert [tuple(r)[:4] for r in rows] == [
+        ("2026-01-15", 15000, "Example Lending Co.", "Payment - thank you"),
+        ("2026-01-31", -5000, None, "Interest charge")]
+    assert all(r["dedup_key"].startswith("ext:") for r in rows)
+    assert loan.execute("SELECT COUNT(*) FROM external_ref").fetchone()[0] == 0
+
+
+def test_resubmitting_the_same_document_is_already_imported(loan):
+    imp(loan)
+    before = state(loan)
+    again = imp(loan, submission=SUB_OVERLAP)
+    assert again["status"] == "already_imported"
+    assert again["batch_accounts"] == ["Loan"]
+    assert state(loan) == before
+
+
+def test_overlapping_statements_import_without_duplicates(loan):
+    imp(loan)
+    result = imp(loan, document=OVERLAP, submission=SUB_OVERLAP)
+    assert result["counts"] == {"new": 1, "duplicate": 2, "conflict": 0}
+    assert loan.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 3
+
+
+def test_mismatched_totals_write_nothing(loan):
+    bad = dict(SUB, closing_balance="-899.00")
+    before = state(loan)
+    with pytest.raises(extraction.ExtractionError, match="does not reconcile"):
+        imp(loan, submission=bad)
+    with pytest.raises(extraction.ExtractionError):
+        imp(loan, submission=bad, dry_run=True)
+    assert state(loan) == before
+
+
+def test_invalid_row_refuses_whole_submission(loan):
+    bad = dict(SUB, rows=[SUB["rows"][0], {"posted_on": "2026-01-20", "amount": "oops",
+                                            "description": "Late fee"}])
+    before = state(loan)
+    with pytest.raises(extraction.ExtractionError, match="row 2, amount") as info:
+        imp(loan, submission=bad)
+    assert "oops" not in str(info.value) and "Late fee" not in str(info.value)
+    assert state(loan) == before
+
+
+def test_currency_is_the_accounts(loan):
+    with pytest.raises(extraction.ExtractionError, match="currency"):
+        imp(loan, account="Euro")
+
+
+def test_no_totals_imports_with_a_warning(loan):
+    bare = {"rows": SUB["rows"]}
+    result = imp(loan, submission=bare)
+    assert result["status"] == "imported"
+    assert result["reconciliation"]["status"] == "not_reconciled"
+    assert extraction.NOT_RECONCILED_WARNING in result["warnings"]
+    assert result["date_range"] is None and result["ledger_balance"] is None
+
+
+def test_two_identical_rows_both_import(loan):
+    row = {"posted_on": "2026-01-10", "amount": "-5.00", "description": "Service fee"}
+    result = imp(loan, submission={"rows": [row, dict(row)], "period_total": "-10.00"})
+    assert result["counts"]["new"] == 2
+
+
+def test_dedup_limits_are_pinned(loan):
+    """Accepted limits, as for the CSV hash key: a changed description, or a shifted
+    occurrence count across overlapping statements, gives a new row (a duplicate)."""
+    imp(loan)
+    renamed = {"rows": [dict(SUB["rows"][0], description="PAYMENT RECEIVED")]}
+    result = imp(loan, document=OVERLAP, submission=renamed)
+    assert result["counts"] == {"new": 1, "duplicate": 0, "conflict": 0}
+
+    other = tmp_doc(loan, b"%PDF-1.4\n% fabricated third statement\n")
+    same_twice = {"rows": [SUB["rows"][1], SUB["rows"][1]]}
+    result = imp(loan, document=other, submission=same_twice)
+    assert result["counts"] == {"new": 1, "duplicate": 1, "conflict": 0}
+
+
+def tmp_doc(conn, data):
+    path = Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent / "x.pdf"
+    path.write_bytes(data)
+    return path
+
+
+def test_no_account_number_is_stored(loan):
+    imp(loan)
+    imp(loan, document=OVERLAP, submission=SUB_OVERLAP)
+    assert FAKE_ACCOUNT_NUMBER not in dump(loan)
+    with pytest.raises(extraction.ExtractionError) as info:
+        imp(loan, document=tmp_doc(loan, b"other"), submission={"rows": [
+            {"posted_on": "2026-01-02", "amount": "1.00",
+             "description": f"From {FAKE_ACCOUNT_NUMBER}"}]})
+    assert FAKE_ACCOUNT_NUMBER not in str(info.value)
+
+
+def test_unbound_notice_is_extraction_specific():
+    assert importer.unbound_notice("extraction") == importer.EXTRACTION_UNBOUND_NOTICE
+    assert importer.unbound_notice("csv") == importer.UNBOUND_NOTICE
+
+
+# --- CLI ------------------------------------------------------------------------------------
+
+def run(capsys, *argv):
+    rc = cli.main([str(a) for a in argv])
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+@pytest.fixture()
+def pf(capsys, tmp_path):
+    db_path = tmp_path / "data" / "pf.db"
+
+    def call(*argv):
+        return run(capsys, "--db", db_path, *argv)
+
+    assert call("migrate")[0] == 0
+    assert call("account", "add", "--name", "Loan", "--type", "loan")[0] == 0
+    call.db_path = db_path
+    return call
+
+
+def write(tmp_path, data, name="sub.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_cli_dry_run_then_import(pf, tmp_path):
+    sub = write(tmp_path, SUB)
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub,
+                      "--dry-run")
+    assert rc == 0, err
+    assert "dry run: loan_stmt.pdf into 'Loan' - nothing written" in out
+    assert "new 2, duplicate 0, conflict 0" in out
+    assert "reconciled: rows sum 100.00 = closing -900.00 - opening -1000.00" in out
+    assert importer.EXTRACTION_UNBOUND_NOTICE in out
+    rc, out, err = pf("batch", "list")
+    assert "no import batches" in out
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub)
+    assert rc == 0, err
+    assert "imported loan_stmt.pdf into 'Loan' as batch #1" in out
+    rc, out, err = pf("batch", "list")
+    assert "extraction" in out
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub)
+    assert rc == 0 and "already imported" in out
+
+
+def test_cli_snapshots_after_a_real_import(pf, tmp_path):
+    backups = tmp_path / "backups"
+    sub = write(tmp_path, SUB)
+    rc, out, err = pf("--backup-dir", backups, "import-extraction", STMT, "--account", "Loan",
+                      "--submission", sub)
+    assert rc == 0, err
+    assert "snapshot " in out
+    assert len(backup.list_snapshots(backups)) == 1
+
+
+def test_cli_finds_the_document_in_the_inbox(pf, tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    shutil.copyfile(STMT, inbox / "loan_stmt.pdf")
+    sub = write(tmp_path, SUB)
+    rc, out, err = pf("--inbox-dir", inbox, "import-extraction", "loan_stmt.pdf", "--account",
+                      "Loan", "--submission", sub, "--json")
+    assert rc == 0, err
+    assert json.loads(out)["status"] == "imported"
+
+
+def test_cli_no_totals_warns_on_stderr_and_in_json(pf, tmp_path):
+    sub = write(tmp_path, {"rows": SUB["rows"]})
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub,
+                      "--dry-run")
+    assert rc == 0
+    assert extraction.NOT_RECONCILED_WARNING in err
+    assert "NOT reconciled - no statement totals given" in out
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub,
+                      "--json")
+    assert extraction.NOT_RECONCILED_WARNING in json.loads(out)["warnings"]
+
+
+def test_cli_refusals_write_nothing_and_do_not_echo(pf, tmp_path):
+    bad = write(tmp_path, dict(SUB, closing_balance="-899.00"))
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", bad)
+    assert rc == 1 and "does not reconcile" in err
+    leaky = write(tmp_path, {"rows": [{"posted_on": "2026-01-02", "amount": "1.00",
+                                       "description": f"Ref {FAKE_ACCOUNT_NUMBER}"}]})
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", leaky)
+    assert rc == 1 and "row 1, description" in err
+    assert FAKE_ACCOUNT_NUMBER not in out + err
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission",
+                      tmp_path / "missing.json")
+    assert rc == 1 and "not found" in err
+    rc, out, err = pf("batch", "list")
+    assert "no import batches" in out
+
+
+def test_cli_output_never_shows_the_account_number(pf, tmp_path):
+    sub = write(tmp_path, SUB)
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub,
+                      "--json")
+    rc2, out2, err2 = pf("txn", "list", "--json")
+    assert FAKE_ACCOUNT_NUMBER not in out + err + out2 + err2
+
+
+# --- MCP ------------------------------------------------------------------------------------
+
+@pytest.fixture()
+def live(tmp_path, monkeypatch):
+    db_path = tmp_path / "data" / "pf.db"
+    conn = db.connect(db_path)
+    db.migrate(conn)
+    accounts.add_account(conn, name="Loan", type="loan")
+    conn.close()
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    shutil.copyfile(STMT, inbox / "loan_stmt.pdf")
+    shutil.copyfile(OVERLAP, inbox / "loan_stmt_overlap.pdf")
+    monkeypatch.setenv("PF_DB", str(db_path))
+    monkeypatch.setenv("PF_INBOX_DIR", str(inbox))
+    return db_path, inbox
+
+
+def mcp_imp(document="loan_stmt.pdf", submission=None, **kwargs):
+    data = dict(SUB if submission is None else submission)
+    rows = data.pop("rows")
+    return mcp_server.import_extraction(document, "Loan", rows, **data, **kwargs)
+
+
+def test_mcp_dry_run_then_import(live):
+    db_path, _ = live
+    dry = mcp_imp(dry_run=True)
+    assert dry["status"] == "dry_run" and dry["counts"]["new"] == 2
+    result = mcp_imp()
+    assert result["status"] == "imported" and result["format"] == "extraction"
+    assert importer.EXTRACTION_UNBOUND_NOTICE in result["warnings"]
+    assert mcp_imp()["status"] == "already_imported"
+
+
+def test_mcp_snapshots_when_backup_dir_configured(live, tmp_path, monkeypatch):
+    monkeypatch.setenv("PF_BACKUP_DIR", str(tmp_path / "backups"))
+    result = mcp_imp()
+    assert result["snapshot"] and Path(result["snapshot"]).exists()
+
+
+def test_mcp_matches_the_cli(live, tmp_path, capsys):
+    db_path, inbox = live
+    result = mcp_imp(document="loan_stmt_overlap.pdf", submission=SUB_OVERLAP)
+    conn = db.connect_readonly(db_path)
+    mcp_keys = [r[0] for r in conn.execute("SELECT dedup_key FROM txn ORDER BY txn_id")]
+    conn.close()
+    other = tmp_path / "cli.db"
+    assert run(capsys, "--db", other, "migrate")[0] == 0
+    assert run(capsys, "--db", other, "account", "add", "--name", "Loan", "--type",
+               "loan")[0] == 0
+    rc, out, err = run(capsys, "--db", other, "import-extraction", OVERLAP, "--account", "Loan",
+                       "--submission", write(tmp_path, SUB_OVERLAP), "--json")
+    assert rc == 0, err
+    cli_result = json.loads(out)
+    assert cli_result["counts"] == result["counts"]
+    assert cli_result["reconciliation"] == result["reconciliation"]
+    conn = db.connect_readonly(other)
+    assert [r[0] for r in conn.execute("SELECT dedup_key FROM txn ORDER BY txn_id")] == mcp_keys
+    conn.close()
+
+
+def test_mcp_refuses_documents_outside_the_inbox(live, tmp_path):
+    db_path, _ = live
+    for document in (str(STMT), "../loan_stmt.pdf", "missing.pdf"):
+        with pytest.raises(mcp_server.ToolError, match="inbox"):
+            mcp_imp(document=document)
+    conn = db.connect_readonly(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM import_batch").fetchone()[0] == 0
+    conn.close()
+
+
+def test_mcp_refusals_are_tool_errors_without_echo(live):
+    with pytest.raises(mcp_server.ToolError, match="dry_run"):
+        mcp_imp(dry_run="yes")
+    with pytest.raises(mcp_server.ToolError, match="does not reconcile"):
+        mcp_imp(submission=dict(SUB, closing_balance="-899.00"))
+    with pytest.raises(mcp_server.ToolError) as info:
+        mcp_imp(submission={"rows": [{"posted_on": "2026-01-02", "amount": "1.00",
+                                      "description": f"Ref {FAKE_ACCOUNT_NUMBER}"}]})
+    assert FAKE_ACCOUNT_NUMBER not in str(info.value)
+    result = mcp_imp(submission={"rows": SUB["rows"]})
+    assert extraction.NOT_RECONCILED_WARNING in result["warnings"]
+    assert FAKE_ACCOUNT_NUMBER not in json.dumps(result)
+
+
+def test_mcp_dry_run_must_be_a_real_boolean_through_call_tool(live):
+    pytest.importorskip("mcp.server.fastmcp")
+    import asyncio
+
+    server = mcp_server.build_server()
+    args = {"document": "loan_stmt.pdf", "account": "Loan", "rows": SUB["rows"],
+            "dry_run": "yes"}
+    with pytest.raises(Exception, match="dry_run"):
+        asyncio.run(server.call_tool("import_extraction", args))

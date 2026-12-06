@@ -58,6 +58,12 @@ the account's (a profile may declare one, which must match), rows are keyed ``cs
 exactly as above but under ``system = 'csv'``; with none the import is ``unbound`` (and a
 rebind note is refused, as there is no binding to annotate). The possible-duplicate check is
 shared by both formats.
+
+**Agent extraction** (:func:`import_extraction`) covers accounts with no download: an agent reads
+a statement document and submits its rows (:mod:`personalfinance.extraction`). The document is
+only hashed, as the batch identity; the rows are validated, must reconcile with any stated
+totals, are keyed ``ext:<hash of date, amount and normalised description>#<occurrence>``, and
+go through the same write transaction as ``format = 'extraction'`` with no account binding.
 """
 
 from __future__ import annotations
@@ -71,10 +77,11 @@ import sqlite3
 import stat
 import time
 from collections import Counter
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
-from . import accounts, backup, config, csvfile, db, money, ofx, rules
+from . import accounts, backup, config, csvfile, db, extraction, money, ofx, rules
 
 OFX_SYSTEM = "ofx"
 CSV_SYSTEM = "csv"
@@ -756,6 +763,64 @@ def import_statement(
     return import_ofx(conn, file_path, **common)
 
 
+EXTRACTION_UNBOUND_NOTICE = ("account binding: none - an agent extraction carries no account "
+                             "identifier, so --account was the only guard")
+
+
+def unbound_notice(fmt: str) -> str:
+    """The notice for an ``unbound`` import of format ``fmt``."""
+    return EXTRACTION_UNBOUND_NOTICE if fmt == "extraction" else UNBOUND_NOTICE
+
+
+def import_extraction(
+    conn: sqlite3.Connection,
+    document_path: str | Path,
+    *,
+    account: str,
+    submission: Mapping,
+    dry_run: bool = False,
+    rules_file: str | Path | None = None,
+) -> dict:
+    """Import the rows an agent extracted from one statement document into ``account``.
+
+    The document is only hashed (its sha256 is the batch identity), never parsed; the rows
+    come from ``submission``, validated and reconciled by :mod:`personalfinance.extraction`.
+    Same result keys, guards and refusals as :func:`import_ofx`, except: ``format`` is
+    ``extraction``, ``binding`` is always ``unbound`` (no key file is read or created),
+    ``currency`` is the account's, ``date_range`` is the stated period, ``ledger_balance`` is
+    the closing balance as of the period end, and ``reconciliation`` (None for
+    ``already_imported``) is :func:`extraction.reconcile`'s result; ``not_reconciled`` adds
+    :data:`extraction.NOT_RECONCILED_WARNING` to ``warnings``. An invalid or mismatching
+    submission raises :class:`extraction.ExtractionError` with nothing written.
+    """
+    _, acct, _, sha256, filename = _identify(conn, document_path, account)
+    result = _new_result(acct, "extraction", filename, sha256)
+    result["reconciliation"] = None
+    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    if prior is not None:
+        return _already(conn, acct, result, prior)
+
+    currency = acct["currency"]
+    sub = extraction.validate(submission, currency)
+    reconciliation = extraction.reconcile(sub, currency)
+    dates = sorted(r["posted_on"] for r in sub.rows)
+    result.update(
+        currency=currency,
+        date_range=({"start": sub.period_start, "end": sub.period_end}
+                    if sub.period_start or sub.period_end else None),
+        ledger_balance=({"amount_minor": sub.closing_minor, "as_of": sub.period_end}
+                        if sub.closing_minor is not None else None),
+        first_posted_on=dates[0],
+        last_posted_on=dates[-1],
+        reconciliation=reconciliation,
+    )
+    if reconciliation["status"] == "not_reconciled":
+        result["warnings"].append(extraction.NOT_RECONCILED_WARNING)
+    return _write_batch(conn, acct, list(sub.rows), sha256=sha256, filename=filename,
+                        currency=currency, bind=lambda c: "unbound", dry_run=dry_run,
+                        rules_file=rules_file, result=result)
+
+
 def binding_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
     """The account's statement-account bindings (both systems) in order: ``bound_at``,
     ``system`` (``ofx`` | ``csv``), ``kind`` ('first' or 'rebind') and the rebind note's
@@ -798,3 +863,4 @@ def snapshot_after_import(
         warnings.append(f"snapshot {snapshot} was written, but pruning old snapshots "
                         f"failed: {exc}")
     return str(snapshot), warnings
+
