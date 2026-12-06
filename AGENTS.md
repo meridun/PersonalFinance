@@ -170,7 +170,8 @@ repository. These rules apply to any browser session:
   before each document download or clearly stated batch, and save them to the documents
   directory (`[paths].documents_dir` / `PF_DOCUMENTS_DIR`; see `paths`) as
   `<institution-slug>-<account-slug>-<kind>-<period-end>.pdf` (the skill's naming scheme),
-  never into this repository or the inbox.
+  never into this repository or the inbox (except the copy the Extraction procedure puts in the
+  inbox, with the owner's agreement).
 - Never pass a PDF to `import_file`; documents are kept. A statement for an account with no
   download is transcribed through the Extraction procedure above, never parsed by the engine.
 

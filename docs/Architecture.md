@@ -636,7 +636,9 @@ document is `already_imported`. The pipeline is the CSV one with these differenc
   never a description, payee, amount or date.
 - **Account numbers.** There is no account-number field, and a description or payee holding a
   run of 9 or more ASCII digits (longer than any date or amount) is refused: the agent masks
-  account and card numbers to their last 4 digits.
+  account and card numbers to their last 4 digits. The guard is a heuristic: a number written
+  with separators (`1234-5678-9012`) or in non-ASCII digits is not caught, so the masking rule
+  is the primary control.
 - **Reconciliation.** The row sum in minor units must equal `closing - opening` and/or
   `period_total`, whichever are given; a mismatch is refused, with the expected and actual
   totals in the message, and there is no override. With no stated totals the import proceeds,
