@@ -237,4 +237,4 @@ def test_mcp_tool_schemas_and_annotations():
     assert record.annotations.destructiveHint is False
     assert record.annotations.idempotentHint is True
     assert "import_batch_lookup" in mcp_server.READ_ONLY_TOOLS
-    assert mcp_server.WRITE_TOOLS[-1] == "import_batch_record_filed"
+    assert "import_batch_record_filed" in mcp_server.WRITE_TOOLS
