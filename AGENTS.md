@@ -39,8 +39,8 @@ CLI-only verbs, run by the owner and never by an agent on its own initiative: `p
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf transfer confirm`, `pf transfer unlink`, and
-`pf import --rebind-account`. If a task needs one
-of them, stop and ask the owner to run it.
+`pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note). If a
+task needs one of them, stop and ask the owner to run it.
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
@@ -68,6 +68,22 @@ not by its account's current owner.
    must restore `personalfinance.key` or decide on `--rebind-account`; you cannot fix it.
 7. If a CSV import's `warnings` say the account binding is none, tell the owner: the profile
    names no account identifier, so only their choice of account guarded the import.
+8. If the result lists `possible_duplicates` (an account that was rebound, e.g. after an
+   institution change), tell the owner the count and the date span from the warning: those new
+   rows match existing rows by date and amount but not by transaction id, so the old and new
+   platform's exports may overlap. They were imported (a dry run would import them); the owner
+   reviews them with the `pf txn list` command the warning gives. Never delete or merge them
+   yourself.
+
+**Institution change.** When an institution moves an account to another platform (a merger,
+an acquisition, a conversion), the new platform's files carry a different account identifier,
+so the import is refused as bound to a different statement account. Tell the owner; only they
+decide, by running `pf import <file> --account <name> --rebind-account --rebind-label "<why>"
+--rebind-from <conversion date>`. The rebind adds the new binding and keeps the old one, so
+files from either platform keep importing; `pf account binding-history --account <name>` shows
+the bindings and their notes, never the account numbers. History before the conversion date
+usually exists only on the old platform; record the change, its date and what history is
+where in the institution's playbook, without any identifiers.
 
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
 the owner. An import that adds rows takes a snapshot automatically when a backup directory is

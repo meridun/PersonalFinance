@@ -93,6 +93,14 @@ it as a fault.
 - Run `import_file(file, account)` only after the owner says yes to the dry-run result.
 - Report conflicts, refusals and `warnings` verbatim. Never work around a refusal by choosing
   another account. `--rebind-account` is the owner's decision, CLI only.
+- **Institution change.** If the institution moved the account to another platform (the site
+  says so, or the "bound to a different statement account" refusal appears after a merger or
+  conversion), tell the owner and suggest `pf import <file> --account <name> --rebind-account
+  --rebind-label "<why>" --rebind-from <conversion date>`; they run it. The old binding is kept,
+  so old-platform files still import. Report any `possible_duplicates` warning (count and date
+  span) verbatim: the two platforms' exports may overlap with different transaction ids.
+- Record the platform change in the playbook's "Platform changes" section: the date, which
+  history the old and new platform each hold, and where the old documents are. No identifiers.
 
 ### 8. Documents
 
