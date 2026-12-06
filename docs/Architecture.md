@@ -82,6 +82,9 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - The MCP server has no per-call flags, so it resolves exactly as the CLI does with none.
 - Bad input (missing explicit config, malformed TOML, wrong value types, a non-SQLite file,
   schema rejections) prints one `error: ...` line and exits 1; MCP tools raise a tool error.
+- An unwritable stdout or stderr (closed, absent, or a broken pipe) never changes a command's
+  exit status: the output is discarded, a committed write still exits 0 and a real error still
+  exits 1, with no traceback.
 
 ## Database access
 
