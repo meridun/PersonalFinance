@@ -1,4 +1,4 @@
--- 008_balance_snapshot: what an account was worth on a date (docs/Architecture.md, "Schema").
+-- 008_balance: what an account was worth on a date (docs/Architecture.md, "Schema").
 --
 -- A balance snapshot is a stored record, never derived from transactions and never creating or
 -- changing one. Each row says: account_id held balance_minor (INTEGER minor units, ledger

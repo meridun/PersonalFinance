@@ -9,7 +9,7 @@ from personalfinance import accounts, db
 ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "004_category_source.sql", "005_transfer_link.sql",
                   "006_account_rebind.sql", "007_tag.sql",
-                  "008_balance_snapshot.sql"]
+                  "008_balance.sql"]
 
 
 def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
@@ -76,7 +76,7 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
-    assert result["schema_version"] == "008_balance_snapshot.sql"
+    assert result["schema_version"] == "008_balance.sql"
     assert result["migrations_applied"] == 8
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
