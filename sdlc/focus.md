@@ -44,7 +44,8 @@ You are running a **focused SDLC dispatch** for the `<PROJECT>` project, for iss
 
 Repository (local working directory): `<REPO_PATH>`
 
-Read `sdlc/README.md`, `sdlc/PROFILE.md`, and `sdlc/bindings/<BINDING>/BINDING.md`, then
+Read `sdlc/README.md`, the profile (`.sdlc/PROFILE.md` if that file exists, otherwise
+`sdlc/PROFILE.md`), and `sdlc/bindings/<BINDING>/BINDING.md`, then
 [`sdlc/dispatch.md`](dispatch.md), and execute ONE dispatch cycle exactly as it specifies — it is
 binding in full — with only these deltas:
 
@@ -71,4 +72,5 @@ binding in full — with only these deltas:
    from the table in `sdlc/focus.md` (e.g. `stopped: queued (human gate)`,
    `stopped: BOUNCE → build`, `stopped: PARK`).
 
-Never work the issue yourself — only `<WORKER_AGENT>` subagents touch it.
+Never work the issue yourself — only `<WORKER_AGENT>` subagents touch it. `dispatch.md`'s
+*The dispatcher never* list binds a focused cycle in full.

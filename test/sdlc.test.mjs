@@ -29,6 +29,14 @@ import {
   planAdvance,
   planEmit,
   EMIT_OUTCOMES,
+  CLARIFICATION_PREFIX,
+  MARKER_GATED_SECTIONS,
+  stripFencedBlocks,
+  stripCodeSpans,
+  normaliseHeadingText,
+  atxLevel2Text,
+  setextUnderline,
+  findOpenMarkers,
   summarizeBounces,
   runSdlc,
   stagesOf,
@@ -51,11 +59,14 @@ import {
   planBranchPrune,
   parseGoneBranches,
   parseWorktrees,
+  worktreeBranches,
+  findWorktreeFor,
   matchIssueWorktree,
   resolveMainCheckout,
   worktreeRootFor,
   issueWorktreePath,
   planWorktreeSweep,
+  isLandedByAncestry,
   unlinkWorktreeRootLinks,
   linkWorktreeNodeModules,
   classifyStatusForSweep,
@@ -98,6 +109,52 @@ import {
   formatEnrolLine,
   formatThread,
   quoteBlock,
+  DISCOVERY_CAP,
+  DISCOVERY_STAGES,
+  HOLD_LABEL,
+  DISCOVERY_HELD_NOTE,
+  parseDiscoveries,
+  discoveryKey,
+  parseDiscoveryRecords,
+  planDiscoveries,
+  discoveryIssueBody,
+  discoveryNoteBody,
+  discoveryRecordBody,
+  NO_PROGRESS_CONTINUE_LIMIT,
+  REPEATED_CLASS_LIMIT,
+  PING_PONG_CYCLES,
+  FAILURE_CLASS_PATTERN,
+  isValidFailureClass,
+  parseOutcomeRecords,
+  detectProgressStalls,
+  formatProgressLine,
+  isIssueBranch,
+  STATUS_CAPTURE_DIR,
+  HELD_FINDING_DIR,
+  POST_CHECKS,
+  diffStatusLines,
+  findRunOutcome,
+  checkClaimBeforeOutcome,
+  matchRemoteHead,
+  soleIssueBranch,
+  checkIntakeHeadings,
+  matchDocPath,
+  classifyShipCommits,
+  auditedHeadFrom,
+  checkAuditedHead,
+  newerOutcomeRunId,
+  planPostCheckPark,
+  formatPostCheckLine,
+  statusCapturePath,
+  heldFindingPath,
+  isUntrustedAssociation,
+  TRUST_PARK_COMMENT,
+  TRUST_PARK_COMMENT_PREFIX,
+  trustParkComment,
+  hasTrustParkComment,
+  planTrustPark,
+  planTrustParkWrite,
+  planVouch,
 } from '../sdlc/bindings/gh-issue/sdlc.mjs';
 
 /**
@@ -404,6 +461,273 @@ describe('planEmit', () => {
   });
 });
 
+describe('findOpenMarkers / code stripping (#46)', () => {
+  const M = `${CLARIFICATION_PREFIX} Which one? Recommended: this one.]`;
+  const INTAKE = MARKER_GATED_SECTIONS.intake;
+  const DESIGN = MARKER_GATED_SECTIONS.design;
+  const body = (reqs, extra = '') =>
+    `Author text.\n\n## Requirements\n${reqs}\n\n## Acceptance criteria\n- [ ] ok\n${extra}`;
+
+  it('the gated section lists follow the #29 gate', () => {
+    assert.equal(CLARIFICATION_PREFIX, '[NEEDS CLARIFICATION:');
+    assert.deepEqual([...INTAKE], ['Requirements', 'Acceptance criteria']);
+    assert.deepEqual([...DESIGN], ['Requirements', 'Acceptance criteria', 'Implementation plan']);
+    assert.ok(Object.isFrozen(MARKER_GATED_SECTIONS));
+  });
+
+  it('a prefix in plain prose in a checked section is one hit', () => {
+    assert.deepEqual(findOpenMarkers(body(`Some prose ${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+  });
+
+  it('counts per section and sums a repeated heading', () => {
+    const b = `## Requirements\n${M} ${M}\n\n## Acceptance criteria\n${M}\n\n## Requirements\n${M}\n`;
+    assert.deepEqual(findOpenMarkers(b, INTAKE), [
+      { section: 'Requirements', count: 3 },
+      { section: 'Acceptance criteria', count: 1 },
+    ]);
+  });
+
+  it('a prefix inside a single-backtick span is a mention', () => {
+    assert.deepEqual(findOpenMarkers(body(`Quote \`${M}\` here.`), INTAKE), []);
+  });
+
+  it('a prefix inside a multi-backtick span (holding a single backtick) is a mention', () => {
+    assert.deepEqual(findOpenMarkers(body(`Quote \`\` a \` b ${M} \`\` here.`), INTAKE), []);
+  });
+
+  it('a prefix inside a backtick fence or a tilde fence is a mention', () => {
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`text\n${M}\n\`\`\``), INTAKE), []);
+    assert.deepEqual(findOpenMarkers(body(`~~~\n${M}\n~~~`), INTAKE), []);
+  });
+
+  it('an unmatched backtick before a plain-prose prefix hides nothing', () => {
+    assert.deepEqual(findOpenMarkers(body(`A stray \` backtick then ${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+    // A run of two with only a run of one later: no closer, still literal.
+    assert.deepEqual(findOpenMarkers(body(`x \`\` y ${M} z \``), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+  });
+
+  it('a prefix after a closed fence is refused; after an unclosed fence it is not', () => {
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`\ncode\n\`\`\`\n${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`\ncode\n${M}`), INTAKE), []);
+  });
+
+  it('a fence closes only on the same character at least as long', () => {
+    // Longer closer closes.
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`\ncode\n\`\`\`\`\`\n${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+    // Shorter closer does not close: the marker stays inside the open fence.
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`\`\ncode\n\`\`\`\n${M}`), INTAKE), []);
+    // Other character does not close.
+    assert.deepEqual(findOpenMarkers(body(`~~~\ncode\n\`\`\`\n${M}`), INTAKE), []);
+    // A closer with trailing text is not a closer.
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`\ncode\n\`\`\` x\n${M}`), INTAKE), []);
+  });
+
+  it('a backtick fence whose info string holds a backtick is not a fence', () => {
+    assert.deepEqual(findOpenMarkers(body(`\`\`\`a\`b\n${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+  });
+
+  it('a fence indented 4 or more spaces is not recognised (errs to refusal)', () => {
+    // Blank lines keep the two runs in separate paragraphs, so they cannot pair as a span.
+    assert.deepEqual(findOpenMarkers(body(`    \`\`\`\n\n${M}\n\n    \`\`\``), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+  });
+
+  it('a fence keeps later headings in place (a heading inside a fence is not a heading)', () => {
+    const b = `## Requirements\n\`\`\`\n## Implementation plan\n\`\`\`\n${M}\n`;
+    assert.deepEqual(findOpenMarkers(b, INTAKE), [{ section: 'Requirements', count: 1 }]);
+    assert.equal(stripFencedBlocks('a\n```\nb\n```\nc').split('\n').length, 5);
+  });
+
+  it('a prefix only in author text or an unchecked section is not counted', () => {
+    assert.deepEqual(findOpenMarkers(`Author ${M}\n\n## Requirements\nfine\n`, INTAKE), []);
+    assert.deepEqual(findOpenMarkers(body('fine', `\n## Notes\n${M}\n`), DESIGN), []);
+  });
+
+  it('Implementation plan counts on the design list, not the intake list', () => {
+    const b = body('fine', `\n## Implementation plan\nStep ${M}\n`);
+    assert.deepEqual(findOpenMarkers(b, INTAKE), []);
+    assert.deepEqual(findOpenMarkers(b, DESIGN), [{ section: 'Implementation plan', count: 1 }]);
+  });
+
+  it('a ### subheading does not end a section; a # or ## heading does', () => {
+    assert.deepEqual(findOpenMarkers(body(`### Sub\n${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+    assert.deepEqual(findOpenMarkers(`## Requirements\nok\n# Top\n${M}\n`, INTAKE), []);
+  });
+
+  it('a heading matches after normalisation (trailing whitespace trimmed, up to 3 spaces indent)', () => {
+    assert.deepEqual(findOpenMarkers(`   ## Requirements   \n${M}\n`, INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+    assert.deepEqual(findOpenMarkers(`## Requirements extra\n${M}\n`, INTAKE), []);
+    assert.deepEqual(findOpenMarkers(`    ## Requirements\n${M}\n`, INTAKE), []);
+  });
+
+  it('a long whitespace run is trimmed in linear time (#78)', () => {
+    const run = ' '.repeat(60000);
+    const timed = (b) => {
+      const t0 = performance.now();
+      const out = findOpenMarkers(b, INTAKE);
+      return { out, ms: performance.now() - t0 };
+    };
+    // (a) a 60,000-space line followed by `x` inside a gated section.
+    const a = timed(`## Requirements\n${run}x\n${M}\n`);
+    assert.deepEqual(a.out, [{ section: 'Requirements', count: 1 }]);
+    assert.ok(a.ms < 500, `long whitespace line took ${a.ms.toFixed(0)} ms`);
+    // (b) a heading with 60,000 trailing spaces still opens its section.
+    const b = timed(`## Requirements${run}\n${M}\n`);
+    assert.deepEqual(b.out, [{ section: 'Requirements', count: 1 }]);
+    assert.ok(b.ms < 500, `heading with trailing whitespace took ${b.ms.toFixed(0)} ms`);
+  });
+
+  it('a stray backtick does not pair across a blank line to hide a prose marker', () => {
+    const reqs = `One stray \` here.\n\n${M} and later \`code\`.`;
+    assert.deepEqual(findOpenMarkers(body(reqs), INTAKE), [{ section: 'Requirements', count: 1 }]);
+    assert.equal(stripCodeSpans('a ` b\n\nc ` d'), 'a ` b\n\nc ` d');
+    assert.equal(stripCodeSpans('a `x` b ``y`z`` c'), 'a  b  c');
+  });
+
+  it('an indented 4-space line is prose, not code (owner-specified)', () => {
+    assert.deepEqual(findOpenMarkers(body(`    ${M}`), INTAKE), [
+      { section: 'Requirements', count: 1 },
+    ]);
+  });
+
+  it('handles CRLF bodies', () => {
+    const b = body(`\`\`\`\n${M}\n\`\`\`\n${M}`).replace(/\n/g, '\r\n');
+    assert.deepEqual(findOpenMarkers(b, INTAKE), [{ section: 'Requirements', count: 1 }]);
+  });
+
+  it('an empty or null body returns []', () => {
+    assert.deepEqual(findOpenMarkers('', INTAKE), []);
+    assert.deepEqual(findOpenMarkers(null, INTAKE), []);
+    assert.deepEqual(findOpenMarkers(undefined, DESIGN), []);
+  });
+
+  it("this issue's own body passes the guard for intake and design", () => {
+    const fixture = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'issue-46-body.md'),
+      'utf8',
+    );
+    assert.ok(fixture.includes(CLARIFICATION_PREFIX), 'fixture must quote the prefix');
+    assert.deepEqual(findOpenMarkers(fixture, INTAKE), []);
+    assert.deepEqual(findOpenMarkers(fixture, DESIGN), []);
+  });
+
+  describe('non-canonical heading spellings (#77)', () => {
+    const REQ = [{ section: 'Requirements', count: 1 }];
+    const AC = [{ section: 'Acceptance criteria', count: 1 }];
+
+    it('ATX variants open the canonical section', () => {
+      assert.deepEqual(findOpenMarkers(`## Requirements ##\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`## Requirements ###\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`##  Requirements\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`##\tRequirements\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`## requirements\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`## Acceptance Criteria\n${M}\n`, INTAKE), AC);
+      assert.deepEqual(findOpenMarkers(`## Acceptance   criteria\n${M}\n`, INTAKE), AC);
+      assert.deepEqual(findOpenMarkers(`## IMPLEMENTATION PLAN\n${M}\n`, DESIGN), [
+        { section: 'Implementation plan', count: 1 },
+      ]);
+    });
+
+    it('setext --- headings open the canonical section', () => {
+      assert.deepEqual(findOpenMarkers(`Author.\n\nRequirements\n---\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`Author.\n\n   Requirements\n   ---\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`Author.\n\nRequirements\n-\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(
+        findOpenMarkers(`Author.\n\nRequirements\n${'-'.repeat(20)}\n${M}\n`, INTAKE),
+        REQ,
+      );
+      assert.deepEqual(findOpenMarkers(`Author.\n\nacceptance criteria\n---\n${M}\n`, INTAKE), AC);
+    });
+
+    it('similarly named but different headings are not counted', () => {
+      assert.deepEqual(findOpenMarkers(`## Requirements notes\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`## Requirements and more\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`### Requirements\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`## Requirements#\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`    ## Requirements\n${M}\n`, INTAKE), []);
+      // A level-1 setext heading opens nothing.
+      assert.deepEqual(findOpenMarkers(`Author.\n\nRequirements\n===\n${M}\n`, INTAKE), []);
+    });
+
+    it('other setext headings, === underlines and thematic breaks do not end a section', () => {
+      assert.deepEqual(findOpenMarkers(`## Requirements\nOther\n---\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`## Requirements\nOther\n===\n${M}\n`, INTAKE), REQ);
+      assert.deepEqual(findOpenMarkers(`## Requirements\n\n---\n${M}\n`, INTAKE), REQ);
+      const wrapped = '- [ ] first criterion that wraps\nonto a second line\n---\n';
+      assert.deepEqual(findOpenMarkers(`## Requirements\n${wrapped}${M}\n`, INTAKE), REQ);
+    });
+
+    it('an ATX # or ## heading still ends a section', () => {
+      assert.deepEqual(findOpenMarkers(`## Requirements\nok\n## Other\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`Requirements\n---\nok\n## Other\n${M}\n`, INTAKE), []);
+    });
+
+    it('a heading in a fence or a code span is not a heading', () => {
+      assert.deepEqual(findOpenMarkers(`Author.\n\`\`\`\nRequirements\n---\n\`\`\`\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`Author.\n\`\`\`\n## requirements ##\n\`\`\`\n${M}\n`, INTAKE), []);
+      assert.deepEqual(findOpenMarkers(`## requirements\nQuote \`${M}\` here.\n`, INTAKE), []);
+      // `---` right after a fence closer has a blank line above it and opens nothing.
+      assert.deepEqual(findOpenMarkers(`Author.\n\`\`\`\nRequirements\n\`\`\`\n---\n${M}\n`, INTAKE), []);
+    });
+
+    it('atxLevel2Text, setextUnderline and normaliseHeadingText', () => {
+      for (const line of ['#', '###', '##', '##x', '### Requirements', '    ## x', '# x']) {
+        assert.equal(atxLevel2Text(line), null, line);
+      }
+      assert.equal(atxLevel2Text('## ##'), '');
+      assert.equal(atxLevel2Text('## Requirements ##'), 'Requirements');
+      assert.equal(atxLevel2Text('## Requirements\t###'), 'Requirements');
+      assert.equal(atxLevel2Text('##\tRequirements'), 'Requirements');
+      assert.equal(atxLevel2Text('   ## Requirements'), 'Requirements');
+      assert.equal(atxLevel2Text('## Requirements#'), 'Requirements#');
+      assert.equal(atxLevel2Text('## C# notes'), 'C# notes');
+      assert.equal(setextUnderline('---'), '-');
+      assert.equal(setextUnderline('   ==='), '=');
+      assert.equal(setextUnderline('-'), '-');
+      assert.equal(setextUnderline('- - -'), null);
+      assert.equal(setextUnderline('    ---'), null);
+      assert.equal(setextUnderline('-=-'), null);
+      assert.equal(setextUnderline(''), null);
+      assert.equal(normaliseHeadingText(' Acceptance\t Criteria '), 'acceptance criteria');
+    });
+
+    it('heading normalisation is linear time (#78)', () => {
+      const run = ' '.repeat(60000);
+      const timed = (b) => {
+        const t0 = performance.now();
+        const out = findOpenMarkers(b, INTAKE);
+        return { out, ms: performance.now() - t0 };
+      };
+      const a = timed(`## Requirements${run}x\n${M}\n`);
+      assert.deepEqual(a.out, []);
+      assert.ok(a.ms < 500, `long heading took ${a.ms.toFixed(0)} ms`);
+      const b = timed(`## ${run}#x\n${M}\n`);
+      assert.deepEqual(b.out, []);
+      assert.ok(b.ms < 500, `long closing-run heading took ${b.ms.toFixed(0)} ms`);
+      const c = timed(`## Requirements${run}##\n${M}\n`);
+      assert.deepEqual(c.out, REQ);
+      assert.ok(c.ms < 500, `long heading before a closer took ${c.ms.toFixed(0)} ms`);
+    });
+  });
+});
+
 describe('summarizeBounces (bounce cap)', () => {
   const bounce = (runId, to, createdAt) => ({
     body: `sdlc:emit ${runId} BOUNCE → stage:${to}`,
@@ -701,6 +1025,114 @@ describe('runSdlc emit', () => {
       () => runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'verify'], { gh, log: () => {} }),
       /no live sdlc:claim/,
     );
+  });
+
+  describe('clarification-marker guard (#46)', () => {
+    const BODY_KEY = 'issue view 609 --json body --jq .body';
+    const M = `${CLARIFICATION_PREFIX} Which one? Recommended: this one.]`;
+    const claimFor = (lane) => JSON.stringify(trusted([
+      { body: `sdlc:claim run-a ${lane}`, createdAt: '2026-07-09T12:00:00Z' },
+    ]));
+    const proseReqs = `Author.\n\n## Requirements\nProse ${M}\n\n## Acceptance criteria\n- [ ] ok\n`;
+    const spanReqs = `Author.\n\n## Requirements\nQuote \`${M}\`\n\n## Acceptance criteria\n- [ ] ok\n`;
+    const planOnly = `Author.\n\n## Requirements\nok\n\n## Implementation plan\nStep ${M}\n`;
+    const setup = (lane, body) => fakeExec({
+      [COMMENTS_KEY]: claimFor(lane),
+      [LABELS_KEY]: `stage:${lane}\nsdlc:wip\n`,
+      [BODY_KEY]: body,
+    });
+    const catchErr = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        return err;
+      }
+      return assert.fail('expected a throw');
+    };
+
+    it('refuses an intake ADVANCE on a prose marker, with nothing written', () => {
+      const gh = setup('intake', proseReqs);
+      const err = catchErr(() =>
+        runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'design', '--body', 'x'], { gh, log: () => {} }));
+      assert.ok(err instanceof SdlcError, String(err));
+      assert.match(err.message, /^emit refused: #609 has open clarification markers \(## Requirements: 1\)/);
+      const lines = formatRefusal(err);
+      assert.ok(lines[0].startsWith(`sdlc: ${REFUSAL_TAG} emit refused`));
+      assert.match(lines.at(-1), new RegExp(`^sdlc: ${REFUSAL_TAG} next: .*PARK`));
+      assert.equal(writesOf(gh.calls).length, 0);
+    });
+
+    it('allows an intake ADVANCE when the marker is only in a code span', () => {
+      const gh = setup('intake', spanReqs);
+      runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'design'], { gh, log: () => {} });
+      const writes = writesOf(gh.calls);
+      assert.equal(writes[0][1], 'comment');
+      assert.equal(writes[1][1], 'edit');
+    });
+
+    it('design ADVANCE refuses on a marker in Implementation plan; intake ADVANCE does not', () => {
+      const design = setup('design', planOnly);
+      throwsSdlc(
+        () => runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'queued'], { gh: design, log: () => {} }),
+        /## Implementation plan: 1/,
+      );
+      assert.equal(writesOf(design.calls).length, 0);
+
+      const intake = setup('intake', planOnly);
+      runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'design'], { gh: intake, log: () => {} });
+      assert.equal(writesOf(intake.calls).length, 2);
+    });
+
+    it('refuses an intake ADVANCE on a marker under a non-canonical ATX heading (#77)', () => {
+      const gh = setup('intake', `Author.\n\n## requirements ##\nProse ${M}\n`);
+      throwsSdlc(
+        () => runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'design'], { gh, log: () => {} }),
+        /## Requirements: 1/,
+      );
+      assert.equal(writesOf(gh.calls).length, 0);
+    });
+
+    it('refuses a design ADVANCE on a marker under a setext plan heading (#77)', () => {
+      const gh = setup('design', `Author.\n\n## Requirements\nok\n\n## Notes\n\nImplementation plan\n---\nStep ${M}\n`);
+      throwsSdlc(
+        () => runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'queued'], { gh, log: () => {} }),
+        /## Implementation plan: 1/,
+      );
+      assert.equal(writesOf(gh.calls).length, 0);
+    });
+
+    it('a marker only in the author text does not refuse', () => {
+      const gh = setup('intake', `Author ${M}\n\n## Requirements\nok\n`);
+      runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'design'], { gh, log: () => {} });
+      assert.equal(writesOf(gh.calls).length, 2);
+    });
+
+    for (const lane of ['intake', 'design']) {
+      for (const [outcome, extra] of [
+        ['PARK', []], ['BOUNCE', ['--to', 'intake']], ['CLOSE', []], ['CONTINUE', []],
+      ]) {
+        if (lane === 'intake' && outcome === 'BOUNCE') continue; // intake → intake is no transition
+        it(`${outcome} from ${lane} is never refused by the guard`, () => {
+          const gh = setup(lane, proseReqs);
+          runSdlc(['emit', '609', 'run-a', outcome, ...extra], { gh, log: () => {} });
+          assert.ok(writesOf(gh.calls).some((c) => c[1] === 'comment'));
+        });
+      }
+    }
+
+    it('a PARK on an issue with no stage label reads no stage and no body', () => {
+      const gh = fakeExec({ [COMMENTS_KEY]: claimFor('intake'), [LABELS_KEY]: 'sdlc:wip\n' });
+      runSdlc(['emit', '609', 'run-a', 'PARK'], { gh, log: () => {} });
+      assert.ok(!gh.calls.some((c) => c.includes('body') && c.includes('--json')));
+      assert.equal(writesOf(gh.calls).length, 2);
+    });
+
+    it('ADVANCE from build makes no body read and is not refused', () => {
+      const gh = setup('build', proseReqs);
+      runSdlc(['emit', '609', 'run-a', 'ADVANCE', '--to', 'verify'], { gh, log: () => {} });
+      assert.ok(!gh.calls.some((c) => c.includes('body') && c.includes('--json')));
+      assert.equal(writesOf(gh.calls).length, 2);
+    });
   });
 
   describe('formatRefusal (#31)', () => {
@@ -1433,8 +1865,8 @@ describe('computeLanes', () => {
       assert.deepEqual(integrity, []);
     });
 
-    it('a shipped zero-stage issue with a machine flag is still an integrity fault', () => {
-      const { integrity } = computeLanes([zero(9, 'OWNER', [SHIPPED_LABEL, 'sdlc:needs-human'])]);
+    it('a shipped zero-stage issue with sdlc:wip is still an integrity fault', () => {
+      const { integrity } = computeLanes([zero(9, 'OWNER', [SHIPPED_LABEL, WIP_LABEL])]);
       assert.deepEqual(integrity.map((v) => v.number), [9]);
     });
 
@@ -2234,6 +2666,44 @@ describe('branch-prune helpers', () => {
     ].join('\n');
     assert.deepEqual(parseGoneBranches(out, 'feat/615-x'), ['feat/600-done']);
   });
+
+  it('planBranchPrune drops a case-folded twin of a worktree-held branch (#103)', () => {
+    assert.deepEqual(
+      planBranchPrune(['  FIX/17-x', '  feat/600-done'], DEFAULT_BRANCH, ['fix/17-x']),
+      ['feat/600-done'],
+    );
+  });
+
+  it('planBranchPrune drops a case-folded twin of a `+`/`*`-marked, current, default or prod branch (#103)', () => {
+    const merged = [
+      '+ fix/17-x', '  FIX/17-x', '* feat/9-w', '  FEAT/9-W', `  ${DEFAULT_BRANCH.toUpperCase()}`,
+      `  ${PROD_BRANCH.toUpperCase()}`, '  feat/600-done',
+    ];
+    assert.deepEqual(planBranchPrune(merged, 'feat/9-w'), ['feat/600-done']);
+  });
+
+  it('parseGoneBranches drops a case-folded twin of a held or marked branch (#103)', () => {
+    const out = [
+      '* feat/615-x            abc1234 [origin/feat/615-x] wip',
+      '+ fix/18-y              ccc3333 [origin/fix/18-y] wt',
+      '  FIX/18-y              ccc3333 [origin/FIX/18-y: gone] twin',
+      '  FIX/17-x              ddd4444 [origin/FIX/17-x: gone] twin',
+      '  feat/600-done         def5678 [origin/feat/600-done: gone] done',
+    ].join('\n');
+    assert.deepEqual(parseGoneBranches(out, 'feat/615-x', ['fix/17-x']), ['feat/600-done']);
+  });
+
+  it('worktreeBranches lists the branch of every worktree block, main included, detached skipped (#103)', () => {
+    const porcelain = [
+      'worktree /x/example-repo', 'HEAD aaa', `branch refs/heads/${DEFAULT_BRANCH}`, '',
+      'worktree /x/example-repo-wt/17', 'HEAD bbb', 'branch refs/heads/fix/17-x', '',
+      'worktree /x/example-repo-wt/18', 'HEAD ccc', 'detached', '',
+      'worktree /x/elsewhere', 'HEAD ddd', 'branch refs/heads/feat/9-w', 'prunable gitdir file points to non-existent location', '',
+    ].join('\n');
+    assert.deepEqual(worktreeBranches(porcelain), [DEFAULT_BRANCH, 'fix/17-x', 'feat/9-w']);
+    assert.deepEqual(worktreeBranches(''), []);
+    assert.deepEqual(worktreeBranches(undefined), []);
+  });
 });
 
 describe('worktree-sweep helpers', () => {
@@ -2354,6 +2824,7 @@ describe('worktree-sweep helpers', () => {
     assert.match(leave.find((t) => t.issue === 4).reason, /active/);
   });
 
+  // Local adaptation (upstream model-repo#113): live-claim and unreadable-issue guards.
   it('planWorktreeSweep never removes a live-claimed tree, whatever its branch looks like', () => {
     const { remove, leave } = planWorktreeSweep([
       { path: 'w', branch: 'feat/10', issue: 10, clean: true, branchGone: true, issueClosed: false, issueWip: true },
@@ -2364,14 +2835,12 @@ describe('worktree-sweep helpers', () => {
     assert.ok(leave[0].reason.includes('in use (issue open with sdlc:wip'));
   });
 
-  it('planWorktreeSweep fails closed on an unreadable issue and names an unlanded branch', () => {
+  it('planWorktreeSweep fails closed on an unreadable issue', () => {
     const { remove, leave } = planWorktreeSweep([
       { path: 'u', branch: 'feat/12', issue: 12, clean: true, branchGone: true, issueClosed: false, issueUnknown: true },
-      { path: 'f', branch: 'feat/13', issue: 13, clean: true, branchGone: false, issueClosed: false, unlanded: true },
     ]);
     assert.deepEqual(remove, []);
     assert.match(leave[0].reason, /issue state unreadable/);
-    assert.ok(leave[1].reason.includes(`active (branch has no commits beyond ${DEFAULT_BRANCH} and no merged PR`));
   });
 
   it('planWorktreeSweep never removes a dirty tree even when fully done', () => {
@@ -2389,6 +2858,22 @@ describe('worktree-sweep helpers', () => {
     assert.deepEqual(remove.map((t) => t.issue), [5]);
     assert.deepEqual(remove[0].strays, ['stray']);
     assert.deepEqual(leave, []);
+  });
+
+  it('isLandedByAncestry counts ancestry only for a pushed branch (#101)', () => {
+    const b = 'feat/7-x';
+    const cases = [
+      [{ branch: b, ancestor: false, remoteBranchExists: true, upstream: `refs/remotes/origin/${b}` }, false],
+      [{ branch: b, ancestor: true, remoteBranchExists: false, upstream: `refs/remotes/origin/${DEFAULT_BRANCH}` }, false],
+      [{ branch: b, ancestor: true, remoteBranchExists: false, upstream: '' }, false],
+      [{ branch: b, ancestor: true, remoteBranchExists: true, upstream: '' }, true],
+      [{ branch: b, ancestor: true, remoteBranchExists: false, upstream: `refs/remotes/origin/${b}` }, true],
+      [{ branch: b, ancestor: true, remoteBranchExists: false, upstream: `refs/remotes/origin/${b}-other` }, false],
+      [{}, false],
+    ];
+    for (const [input, want] of cases) {
+      assert.equal(isLandedByAncestry(input), want, JSON.stringify(input));
+    }
   });
 });
 
@@ -2889,32 +3374,107 @@ describe('runSdlc worktree-sweep', () => {
     assert.equal(git.calls.some((c) => c[1] === 'remove'), false);
   });
 
-  // Regression: a branch just cut from the default branch has zero commits, so
-  // `merge-base --is-ancestor` succeeds while a build worker is inside the tree.
-  it('leaves a freshly cut zero-commit branch whose issue is open (ancestor of the default branch)', () => {
-    for (const labels of ['[{"name":"stage:build"},{"name":"sdlc:wip"}]', '[{"name":"stage:build"}]']) {
-      const git = exec({ 'worktree list --porcelain': porcelain }); // every merge-base succeeds
+  // #101: a branch freshly cut from origin/<DEFAULT_BRANCH> is an ancestor of it,
+  // so ancestry alone must not mark it landed unless the branch was pushed.
+  describe('fresh never-pushed branch (#101)', () => {
+    const one = [
+      'worktree /x/example-repo',
+      'HEAD aaa',
+      `branch refs/heads/${DEFAULT_BRANCH}`,
+      '',
+      'worktree /x/example-repo-wt/641',
+      'HEAD aaa',
+      'branch refs/heads/feat/641',
+    ].join('\n');
+    const REMOTE_REF = 'show-ref --verify --quiet refs/remotes/origin/feat/641';
+    const UPSTREAM = 'for-each-ref --format=%(upstream) refs/heads/feat/641';
+
+    function sweep({ responses = {}, throwKeys = [], prs = '[]', state = 'OPEN' } = {}) {
+      const git = exec({ 'worktree list --porcelain': one, ...responses }, throwKeys);
       const gh = exec({
-        'pr list --head feat/500 --state merged --json number': '[]',
-        'pr list --head feat/641 --state merged --json number': '[]',
-        'issue view 500 --json state,labels': `{"state":"OPEN","labels":${labels}}`,
-        'issue view 641 --json state,labels': '{"state":"CLOSED","labels":[]}',
+        'pr list --head feat/641 --state merged --json number': prs,
+        'issue view 641 --json state,labels': JSON.stringify({ state }),
       });
       const logs = [];
       runSdlc(['worktree-sweep', '--apply'], { git, gh, log: (m) => logs.push(m), root: '/x/example-repo' });
-      const out = logs.join('\n');
-      const why = labels.includes('sdlc:wip')
-        ? 'in use (issue open with sdlc:wip'
-        : `active (branch has no commits beyond ${DEFAULT_BRANCH} and no merged PR`;
-      assert.ok(out.includes(`LEAVE /x/example-repo-wt/500 (#500) — ${why}`), `${labels}\n${out}`);
-      const removed = git.calls.filter((c) => c[0] === 'worktree' && c[1] === 'remove');
-      assert.deepEqual(removed, [['worktree', 'remove', '/x/example-repo-wt/641']], labels);
+      const removed = git.calls.some(
+        (c) => c[0] === 'worktree' && c[1] === 'remove' && c[2] === '/x/example-repo-wt/641',
+      );
+      return { out: logs.join('\n'), removed };
     }
+
+    it('leaves a clean commit-less tree for an open issue (upstream origin/<DEFAULT_BRANCH>)', () => {
+      const { out, removed } = sweep({
+        responses: { [UPSTREAM]: `refs/remotes/origin/${DEFAULT_BRANCH}\n` },
+        throwKeys: [REMOTE_REF],
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(removed, false);
+    });
+
+    it('leaves it when the branch has no upstream and the upstream probe fails', () => {
+      const { out, removed } = sweep({ throwKeys: [REMOTE_REF, UPSTREAM] });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(removed, false);
+    });
+
+    it('still removes the fresh tree once its issue is closed', () => {
+      const { out, removed } = sweep({
+        responses: { [UPSTREAM]: `refs/remotes/origin/${DEFAULT_BRANCH}\n` },
+        throwKeys: [REMOTE_REF],
+        state: 'CLOSED',
+      });
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — issue closed/);
+      assert.equal(removed, true);
+    });
+
+    it('removes an ancestry-merged branch whose remote ref exists', () => {
+      const { out, removed } = sweep();
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
+      assert.equal(removed, true);
+    });
+
+    it('removes an ancestry-merged branch whose remote is gone but upstream is same-named', () => {
+      const { out, removed } = sweep({
+        responses: { [UPSTREAM]: 'refs/remotes/origin/feat/641\n' },
+        throwKeys: [REMOTE_REF],
+      });
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
+      assert.equal(removed, true);
+    });
+
+    it('removes a never-tracked ancestor branch when its PR is merged', () => {
+      const { out, removed } = sweep({
+        responses: { [UPSTREAM]: `refs/remotes/origin/${DEFAULT_BRANCH}\n` },
+        throwKeys: [REMOTE_REF],
+        prs: '[{"number":9}]',
+      });
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
+      assert.equal(removed, true);
+    });
+
+    it('removes a tree whose local branch ref is gone', () => {
+      const { out, removed } = sweep({ throwKeys: ['show-ref --verify --quiet refs/heads/feat/641'] });
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
+      assert.equal(removed, true);
+    });
+
+    it('leaves a dirty ancestry-merged tree', () => {
+      const { out, removed } = sweep({
+        responses: { '-C /x/example-repo-wt/641 status --porcelain': ' M a.txt\n' },
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — dirty/);
+      assert.equal(removed, false);
+    });
   });
 
+  // Local adaptation (upstream model-repo#113).
   it('a merged PR removes the tree with the issue open, but not under a live sdlc:wip claim', () => {
     const run = (labels) => {
-      const git = exec({ 'worktree list --porcelain': porcelain });
+      const git = exec({ 'worktree list --porcelain': porcelain }, [
+        `merge-base --is-ancestor feat/500 origin/${DEFAULT_BRANCH}`,
+        `merge-base --is-ancestor feat/641 origin/${DEFAULT_BRANCH}`,
+      ]);
       const gh = exec({
         'pr list --head feat/500 --state merged --json number': '[{"number":7}]',
         'pr list --head feat/641 --state merged --json number': '[]',
@@ -3043,13 +3603,13 @@ describe('runSdlc worktree', () => {
       const git = fakeExec({
         [COMMON_DIR]: EXAMPLE_COMMON_DIR,
         [MAIN_PROBE]: EXAMPLE_MAIN_PROBE,
-        'branch --list feat/7': '  feat/7\n',
+        'branch --list feat/7-x': '  feat/7-x\n',
       });
       const logs = [];
-      runSdlc(['worktree', '7'], { git, log: (m) => logs.push(m), root });
-      const add = ['worktree', 'add', expected, 'feat/7'];
+      runSdlc(['worktree', '7', 'feat/7-x'], { git, log: (m) => logs.push(m), root });
+      const add = ['worktree', 'add', expected, 'feat/7-x'];
       assert.ok(git.calls.some((c) => JSON.stringify(c) === JSON.stringify(add)));
-      assert.ok(logs.includes(`worktree: ${expected} (branch feat/7)`));
+      assert.ok(logs.includes(`worktree: ${expected} (branch feat/7-x)`));
     });
 
     it(`creates a new branch off origin/${DEFAULT_BRANCH} at the same path (root ${root})`, () => {
@@ -3078,8 +3638,8 @@ describe('runSdlc worktree', () => {
       };
       const logs = [];
       const fromWorktree = path.join(base, 'acme-wt', '5');
-      runSdlc(['worktree', '12'], { git, log: (m) => logs.push(m), root: fromWorktree });
-      assert.ok(logs.includes(`worktree: ${target} (branch feat/12)`));
+      runSdlc(['worktree', '12', 'feat/12-x'], { git, log: (m) => logs.push(m), root: fromWorktree });
+      assert.ok(logs.includes(`worktree: ${target} (branch feat/12-x)`));
       const link = path.join(target, 'node_modules');
       assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
       assert.equal(fs.readFileSync(path.join(link, 'canary.txt'), 'utf8'), 'canary');
@@ -3099,7 +3659,7 @@ describe('runSdlc worktree', () => {
         return responses[key] ?? '';
       };
       assert.throws(
-        () => runSdlc(['worktree', '33'], { git, log: () => {}, root: '/x/example-repo' }),
+        () => runSdlc(['worktree', '33', 'feat/33-x'], { git, log: () => {}, root: '/x/example-repo' }),
         (err) =>
           err instanceof SdlcError && /could not resolve the main checkout/.test(err.message),
         name,
@@ -3113,7 +3673,7 @@ describe('runSdlc worktree', () => {
     for (const dir of [path.resolve('/x/gd'), submodule]) {
       const git = fakeExec({ [COMMON_DIR]: `${dir}\n` });
       assert.throws(
-        () => runSdlc(['worktree', '33'], { git, log: () => {}, root: '/x/example-repo' }),
+        () => runSdlc(['worktree', '33', 'feat/33-x'], { git, log: () => {}, root: '/x/example-repo' }),
         /could not resolve the main checkout \(unsupported layout: /,
       );
     }
@@ -3122,7 +3682,7 @@ describe('runSdlc worktree', () => {
   it('refuses a separate git dir named .git outside the checkout, before any fetch (#64)', () => {
     const git = fakeExec({ ...SEPARATE_DOT_GIT });
     assert.throws(
-      () => runSdlc(['worktree', '33'], { git, log: () => {}, root: '/x/co' }),
+      () => runSdlc(['worktree', '33', 'feat/33-x'], { git, log: () => {}, root: '/x/co' }),
       (err) =>
         err instanceof SdlcError &&
         /could not resolve the main checkout \(unsupported layout: /.test(err.message),
@@ -3139,6 +3699,228 @@ describe('runSdlc worktree', () => {
         arg,
       );
       assert.equal(git.calls.length, 0, arg);
+    }
+  });
+
+  it('refuses a missing branch before touching git, naming the <type>/<N>-<slug> form (#83)', () => {
+    for (const args of [['worktree', '83'], ['worktree', '83', '']]) {
+      const git = fakeExec({ [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE });
+      assert.throws(
+        () => runSdlc(args, { git, log: () => {}, root: '/x/example-repo' }),
+        (err) =>
+          err instanceof SdlcError &&
+          /a branch is required/.test(err.message) &&
+          err.message.includes('<type>/83-<slug>') &&
+          typeof err.next === 'string' &&
+          err.next.includes('sdlc worktree 83 <type>/83-<slug>'),
+        JSON.stringify(args),
+      );
+      assert.equal(git.calls.length, 0, JSON.stringify(args));
+    }
+  });
+
+  it('refuses a branch that does not match <type>/<N>-<slug> before touching git (#83)', () => {
+    for (const branch of ['feat/83', 'feat/84-x', 'feat/830-x', '-b/83-x']) {
+      const git = fakeExec({ [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE });
+      assert.throws(
+        () => runSdlc(['worktree', '83', branch], { git, log: () => {}, root: '/x/example-repo' }),
+        (err) =>
+          err instanceof SdlcError &&
+          err.message.includes(`branch "${branch}" does not match <type>/83-<slug> for #83`) &&
+          typeof err.next === 'string' &&
+          err.next.includes('sdlc worktree 83 <type>/83-<slug>'),
+        branch,
+      );
+      assert.equal(git.calls.length, 0, branch);
+    }
+  });
+
+  it('refuses a name git ref rules reject before any git call (#103)', () => {
+    for (const branch of ['fix/13-a..b', 'fix/13-a.lock', 'fix./13-x']) {
+      const git = fakeExec({ [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE });
+      assert.throws(
+        () => runSdlc(['worktree', '13', branch], { git, log: () => {}, root: '/x/example-repo' }),
+        (err) => err instanceof SdlcError && typeof err.next === 'string' && err.next.length > 0,
+        branch,
+      );
+      assert.equal(git.calls.length, 0, branch);
+    }
+  });
+
+  it('a mixed-case refusal states the lower-case rule (#103)', () => {
+    const git = fakeExec({});
+    assert.throws(
+      () => runSdlc(['worktree', '12', 'fix/12-Windows-fix'], { git, log: () => {}, root: '/x/example-repo' }),
+      (err) => err instanceof SdlcError && /lower-case/.test(`${err.message}\n${err.next}`),
+    );
+    assert.equal(git.calls.length, 0);
+  });
+
+  describe('repeat call on an existing tree (#103)', () => {
+    const block = (p, ...lines) => [`worktree ${p}`, 'HEAD aaa', ...lines, ''].join('\n');
+    const mainBlock = block(path.resolve('/x/example-repo'), `branch refs/heads/${DEFAULT_BRANCH}`);
+    const gitWith = (porcelain) => fakeExec({
+      [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE, 'worktree list --porcelain': porcelain,
+    });
+    const untouched = (git) =>
+      assert.equal(git.calls.some((c) => c[0] === 'fetch' || (c[0] === 'worktree' && c[1] === 'add')), false);
+    const run = (git, existing = []) => {
+      const logs = [];
+      runSdlc(['worktree', '7', 'feat/7-x'], {
+        git, log: (m) => logs.push(m), root: '/x/example-repo',
+        files: { existsSync: (p) => existing.includes(p) },
+      });
+      return logs;
+    };
+
+    it('is a no-op when the tree is registered on the requested branch and present', () => {
+      const git = gitWith(`${mainBlock}\n${block(expected, 'branch refs/heads/feat/7-x')}`);
+      const logs = run(git, [expected]);
+      untouched(git);
+      assert.ok(logs.includes(`worktree: ${expected} (branch feat/7-x) already present — nothing to do`), logs.join('\n'));
+    });
+
+    it('refuses, naming git worktree prune, when the registered tree\'s directory is missing', () => {
+      const git = gitWith(`${mainBlock}\n${block(expected, 'branch refs/heads/feat/7-x', 'prunable gitdir file points to non-existent location')}`);
+      assert.throws(
+        () => run(git, []),
+        (err) => err instanceof SdlcError && /git worktree prune/.test(err.next ?? ''),
+      );
+      untouched(git);
+    });
+
+    it('refuses when the tree is on another branch or detached', () => {
+      for (const extra of ['branch refs/heads/fix/7-other', 'detached']) {
+        const git = gitWith(`${mainBlock}\n${block(expected, extra)}`);
+        assert.throws(
+          () => run(git, [expected]),
+          (err) => err instanceof SdlcError && /already exists on/.test(err.message) && Boolean(err.next),
+          extra,
+        );
+        untouched(git);
+      }
+    });
+
+    it('refuses when the branch is checked out in another worktree, case-folded', () => {
+      const elsewhere = path.resolve('/x/other-place');
+      for (const held of ['feat/7-x', 'FEAT/7-X']) {
+        const git = gitWith(`${mainBlock}\n${block(elsewhere, `branch refs/heads/${held}`)}`);
+        assert.throws(
+          () => run(git, []),
+          (err) => err instanceof SdlcError && err.message.includes(elsewhere) && /lost claim race/.test(err.next ?? ''),
+          held,
+        );
+        untouched(git);
+      }
+    });
+
+    it('refuses when the path exists but is not a registered worktree', () => {
+      const git = gitWith(mainBlock);
+      assert.throws(
+        () => run(git, [expected]),
+        (err) => err instanceof SdlcError && /not a registered worktree/.test(err.message) && Boolean(err.next),
+      );
+      untouched(git);
+    });
+
+    it('refuses when the worktree list cannot be read', () => {
+      const calls = [];
+      const git = (args) => {
+        calls.push(args);
+        const key = args.join(' ');
+        if (key === 'worktree list --porcelain') throw new Error('fatal: nope');
+        return { [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE }[key] ?? '';
+      };
+      git.calls = calls;
+      assert.throws(() => run(git, []), (err) => err instanceof SdlcError && Boolean(err.next));
+      untouched(git);
+    });
+  });
+
+  it('findWorktreeFor classifies the target tree and a branch held elsewhere (#103)', () => {
+    const mainRoot = path.resolve('/x/example-repo');
+    const t7 = path.join(path.resolve('/x/example-repo-wt'), '7');
+    const por = (...blocks) => blocks.map((b) => [...b, ''].join('\n')).join('\n');
+    const main = [`worktree ${mainRoot}`, 'HEAD a', `branch refs/heads/${DEFAULT_BRANCH}`];
+    assert.deepEqual(findWorktreeFor(por(main), mainRoot, 7, 'feat/7-x'), { kind: 'none' });
+    assert.deepEqual(
+      findWorktreeFor(por(main, [`worktree ${t7}`, 'HEAD b', 'branch refs/heads/feat/7-x']), mainRoot, 7, 'feat/7-x'),
+      { kind: 'same', path: t7 },
+    );
+    assert.deepEqual(
+      findWorktreeFor(por(main, [`worktree ${t7}`, 'HEAD b', 'branch refs/heads/feat/7-y']), mainRoot, 7, 'feat/7-x'),
+      { kind: 'other-branch', path: t7, branch: 'feat/7-y' },
+    );
+    assert.deepEqual(
+      findWorktreeFor(por(main, [`worktree ${t7}`, 'HEAD b', 'detached']), mainRoot, 7, 'feat/7-x'),
+      { kind: 'detached', path: t7 },
+    );
+    assert.deepEqual(
+      findWorktreeFor(por(main, ['worktree /x/y', 'HEAD b', 'branch refs/heads/Feat/7-X']), mainRoot, 7, 'feat/7-x'),
+      { kind: 'held-elsewhere', path: '/x/y', branch: 'Feat/7-X' },
+    );
+  });
+
+  it('masks control characters in a refused branch name (#83)', () => {
+    const git = fakeExec({});
+    assert.throws(
+      () => runSdlc(['worktree', '83', 'feat/83\nx'], { git, log: () => {}, root: '/x/example-repo' }),
+      (err) => err instanceof SdlcError && !err.message.includes('\n') && err.message.includes('"feat/83 x"'),
+    );
+    assert.equal(git.calls.length, 0);
+  });
+
+  it('creates <WORKTREE_ROOT>/83 on a conforming branch (#83)', () => {
+    const git = fakeExec({ [COMMON_DIR]: EXAMPLE_COMMON_DIR, [MAIN_PROBE]: EXAMPLE_MAIN_PROBE });
+    const logs = [];
+    runSdlc(['worktree', '83', 'feat/83-worktree-branch'], {
+      git, log: (m) => logs.push(m), root: '/x/example-repo',
+    });
+    const target = path.join(path.resolve('/x/example-repo', '..', 'example-repo-wt'), '83');
+    const add = ['worktree', 'add', '-b', 'feat/83-worktree-branch', target, `origin/${DEFAULT_BRANCH}`];
+    assert.ok(git.calls.some((c) => JSON.stringify(c) === JSON.stringify(add)));
+    assert.ok(logs.includes(`worktree: ${target} (branch feat/83-worktree-branch)`));
+  });
+});
+
+describe('isIssueBranch (#83)', () => {
+  it('accepts <type>/<N>-<slug> for exactly that issue', () => {
+    for (const name of ['feat/83-worktree-branch', 'fix/83-x', 'docs/83-design', 'chore/83-a.b_c-d']) {
+      assert.equal(isIssueBranch(name, 83), true, name);
+      assert.equal(isIssueBranch(name, '83'), true, name);
+    }
+  });
+
+  it('rejects anything else', () => {
+    for (const name of [
+      'feat/83', 'feat/84-x', 'feat/830-x', '83-x', 'feat/83-', 'feat/83-a/b', '-x/83-y',
+      'feat/83-a b', 'feat/83--x', '/83-x', 'a/b/83-x', 'feat/083-x', 'feat/83-x\n', '', undefined, null, 83,
+    ]) {
+      assert.equal(isIssueBranch(name, 83), false, JSON.stringify(name));
+    }
+  });
+});
+
+describe('isIssueBranch lower-case and git ref rules (#103)', () => {
+  it('rejects any upper-case letter, in the type or the slug', () => {
+    assert.equal(isIssueBranch('fix/12-x', 12), true);
+    for (const name of ['FIX/12-x', 'Fix/12-x', 'fix/12-X', 'fix/12-Windows-fix']) {
+      assert.equal(isIssueBranch(name, 12), false, name);
+    }
+  });
+
+  it('rejects names git ref rules reject: `..`, a `.lock` component, a component ending `.`', () => {
+    for (const name of [
+      'fix/12-a..b', 'fix/12-a.lock', 'fix.lock/12-x', 'fix/12-a.', 'fix./12-x', 'fix/12-a@{b',
+      'fix/12-a~1', 'fix/12-a^', 'fix/12-a:b',
+    ]) {
+      assert.equal(isIssueBranch(name, 12), false, name);
+    }
+  });
+
+  it('still accepts dots that git allows', () => {
+    for (const name of ['fix/12-x', 'fix/12-a.b', 'fix/12-a.lockfile', 'chore.x/12-a_b-c']) {
+      assert.equal(isIssueBranch(name, 12), true, name);
     }
   });
 });
@@ -4084,9 +4866,10 @@ describe('cycle-prep (one-shot pre-dispatch sequence)', () => {
       // Every section, clearly delimited, in order.
       const sections = logs.filter((l) => l.startsWith('\n=== ')).map((l) => l.replace(/[\n= ]/g, ''));
       assert.deepEqual(sections, [
-        'maint-lock', 'lanes', 'gate', 'deps-migrate', 'deps', 'sweep',
+        'maint-lock', 'lanes', 'gate', 'trust-park', 'deps-migrate', 'deps', 'sweep',
         'git-maint', 'node-modules', 'worktree-sweep', 'conflict-scan', 'maint-release', 'summary',
       ]);
+      assert.ok(out.includes('trust-park: nothing to park'));
       assert.ok(out.includes('deps --migrate: no prose dependency declarations to migrate.'));
       // No lockfile in the throwaway root → a skip line, never an install.
       assert.ok(out.includes('node-modules: skipped (no readable package-lock.json in main checkout)'));
@@ -4207,7 +4990,7 @@ describe('cycle-prep (one-shot pre-dispatch sequence)', () => {
       assert.equal(logs[2], 'focus: #42');
       const sections = logs.filter((l) => l.startsWith('\n=== ')).map((l) => l.replace(/[\n= ]/g, ''));
       assert.deepEqual(sections, [
-        'maint-lock', 'lanes', 'gate', 'deps-migrate', 'deps', 'sweep',
+        'maint-lock', 'lanes', 'gate', 'trust-park', 'deps-migrate', 'deps', 'sweep',
         'git-maint', 'node-modules', 'worktree-sweep', 'conflict-scan', 'maint-release', 'summary',
       ]);
       assert.ok(logs.includes('build: depth 2, eligible #42'));
@@ -4313,6 +5096,73 @@ describe('cycle-prep (one-shot pre-dispatch sequence)', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  describe('trust-park section (#88)', () => {
+    const SNAP = 'issue list --state open --json number,labels,createdAt,title --limit 200';
+    const untrustedGh = () => idleGh({
+      [SNAP]: JSON.stringify([{ number: 60, createdAt: '2026-07-01T00:00:00Z', labels: [] }]),
+      [graphqlKey('OPEN')]: graphqlPage([{ number: 60, authorAssociation: 'NONE' }]),
+      [issueTrustKey(60)]: issueTrust(60, { authorAssociation: 'NONE' }),
+      [commentsKey(60)]: '[]',
+    });
+    const parkWrites = (gh) => gh.calls.filter(
+      (c) => c[0] === 'issue' && ['edit', 'comment'].includes(c[1]) && c[2] === '60',
+    );
+
+    it('runs right after gate; a dry run names the candidate and writes nothing', () => {
+      const root = makeRoot();
+      try {
+        const gh = untrustedGh();
+        const logs = [];
+        runSdlc(['cycle-prep'], { gh, git: idleGit(root), log: (m) => logs.push(m), root });
+        const out = logs.join('\n');
+        assert.ok(out.indexOf('=== gate ===') < out.indexOf('=== trust-park ==='));
+        assert.ok(out.indexOf('=== trust-park ===') < out.indexOf('=== deps-migrate ==='));
+        assert.ok(logs.includes('trust-park: would park #60'), out);
+        assert.deepEqual(parkWrites(gh), []);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('cycle-prep --apply passes --apply through: label, then the one comment', () => {
+      const root = makeRoot();
+      try {
+        const gh = untrustedGh();
+        const logs = [];
+        runSdlc(['cycle-prep', '--apply'], {
+          gh, git: idleGit(root, { 'rev-parse --abbrev-ref HEAD': 'feat/9-work\n' }),
+          log: (m) => logs.push(m), root,
+        });
+        assert.deepEqual(parkWrites(gh), [
+          ['issue', 'edit', '60', '--add-label', 'sdlc:needs-human'],
+          ['issue', 'comment', '60', '--body', trustParkComment(60)],
+        ]);
+        assert.ok(logs.includes('trust-park: #60 parked'), logs.join('\n'));
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('a trust-park failure is logged and never fails the cycle', () => {
+      const root = makeRoot();
+      try {
+        const base = idleGh();
+        let snaps = 0;
+        const gh = (args) => {
+          if (args.join(' ') === SNAP && ++snaps === 2) throw new Error('boom\nsecond line');
+          return base(args);
+        };
+        gh.calls = base.calls;
+        const logs = [];
+        runSdlc(['cycle-prep'], { gh, git: idleGit(root), log: (m) => logs.push(m), root });
+        assert.ok(logs.includes('trust-park: skipped (boom)'), logs.join('\n'));
+        assert.ok(logs.join('\n').includes('=== summary ==='));
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  });
 });
 
 describe('git-maint dry run vs --apply (#44)', () => {
@@ -4417,6 +5267,86 @@ describe('git-maint dry run vs --apply (#44)', () => {
     assert.ok(joined.includes(`branch --merged ${D}`));
     assert.ok(!joined.includes(`branch --merged origin/${D}`));
     assert.deepEqual(git.calls.filter(isMutation), []);
+  });
+
+  /** maintGit plus a case-twin `FIX/17-x` listed merged and gone, and a worktree-list answer. */
+  const twinGit = ({ worktreeList }) => {
+    const base = maintGit();
+    const calls = [];
+    const fn = (args) => {
+      const key = args.join(' ');
+      if (key === 'worktree list --porcelain') {
+        calls.push(args);
+        if (worktreeList instanceof Error) throw worktreeList;
+        return worktreeList;
+      }
+      if (key === `branch --merged ${D}` || key === `branch --merged origin/${D}`) {
+        calls.push(args);
+        return `  old/1-merged\n  FIX/17-x\n* feat/9-work\n  ${D}\n`;
+      }
+      if (key === 'branch -vv') {
+        calls.push(args);
+        return '  sq/3-squashed 1234abc [origin/sq/3-squashed: gone] msg\n' +
+          '  FIX/18-y 9999aaa [origin/FIX/18-y: gone] msg\n';
+      }
+      if (key === 'rev-parse FIX/18-y') {
+        calls.push(args);
+        return '9999aaa\n';
+      }
+      const out = base(args);
+      calls.push(args);
+      return out;
+    };
+    fn.calls = calls;
+    return fn;
+  };
+  const twinGh = () => fakeExec({
+    'pr view sq/3-squashed --json state,headRefOid': JSON.stringify({ state: 'MERGED', headRefOid: 'c0ffee' }),
+    'pr view FIX/18-y --json state,headRefOid': JSON.stringify({ state: 'MERGED', headRefOid: '9999aaa' }),
+    'pr list --state open --json number,title,headRefName,mergeable,reviewDecision,isDraft': '[]',
+  });
+  const held = [
+    'worktree /x/example-repo', 'HEAD aaa', 'branch refs/heads/feat/9-work', '',
+    'worktree /x/example-repo-wt/17', 'HEAD bbb', 'branch refs/heads/fix/17-x', '',
+    'worktree /x/example-repo-wt/18', 'HEAD ccc', 'branch refs/heads/fix/18-y', '',
+  ].join('\n');
+
+  it('--apply never deletes a case-folded twin of a worktree-held branch (#103)', () => {
+    const git = twinGit({ worktreeList: held });
+    const logs = [];
+    runSdlc(['git-maint', '--apply'], { gh: twinGh(), git, log: (m) => logs.push(m) });
+    const deletes = git.calls.map((c) => c.join(' ')).filter((c) => c.startsWith('branch -D'));
+    assert.deepEqual(deletes, ['branch -D old/1-merged', 'branch -D sq/3-squashed']);
+  });
+
+  it('dry run lists no case-folded twin of a worktree-held branch (#103)', () => {
+    const git = twinGit({ worktreeList: held });
+    const logs = [];
+    runSdlc(['git-maint'], { gh: twinGh(), git, log: (m) => logs.push(m) });
+    const out = logs.join('\n');
+    assert.ok(out.includes('would prune (ancestry-merged): old/1-merged\n'), out);
+    assert.ok(!/FIX\/1[78]/.test(out), out);
+  });
+
+  it('--apply skips both prune passes when the worktree list cannot be read (#103)', () => {
+    const git = twinGit({ worktreeList: new Error('fatal: boom\nmore') });
+    const logs = [];
+    runSdlc(['git-maint', '--apply'], { gh: twinGh(), git, log: (m) => logs.push(m) });
+    assert.deepEqual(git.calls.filter((c) => c[0] === 'branch' && c[1] === '-D'), []);
+    assert.ok(logs.includes('pruned: skipped (worktree list unavailable — fatal: boom)'), logs.join('\n'));
+    assert.ok(logs.includes('open PRs: none'), logs.join('\n'));
+  });
+
+  it('dry run reports the skip when the worktree list cannot be read (#103)', () => {
+    const git = twinGit({ worktreeList: new Error('fatal: boom') });
+    const logs = [];
+    runSdlc(['git-maint'], { gh: twinGh(), git, log: (m) => logs.push(m) });
+    assert.ok(logs.includes('would prune: skipped (worktree list unavailable — fatal: boom)'), logs.join('\n'));
+    assert.ok(!logs.some((l) => l.startsWith('would prune (')), logs.join('\n'));
+    assert.equal(
+      logs[logs.length - 1],
+      `git-maint: dry run — re-run with --apply to update ${D} and delete the listed branches.`,
+    );
   });
 });
 
@@ -5121,6 +6051,7 @@ describe('planNodeModulesRefresh / node-modules (shared install drift)', () => {
       }
     });
 
+    // Local adaptation (upstream model-repo#102).
     it('stamps even when the install created no node_modules (zero-dependency project)', () => {
       const main = makeMain();
       fs.rmdirSync(path.join(main, 'node_modules'));
@@ -5213,5 +6144,2275 @@ describe('usage', () => {
 
   it('WIP_STALE_MS is two hourly cycles', () => {
     assert.equal(WIP_STALE_MS, 2 * 60 * 60 * 1000);
+  });
+});
+
+describe('discover (#19)', () => {
+  const ORIGIN = 50;
+  const RUN = 'run-d';
+  const entry = (title, body = `evidence for ${title}`, extra = {}) => ({ title, body, ...extra });
+  const json = (v) => JSON.stringify(v);
+  const refuses = (fn, re) => assert.throws(fn, (e) => e instanceof SdlcError && re.test(e.message));
+  const rec = (body, extra = {}) => ({
+    body, createdAt: '2026-07-09T12:00:00Z', authorAssociation: 'OWNER', ...extra,
+  });
+
+  describe('parseDiscoveries', () => {
+    it('parses a valid array, trimming title and body', () => {
+      const out = parseDiscoveries(json([
+        { title: '  Stale cache  ', body: ' seen at a.mjs:3 ' },
+        { title: 'Dup thing', body: 'x', duplicate_of: 7 },
+      ]));
+      assert.deepEqual(out, [
+        { title: 'Stale cache', body: 'seen at a.mjs:3', duplicateOf: null },
+        { title: 'Dup thing', body: 'x', duplicateOf: 7 },
+      ]);
+    });
+
+    it('accepts an empty array', () => {
+      assert.deepEqual(parseDiscoveries('[]'), []);
+    });
+
+    it('refuses every malformed shape with the entry index', () => {
+      refuses(() => parseDiscoveries('not json'), /not JSON/);
+      refuses(() => parseDiscoveries('{}'), /not a JSON array/);
+      refuses(() => parseDiscoveries('["x"]'), /entry 0: not an object/);
+      refuses(() => parseDiscoveries('[null]'), /entry 0: not an object/);
+      refuses(() => parseDiscoveries('[[]]'), /entry 0: not an object/);
+      refuses(() => parseDiscoveries(json([entry('a', 'b', { labels: ['x'] })])), /entry 0: unknown key "labels"/);
+      refuses(() => parseDiscoveries(json([entry('ok'), { title: 1, body: 'b' }])), /entry 1: title/);
+      refuses(() => parseDiscoveries(json([entry('   ')])), /entry 0: title/);
+      refuses(() => parseDiscoveries(json([entry('x'.repeat(101))])), /entry 0: title/);
+      refuses(() => parseDiscoveries(json([entry('two\nlines')])), /entry 0: title/);
+      refuses(() => parseDiscoveries(json([entry('bidi \u202e')])), /entry 0: title/);
+      refuses(() => parseDiscoveries(json([{ title: 'a' }])), /entry 0: body/);
+      refuses(() => parseDiscoveries(json([entry('a', '  ')])), /entry 0: body/);
+      refuses(() => parseDiscoveries(json([entry('a', 'b'.repeat(2001))])), /entry 0: body/);
+      for (const bad of [0, -1, 1.5, '7', null, 2 ** 60]) {
+        refuses(() => parseDiscoveries(json([entry('a', 'b', { duplicate_of: bad })])), /entry 0: duplicate_of/);
+      }
+    });
+
+    it('accepts the limits exactly', () => {
+      const out = parseDiscoveries(json([entry('x'.repeat(100), 'b'.repeat(2000))]));
+      assert.equal(out.length, 1);
+    });
+  });
+
+  describe('discoveryKey', () => {
+    it('is 12 hex chars, stable across case and whitespace, and differs by origin', () => {
+      const k = discoveryKey(50, 'Stale  Cache');
+      assert.match(k, /^[0-9a-f]{12}$/);
+      assert.equal(discoveryKey(50, '  stale cache '), k);
+      assert.equal(discoveryKey('50', 'STALE\tCACHE'), k);
+      assert.notEqual(discoveryKey(51, 'stale cache'), k);
+      assert.notEqual(discoveryKey(50, 'stale caches'), k);
+    });
+  });
+
+  describe('parseDiscoveryRecords', () => {
+    it('reads trusted records, ignores untrusted ones, and counts writes per run-id', () => {
+      const k1 = 'aaaaaaaaaaaa';
+      const k2 = 'bbbbbbbbbbbb';
+      const k3 = 'cccccccccccc';
+      const k4 = 'dddddddddddd';
+      const { byKey, countByRun } = parseDiscoveryRecords([
+        rec('sdlc:claim run-d build'),
+        rec(`sdlc:discovery run-d\n\n- ${k1} filed #101`),
+        rec(`sdlc:discovery run-d\n\n- ${k2} noted #7\n- ${k3} overflow`),
+        rec(`sdlc:discovery run-x\n\n- ${k4} filed #102`, { authorAssociation: 'NONE' }),
+        rec(`not a record\n- ${k4} filed #103`),
+      ]);
+      assert.deepEqual(byKey.get(k1), { issue: 101, action: 'filed', runId: 'run-d' });
+      assert.deepEqual(byKey.get(k2), { issue: 7, action: 'noted', runId: 'run-d' });
+      assert.equal(byKey.has(k3), false, 'an overflow line is not a write');
+      assert.equal(byKey.has(k4), false, 'untrusted or non-record comments are ignored');
+      assert.equal(countByRun.get('run-d'), 2);
+      assert.equal(countByRun.has('run-x'), false);
+    });
+  });
+
+  describe('planDiscoveries', () => {
+    const open = [
+      { number: ORIGIN, title: 'origin stale cache', body: '', labels: [] },
+      { number: 7, title: 'stale cache bug', body: '', labels: [] },
+      { number: 8, title: 'other', body: '', labels: [] },
+    ];
+    const noRecords = { byKey: new Map(), countByRun: new Map() };
+    const plan = (entries, extra = {}) => planDiscoveries({
+      origin: ORIGIN, runId: RUN, entries, records: noRecords, openIssues: open, ...extra,
+    });
+    const parsed = (...titles) => titles.map((t) => ({ title: t, body: `body ${t}`, duplicateOf: null }));
+
+    it('files up to the cap and marks the rest overflow', () => {
+      assert.equal(DISCOVERY_CAP, 3);
+      const out = plan(parsed('a1', 'a2', 'a3', 'a4', 'a5'));
+      assert.deepEqual(out.map((p) => p.action), ['file', 'file', 'file', 'overflow', 'overflow']);
+      assert.equal(out[0].key, discoveryKey(ORIGIN, 'a1'));
+    });
+
+    it('counts this run-id\'s prior writes against the cap', () => {
+      const records = { byKey: new Map(), countByRun: new Map([[RUN, 1], ['run-other', 3]]) };
+      const out = plan(parsed('a1', 'a2', 'a3', 'a4'), { records });
+      assert.deepEqual(out.map((p) => p.action), ['file', 'file', 'overflow', 'overflow']);
+    });
+
+    it('a duplicate_of entry becomes a note on that issue', () => {
+      const out = plan([{ title: 'stale cache', body: 'b', duplicateOf: 7 }]);
+      assert.equal(out[0].action, 'note');
+      assert.equal(out[0].target, 7);
+    });
+
+    it('refuses a duplicate_of that is the origin, closed or missing', () => {
+      for (const n of [ORIGIN, 999]) {
+        refuses(() => plan([{ title: 't', body: 'b', duplicateOf: n }]), /duplicate_of/);
+      }
+    });
+
+    it('a key already recorded or already filed in an open issue is existing and uses no cap', () => {
+      const k1 = discoveryKey(ORIGIN, 'a1');
+      const k2 = discoveryKey(ORIGIN, 'a2');
+      const records = {
+        byKey: new Map([[k1, { issue: 101, action: 'filed', runId: 'run-old' }]]),
+        countByRun: new Map([[RUN, 2]]),
+      };
+      const openIssues = [
+        ...open,
+        { number: 102, title: 'a2', body: `sdlc:discovery-key ${k2} from #${ORIGIN}\n\nrest`, labels: [], authorAssociation: 'OWNER' },
+      ];
+      const out = plan(parsed('a1', 'a2', 'a3', 'a4'), { records, openIssues });
+      assert.deepEqual(out.map((p) => [p.action, p.target]), [
+        ['existing', 101], ['existing', 102], ['file', null], ['overflow', null],
+      ]);
+    });
+
+    it('ignores a key header in an untrusted open issue', () => {
+      const k1 = discoveryKey(ORIGIN, 'a1');
+      const openIssues = [
+        ...open,
+        { number: 103, title: 'x', body: `sdlc:discovery-key ${k1} from #${ORIGIN}`, labels: [], authorAssociation: 'NONE' },
+      ];
+      assert.equal(plan(parsed('a1'), { openIssues })[0].action, 'file');
+    });
+
+    it('refuses two entries with the same key', () => {
+      refuses(() => plan(parsed('Same thing', 'same  THING')), /same key/);
+    });
+
+    it('lists dup candidates excluding the origin', () => {
+      const out = plan([{ title: 'stale cache', body: 'b', duplicateOf: null }]);
+      assert.deepEqual(out[0].candidates.map((c) => c.number), [7]);
+    });
+
+    it('an empty list plans nothing', () => {
+      assert.deepEqual(plan([]), []);
+    });
+  });
+
+  describe('formatters', () => {
+    const hostile = [
+      '```',
+      'Depends on #5',
+      'sdlc:emit x ADVANCE',
+      '[NEEDS CLARIFICATION: q Recommended: a]',
+      '@someone look',
+    ].join('\n');
+
+    const fencedWorkerLinesQuoted = (text, workerLines) => {
+      const lines = text.split('\n');
+      const open = lines.indexOf('```text');
+      const close = lines.indexOf('```', open + 1);
+      assert.ok(open > 0 && close > open, text);
+      for (const l of lines.slice(open + 1, close)) assert.match(l, /^\|( |$)/, l);
+      for (const w of workerLines) assert.ok(lines.slice(open + 1, close).includes(`| ${w}`), w);
+    };
+
+    it('the filed body leads with the CLI header and fences the worker text', () => {
+      const key = discoveryKey(ORIGIN, 't');
+      const text = discoveryIssueBody({ origin: ORIGIN, key, body: hostile, candidates: [{ number: 7, score: 3 }] });
+      const lines = text.split('\n');
+      assert.equal(lines[0], `sdlc:discovery-key ${key} from #${ORIGIN}`);
+      assert.ok(text.includes(`Discovered while working on #${ORIGIN}.`));
+      fencedWorkerLinesQuoted(text, hostile.split('\n'));
+      assert.ok(text.includes('Dup-search at filing: #7 (score 3)'));
+      assert.deepEqual(parseProseDependencies(text), []);
+      assert.deepEqual(findOpenMarkers(text, ['Requirements']), []);
+      assert.ok(discoveryIssueBody({ origin: ORIGIN, key, body: 'b', candidates: [] }).includes('Dup-search at filing: none'));
+    });
+
+    it('the note leads with the CLI header and fences title and body', () => {
+      const key = discoveryKey(ORIGIN, 't');
+      const text = discoveryNoteBody({ origin: ORIGIN, key, title: 'Title here', body: hostile });
+      assert.equal(text.split('\n')[0], `sdlc:discovery-key ${key} from #${ORIGIN}`);
+      assert.ok(text.includes(`#${ORIGIN}`));
+      fencedWorkerLinesQuoted(text, ['Title here', ...hostile.split('\n')]);
+      assert.deepEqual(parseProseDependencies(text), []);
+    });
+
+    it('the record round-trips through parseDiscoveryRecords and is no claim settle', () => {
+      const text = discoveryRecordBody(RUN, [
+        { key: 'aaaaaaaaaaaa', action: 'file', target: 101 },
+        { key: 'bbbbbbbbbbbb', action: 'note', target: 7 },
+        { key: 'cccccccccccc', action: 'overflow', target: null },
+      ]);
+      assert.equal(text.split('\n')[0], `sdlc:discovery ${RUN}`);
+      const { byKey, countByRun } = parseDiscoveryRecords([rec(text)]);
+      assert.equal(byKey.get('aaaaaaaaaaaa').issue, 101);
+      assert.equal(byKey.get('bbbbbbbbbbbb').action, 'noted');
+      assert.equal(byKey.has('cccccccccccc'), false);
+      assert.equal(countByRun.get(RUN), 2);
+      // A record after a claim leaves the claim live.
+      const verdict = planClaimVerify([rec(`sdlc:claim ${RUN} build`), rec(text)], RUN);
+      assert.equal(verdict.won, true);
+      // A record that lists a filed issue says it was filed held (#94).
+      assert.ok(text.endsWith(`\n\n${DISCOVERY_HELD_NOTE}`));
+    });
+
+    it('the held note appears only when a filed issue is listed, and old records still parse (#94)', () => {
+      const noteOnly = discoveryRecordBody(RUN, [
+        { key: 'bbbbbbbbbbbb', action: 'note', target: 7 },
+        { key: 'cccccccccccc', action: 'overflow', target: null },
+      ]);
+      assert.ok(!noteOnly.includes(DISCOVERY_HELD_NOTE));
+      assert.equal(noteOnly, `sdlc:discovery ${RUN}\n\n- bbbbbbbbbbbb noted #7\n- cccccccccccc overflow`);
+      assert.match(DISCOVERY_HELD_NOTE, /^Filed /);
+      assert.ok(DISCOVERY_HELD_NOTE.includes(HOLD_LABEL));
+      const held = discoveryRecordBody(RUN, [{ key: 'aaaaaaaaaaaa', action: 'file', target: 101 }]);
+      const old = `sdlc:discovery ${RUN}\n\n- aaaaaaaaaaaa filed #101`;
+      assert.ok(held.startsWith(old));
+      const a = parseDiscoveryRecords([rec(held)]);
+      const b = parseDiscoveryRecords([rec(old)]);
+      assert.deepEqual([...a.byKey], [...b.byKey]);
+      assert.deepEqual([...a.countByRun], [...b.countByRun]);
+    });
+  });
+
+  describe('runSdlc discover', () => {
+    const LABELS_KEY = `issue view ${ORIGIN} --json labels --jq .labels[].name`;
+    const claim = rec(`sdlc:claim ${RUN} build`);
+    const openNodes = [
+      { number: ORIGIN, title: 'origin' },
+      { number: 7, title: 'stale cache bug' },
+    ];
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-discover-'));
+    let fileSeq = 0;
+    const entriesFile = (v) => {
+      fileSeq += 1;
+      const p = path.join(tmp, `d${fileSeq}.json`);
+      fs.writeFileSync(p, typeof v === 'string' ? v : json(v));
+      return p;
+    };
+    const makeGh = ({ comments = [claim], labels = 'stage:build\nsdlc:wip\n', nodes = openNodes } = {}) => {
+      let next = 100;
+      const inner = fakeExec({
+        [commentsKey(ORIGIN)]: json(comments),
+        [LABELS_KEY]: labels,
+        [graphqlKey('OPEN')]: graphqlPage(nodes),
+      });
+      const gh = (args) => {
+        if (args[0] === 'issue' && args[1] === 'create') {
+          inner.calls.push(args);
+          next += 1;
+          return `https://github.com/o/r/issues/${next}\n`;
+        }
+        return inner(args);
+      };
+      gh.calls = inner.calls;
+      return gh;
+    };
+    const writes = (calls) => calls.filter((c) => c[0] === 'issue' && ['create', 'comment', 'edit', 'close'].includes(c[1]));
+    const run = (args, gh) => {
+      const logs = [];
+      runSdlc(['discover', ...args], { gh, log: (m) => logs.push(m) });
+      return logs.join('\n');
+    };
+
+    it('a dry run makes no write call and prints the plan', () => {
+      const gh = makeGh();
+      const out = run([String(ORIGIN), RUN, entriesFile([entry('Stale cache', 'b')])], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /would file at stage:intake on sdlc:hold/);
+      assert.match(out, /#7/);
+    });
+
+    it('--apply files at stage:intake and sdlc:hold, notes duplicates, records on the origin, and never edits labels', () => {
+      const gh = makeGh();
+      const file = entriesFile([
+        entry('One'), entry('Two'), entry('Dup', 'b', { duplicate_of: 7 }), entry('Four'), entry('Five'),
+      ]);
+      const out = run([String(ORIGIN), RUN, file, '--apply'], gh);
+      const w = writes(gh.calls);
+      const creates = w.filter((c) => c[1] === 'create');
+      assert.equal(creates.length, 2);
+      for (const c of creates) {
+        const labelFlags = c.filter((a) => a === '--label' || a.startsWith('--label='));
+        assert.deepEqual(labelFlags, ['--label', '--label']);
+        const labelValues = c.flatMap((a, i) => (a === '--label' ? [c[i + 1]] : []));
+        assert.deepEqual(labelValues, ['stage:intake', HOLD_LABEL]);
+        assert.ok(!c.some((a) => /vouched|stage:(?!intake)/.test(a) && a !== c[c.indexOf('--body') + 1]));
+      }
+      assert.deepEqual(creates[0].slice(0, 4), ['issue', 'create', '--title', 'One']);
+      const notes = w.filter((c) => c[1] === 'comment' && c[2] === '7');
+      assert.equal(notes.length, 1);
+      // The note on a duplicate is unchanged: one comment, the note body, no label (#94).
+      assert.equal(notes[0].length, 5);
+      assert.equal(notes[0][3], '--body');
+      assert.equal(notes[0][4], discoveryNoteBody({ origin: ORIGIN, key: discoveryKey(ORIGIN, 'Dup'), title: 'Dup', body: 'b' }));
+      assert.ok(!notes[0].some((a) => a.startsWith('--label')));
+      const records = w.filter((c) => c[1] === 'comment' && c[2] === String(ORIGIN));
+      assert.equal(records.length, 3, 'one record per write');
+      assert.ok(records[2][4].includes('overflow'), 'last record lists overflow');
+      assert.ok(!w.some((c) => c[1] === 'edit' || c[1] === 'close'));
+      assert.ok(records[0][4].endsWith(DISCOVERY_HELD_NOTE), 'a record listing a filed issue says it was filed held');
+      assert.match(out, /filed #101 on sdlc:hold/);
+      assert.match(out, /noted on #7/);
+      assert.match(out, /over cap, not filed/);
+    });
+
+    it('a re-run after an apply writes nothing new', () => {
+      const first = makeGh();
+      const file = entriesFile([entry('One')]);
+      run([String(ORIGIN), RUN, file, '--apply'], first);
+      const record = writes(first.calls).find((c) => c[1] === 'comment')[4];
+      const again = makeGh({ comments: [claim, rec(record)] });
+      const out = run([String(ORIGIN), RUN, file, '--apply'], again);
+      assert.deepEqual(writes(again.calls), []);
+      assert.match(out, /existing #101/);
+    });
+
+    it('refuses with zero writes: lost ownership, wrong stage, malformed file, bad issue', () => {
+      const cases = [
+        [makeGh({ comments: [rec('sdlc:claim run-other build')] }), entriesFile([entry('a')]), /discover refused/],
+        [makeGh({ comments: [] }), entriesFile([entry('a')]), /discover refused/],
+        [makeGh({ labels: 'stage:design\nsdlc:wip\n' }), entriesFile([entry('a')]), /stage:design/],
+        [makeGh(), entriesFile('{"title":"x"}'), /not a JSON array/],
+        [makeGh(), entriesFile([entry('a', 'b', { duplicate_of: 999 })]), /duplicate_of/],
+        [makeGh(), path.join(tmp, 'missing.json'), /could not read/],
+      ];
+      for (const [gh, file, re] of cases) {
+        assert.throws(() => run([String(ORIGIN), RUN, file, '--apply'], gh), (e) => e instanceof SdlcError && re.test(e.message));
+        assert.deepEqual(writes(gh.calls), []);
+      }
+      assert.throws(() => run(['x', RUN, 'f'], makeGh()), SdlcError);
+      assert.throws(() => run([String(ORIGIN), RUN], makeGh()), SdlcError);
+      assert.throws(() => run([String(ORIGIN), RUN, 'f', '--bogus'], makeGh()), SdlcError);
+    });
+
+    it('an empty array writes nothing', () => {
+      const gh = makeGh();
+      const out = run([String(ORIGIN), RUN, entriesFile([]), '--apply'], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /nothing to file/);
+    });
+
+    it('stages outside build, verify and audit are refused', () => {
+      assert.deepEqual([...DISCOVERY_STAGES], ['build', 'verify', 'audit']);
+    });
+
+    it('a filed discovery is ineligible under hold until the hold is removed (#94)', () => {
+      const filed = { number: 101, createdAt: '2026-07-09T12:00:00Z', labels: ['stage:intake', HOLD_LABEL], authorAssociation: 'OWNER' };
+      const held = computeLanes([filed]).lanes.intake;
+      assert.deepEqual(held.eligible, []);
+      assert.equal(held.ineligible.hold, 1);
+      assert.equal(laneIneligibilityBreakdown(held), '(hold 1)');
+      const released = computeLanes([{ ...filed, labels: ['stage:intake'] }]).lanes.intake;
+      assert.deepEqual(released.eligible, [101]);
+    });
+
+    it('is listed in --help', () => {
+      const logs = [];
+      runSdlc(['--help'], { log: (m) => logs.push(m) });
+      assert.match(logs.join('\n'), /sdlc discover/);
+    });
+  });
+});
+
+describe('progress-stall detection (#26)', () => {
+  const SHA_A = 'a'.repeat(40);
+  const SHA_B = 'b'.repeat(40);
+  let minute = 0;
+  /** A trusted outcome record as `sdlc emit` writes it: marker, attribute lines, blank, body. */
+  const rec = (runId, outcome, { to = null, head, cls, body = '', assoc = 'OWNER' } = {}) => {
+    const marker = `sdlc:emit ${runId} ${outcome}${to ? ` → stage:${to}` : ''}`;
+    const attrs = [];
+    if (head !== undefined) attrs.push(`sdlc:head ${head}`);
+    if (cls !== undefined) attrs.push(`sdlc:class ${cls}`);
+    const top = [marker, ...attrs].join('\n');
+    minute += 1;
+    return {
+      body: body ? `${top}\n\n${body}` : top,
+      createdAt: new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString(),
+      authorAssociation: assoc,
+    };
+  };
+  const cont = (runId, head) => rec(runId, 'CONTINUE', { head });
+  const bounce = (runId, to, cls) => rec(runId, 'BOUNCE', { to, cls });
+  const adv = (runId, to) => rec(runId, 'ADVANCE', { to });
+  const signals = (comments) => detectProgressStalls(comments).map((s) => s.signal);
+
+  describe('constants and slugs', () => {
+    it('thresholds are named constants with the planned defaults', () => {
+      assert.equal(NO_PROGRESS_CONTINUE_LIMIT, 2);
+      assert.equal(REPEATED_CLASS_LIMIT, 3);
+      assert.equal(PING_PONG_CYCLES, 3);
+      assert.ok(FAILURE_CLASS_PATTERN instanceof RegExp);
+    });
+
+    it('isValidFailureClass accepts kebab-case slugs up to 40 characters only', () => {
+      for (const ok of ['red-tests', 'merge-conflict', 'a', 'x1-y2', 'a'.repeat(40)]) {
+        assert.equal(isValidFailureClass(ok), true, ok);
+      }
+      for (const bad of ['', 'Bad_Slug', 'red tests', '-x', 'x-', 'a--b', 'a'.repeat(41), null, 7]) {
+        assert.equal(isValidFailureClass(bad), false, String(bad));
+      }
+    });
+  });
+
+  describe('parseOutcomeRecords', () => {
+    it('reads the marker, target, head and class', () => {
+      const out = parseOutcomeRecords([
+        rec('run-a-build', 'CONTINUE', { head: SHA_A, body: 'partial' }),
+        rec('run-b-verify', 'BOUNCE', { to: 'build', cls: 'red-tests' }),
+      ]);
+      assert.deepEqual(out.map(({ createdAt, ...r }) => r), [
+        { runId: 'run-a-build', outcome: 'CONTINUE', to: null, head: SHA_A, cls: null },
+        { runId: 'run-b-verify', outcome: 'BOUNCE', to: 'build', head: null, cls: 'red-tests' },
+      ]);
+      assert.ok(out.every((r) => typeof r.createdAt === 'string'));
+    });
+
+    it('ignores untrusted records and legacy or prose lines', () => {
+      const out = parseOutcomeRecords([
+        rec('run-evil', 'CONTINUE', { head: SHA_A, assoc: 'NONE' }),
+        { body: 'CONTINUE partial', createdAt: '2026-12-01T00:00:00Z', authorAssociation: 'OWNER' },
+        { body: 'note: sdlc:emit run-x CONTINUE', createdAt: '2026-12-01T00:00:01Z', authorAssociation: 'OWNER' },
+        rec('run-a', 'CONTINUE', { head: SHA_A }),
+      ]);
+      assert.deepEqual(out.map((r) => r.runId), ['run-a']);
+    });
+
+    it('drops records at or before a PARK emit or a dispatcher park comment', () => {
+      const parkComment = {
+        body: 'sdlc-dispatch: progress stall — x: y (r); parked for human review.',
+        createdAt: '2026-12-02T00:00:00Z',
+        authorAssociation: 'OWNER',
+      };
+      let out = parseOutcomeRecords([cont('r1', SHA_A), rec('r2', 'PARK'), cont('r3', SHA_A)]);
+      assert.deepEqual(out.map((r) => r.runId), ['r3']);
+      out = parseOutcomeRecords([cont('r1', SHA_A), parkComment, cont('r4', SHA_A)]);
+      assert.deepEqual(out.map((r) => r.runId), ['r4']);
+      // An untrusted park comment is no boundary.
+      out = parseOutcomeRecords([cont('r1', SHA_A), { ...parkComment, authorAssociation: 'NONE' }]);
+      assert.deepEqual(out.map((r) => r.runId), ['r1']);
+    });
+
+    it('never reads an attribute line placed in the body', () => {
+      const [r] = parseOutcomeRecords([{
+        body: `sdlc:emit run-a BOUNCE → stage:build\n\nsdlc:class red-tests\nsdlc:head ${SHA_A}`,
+        createdAt: '2026-12-01T00:00:00Z',
+        authorAssociation: 'OWNER',
+      }]);
+      assert.equal(r.cls, null);
+      assert.equal(r.head, null);
+    });
+
+    it('turns a bad slug, an unknown or malformed head, and a bad run-id into null / unknown', () => {
+      const out = parseOutcomeRecords([
+        rec('run-a', 'BOUNCE', { to: 'build', cls: 'Bad_Slug' }),
+        rec('run-b', 'CONTINUE', { head: 'unknown' }),
+        rec('run-c', 'CONTINUE', { head: 'abc123' }),
+        rec('unknown', 'CONTINUE', { head: SHA_A }),
+      ]);
+      assert.deepEqual(out.map((r) => [r.runId, r.cls, r.head]), [
+        ['run-a', null, null], ['run-b', null, null], ['run-c', null, null], ['unknown', null, SHA_A],
+      ]);
+    });
+
+    it('returns [] for missing input', () => {
+      assert.deepEqual(parseOutcomeRecords(null), []);
+    });
+  });
+
+  describe('detectProgressStalls', () => {
+    it('three CONTINUEs on one head trip no-progress-continue; two do not', () => {
+      const three = [cont('r1-build', SHA_A), cont('r2-build', SHA_A), cont('r3-build', SHA_A)];
+      const stalls = detectProgressStalls(three);
+      assert.deepEqual(stalls, [{
+        signal: 'no-progress-continue',
+        detail: `3 CONTINUE at head ${SHA_A.slice(0, 7)}`,
+        runIds: ['r1-build', 'r2-build', 'r3-build'],
+      }]);
+      assert.deepEqual(detectProgressStalls(three.slice(1)), []);
+    });
+
+    it('a changed head resets the run; an unknown head never trips', () => {
+      assert.deepEqual(signals([cont('r1', SHA_A), cont('r2', SHA_B), cont('r3', SHA_B)]), []);
+      assert.deepEqual(signals([cont('r1', 'unknown'), cont('r2', 'unknown'), cont('r3', 'unknown')]), []);
+      assert.deepEqual(signals([cont('r1', SHA_A), cont('r2'), cont('r3', SHA_A)]), []);
+      assert.deepEqual(
+        signals([cont('r1', SHA_A), cont('r2', SHA_A), adv('r3', 'verify'), cont('r4', SHA_A)]),
+        [],
+      );
+    });
+
+    it('three classed records with one class trip repeated-class; unclassed records are transparent', () => {
+      const comments = [
+        bounce('r1-verify', 'build', 'red-tests'), adv('r2-build', 'verify'),
+        bounce('r3-audit', 'build', 'red-tests'), adv('r4-build', 'verify'),
+        rec('r5-build', 'CONTINUE', { cls: 'red-tests' }),
+      ];
+      assert.deepEqual(detectProgressStalls(comments), [{
+        signal: 'repeated-class',
+        detail: 'class red-tests x3',
+        runIds: ['r1-verify', 'r3-audit', 'r5-build'],
+      }]);
+      assert.deepEqual(signals(comments.slice(0, 4)), []);
+    });
+
+    it('a different class in between resets the streak', () => {
+      assert.deepEqual(signals([
+        bounce('r1', 'build', 'red-tests'), bounce('r2', 'build', 'red-tests'),
+        bounce('r3', 'build', 'merge-conflict'), bounce('r4', 'build', 'red-tests'),
+      ]), []);
+    });
+
+    it('a two-stage alternation trips ping-pong at 6 targets, not at 5', () => {
+      const six = [
+        adv('r1-build', 'verify'), bounce('r2-verify', 'build', 'a'),
+        adv('r3-build', 'verify'), bounce('r4-verify', 'build', 'b'),
+        adv('r5-build', 'verify'), bounce('r6-verify', 'build', 'c'),
+      ];
+      assert.deepEqual(detectProgressStalls(six), [{
+        signal: 'ping-pong',
+        detail: 'verify/build x3 cycles',
+        runIds: ['r1-build', 'r2-verify', 'r3-build', 'r4-verify', 'r5-build', 'r6-verify'],
+      }]);
+      assert.deepEqual(signals(six.slice(1)), []);
+    });
+
+    it('a three-stage loop does not trip ping-pong', () => {
+      assert.deepEqual(signals([
+        adv('r1', 'verify'), adv('r2', 'audit'), bounce('r3', 'build'),
+        adv('r4', 'verify'), adv('r5', 'audit'), bounce('r6', 'build'),
+        adv('r7', 'verify'), adv('r8', 'audit'), bounce('r9', 'build'),
+      ]), []);
+    });
+
+    it('a healthy history trips nothing', () => {
+      assert.deepEqual(detectProgressStalls([
+        adv('r1-intake', 'design'), adv('r2-design', 'queued'),
+        cont('r3-build', SHA_A), cont('r4-build', SHA_B), adv('r5-build', 'verify'),
+        bounce('r6-verify', 'build', 'red-tests'), adv('r7-build', 'verify'),
+        adv('r8-verify', 'audit'), adv('r9-audit', 'ship'),
+      ]), []);
+    });
+
+    it('non-array input is unavailable (null), never a trip', () => {
+      for (const bad of [null, undefined, 'x', {}]) assert.equal(detectProgressStalls(bad), null);
+    });
+
+    it('a tripped history followed by a progress-park comment trips nothing (round trip)', () => {
+      const tripped = [cont('r1', SHA_A), cont('r2', SHA_A), cont('r3', SHA_A)];
+      const stalls = detectProgressStalls(tripped);
+      assert.equal(stalls.length, 1);
+      // The comment dispatch.md Step 4 posts on a tripped signal.
+      const evidence = stalls.map((s) => `${s.signal}: ${s.detail} (${s.runIds.join(', ')})`).join('; ');
+      const park = {
+        body: `sdlc-dispatch: progress stall — ${evidence}; parked for human review.`,
+        createdAt: '2026-12-03T00:00:00Z',
+        authorAssociation: 'OWNER',
+      };
+      assert.deepEqual(detectProgressStalls([...tripped, park]), []);
+      assert.deepEqual(detectProgressStalls([...tripped, park, cont('r4', SHA_A)]), []);
+    });
+
+    it('limits can be overridden', () => {
+      const two = [cont('r1', SHA_A), cont('r2', SHA_A)];
+      assert.deepEqual(signals(two), []);
+      assert.deepEqual(
+        detectProgressStalls(two, { noProgress: 1 }).map((s) => s.signal),
+        ['no-progress-continue'],
+      );
+    });
+  });
+
+  describe('formatProgressLine', () => {
+    it('prints none, unavailable, or the stalls joined with "; "', () => {
+      assert.equal(formatProgressLine([]), 'none');
+      assert.equal(formatProgressLine(null), 'unavailable');
+      assert.equal(formatProgressLine([
+        { signal: 'ping-pong', detail: 'verify/build x3 cycles', runIds: ['r1', 'r2'] },
+        { signal: 'repeated-class', detail: 'class red-tests x3', runIds: ['r3'] },
+      ]), 'ping-pong — verify/build x3 cycles (r1, r2); repeated-class — class red-tests x3 (r3)');
+    });
+  });
+
+  describe('runSdlc emit --class / sdlc:head', () => {
+    const N = '609';
+    const COMMENTS = commentsKey(609);
+    const LABELS = 'issue view 609 --json labels --jq .labels[].name';
+    const BRANCHES = 'api repos/{owner}/{repo}/branches --paginate --jq .[] | [.name, .commit.sha] | @tsv';
+    const claim = JSON.stringify(trusted([
+      { body: 'sdlc:claim run-a build', createdAt: '2026-12-01T00:00:00Z' },
+    ]));
+    const base = { [COMMENTS]: claim, [LABELS]: 'stage:build\nsdlc:wip\n' };
+    const writes = (calls) => calls.filter((c) => c[0] === 'issue' && (c[1] === 'comment' || c[1] === 'edit'));
+    const posted = (gh) => gh.calls.find((c) => c[1] === 'comment')[4];
+
+    it('CONTINUE with one matching branch writes sdlc:head <sha> on line 2, a blank, then the body', () => {
+      const gh = fakeExec({
+        ...base,
+        [BRANCHES]: `dev\t${SHA_B}\nfeat/609-thing\t${SHA_A}\ndocs/609-design\t${SHA_B}\nfeat/6090-x\t${SHA_B}\n`,
+      });
+      runSdlc(['emit', N, 'run-a', 'CONTINUE', '--body', 'partial'], { gh, log: () => {} });
+      assert.equal(posted(gh), `sdlc:emit run-a CONTINUE\nsdlc:head ${SHA_A}\n\npartial`);
+      assert.deepEqual(writes(gh.calls).map((c) => c[1]), ['comment', 'edit']);
+    });
+
+    it('no branch, two branches or a throwing branch read writes sdlc:head unknown and still emits', () => {
+      const cases = [
+        fakeExec({ ...base, [BRANCHES]: `dev\t${SHA_B}\n` }),
+        fakeExec({ ...base, [BRANCHES]: `feat/609-a\t${SHA_A}\nfix/609-b\t${SHA_B}\n` }),
+        failingOn({ ...base }, BRANCHES),
+      ];
+      for (const gh of cases) {
+        runSdlc(['emit', N, 'run-a', 'CONTINUE'], { gh, log: () => {} });
+        assert.equal(posted(gh), 'sdlc:emit run-a CONTINUE\nsdlc:head unknown');
+        assert.deepEqual(writes(gh.calls).map((c) => c[1]), ['comment', 'edit']);
+      }
+    });
+
+    it('--class on a BOUNCE writes sdlc:class under the marker', () => {
+      const gh = fakeExec({ ...base, [LABELS]: 'stage:verify\nsdlc:wip\n' });
+      runSdlc(['emit', N, 'run-a', 'BOUNCE', '--to', 'build', '--class', 'red-tests', '--body', 'red'], {
+        gh, log: () => {},
+      });
+      assert.equal(posted(gh), 'sdlc:emit run-a BOUNCE → stage:build\nsdlc:class red-tests\n\nred');
+      assert.ok(!gh.calls.some((c) => c.join(' ') === BRANCHES), 'a BOUNCE reads no branch');
+    });
+
+    it('--class on ADVANCE, a bad slug, or a missing value is refused with no reads or writes', () => {
+      for (const extra of [
+        ['ADVANCE', '--to', 'verify', '--class', 'red-tests'],
+        ['BOUNCE', '--to', 'design', '--class', 'Bad_Slug'],
+        ['CONTINUE', '--class'],
+      ]) {
+        const gh = fakeExec(base);
+        throwsSdlc(() => runSdlc(['emit', N, 'run-a', ...extra], { gh, log: () => {} }), /--class/);
+        assert.deepEqual(gh.calls, [], extra.join(' '));
+      }
+    });
+
+    it('ADVANCE, PARK and CLOSE without --class post exactly the old comment shape', () => {
+      for (const [outcome, extra, labels] of [
+        ['ADVANCE', ['--to', 'verify'], 'stage:build\nsdlc:wip\n'],
+        ['PARK', [], 'stage:build\nsdlc:wip\n'],
+        ['CLOSE', [], 'stage:intake\nsdlc:wip\n'],
+      ]) {
+        const gh = fakeExec({ ...base, [LABELS]: labels });
+        runSdlc(['emit', N, 'run-a', outcome, ...extra, '--body', 'b'], { gh, log: () => {} });
+        const marker = `sdlc:emit run-a ${outcome}${extra.length ? ' → stage:verify' : ''}`;
+        assert.equal(posted(gh), `${marker}\n\nb`);
+        assert.ok(!gh.calls.some((c) => c.join(' ') === BRANCHES));
+      }
+    });
+
+    it('usage lists --class on emit and --progress on heal', () => {
+      const logs = [];
+      runSdlc(['--help'], { log: (m) => logs.push(m) });
+      assert.match(logs.join('\n'), /sdlc emit .*--class <slug>/);
+      assert.match(logs.join('\n'), /sdlc heal .*\[--progress\]/);
+    });
+  });
+
+  describe('runSdlc heal --progress', () => {
+    const LABELS = 'issue view 7 --json labels --jq .labels[].name';
+    const stalled = [cont('r1-build', SHA_A), cont('r2-build', SHA_A), cont('r3-build', SHA_A)];
+    const pingPong = [
+      adv('p1-build', 'verify'), bounce('p2-verify', 'build', 'a'),
+      adv('p3-build', 'verify'), bounce('p4-verify', 'build', 'b'),
+      adv('p5-build', 'verify'), bounce('p6-verify', 'build', 'c'),
+    ];
+
+    it('the issue form prints one stall line per tripped signal after the lock line', () => {
+      const gh = fakeExec({ [LABELS]: 'stage:build\n', [commentsKey(7)]: JSON.stringify(stalled) });
+      const logs = [];
+      runSdlc(['heal', '7', '--progress'], { gh, log: (m) => logs.push(m) });
+      assert.deepEqual(logs, [
+        'heal: #7 OK — lock cleared; now stage:build.',
+        `heal: #7 progress-stall no-progress-continue — 3 CONTINUE at head ${SHA_A.slice(0, 7)} (r1-build, r2-build, r3-build)`,
+      ]);
+      const gh2 = fakeExec({ [LABELS]: 'stage:build\n', [commentsKey(7)]: JSON.stringify(pingPong) });
+      const logs2 = [];
+      runSdlc(['heal', 'build', '7', '--progress'], { gh: gh2, log: (m) => logs2.push(m) });
+      assert.equal(logs2[1], 'heal: #7 (build) progress-stall ping-pong — verify/build x3 cycles '
+        + '(p1-build, p2-verify, p3-build, p4-verify, p5-build, p6-verify)');
+    });
+
+    it('a clean history prints progress OK; a failing read prints progress unavailable', () => {
+      let logs = [];
+      runSdlc(['heal', '7', '--progress'], {
+        gh: fakeExec({ [LABELS]: 'stage:build\n', [commentsKey(7)]: '[]' }), log: (m) => logs.push(m),
+      });
+      assert.equal(logs[1], 'heal: #7 progress OK');
+      for (const gh of [
+        failingOn({ [LABELS]: 'stage:build\n' }, commentsKey(7)),
+        fakeExec({ [LABELS]: 'stage:build\n', [commentsKey(7)]: 'not json' }),
+      ]) {
+        logs = [];
+        runSdlc(['heal', '7', '--progress'], { gh, log: (m) => logs.push(m) });
+        assert.equal(logs[1], 'heal: #7 progress unavailable');
+      }
+    });
+
+    it('the lane-only form with --progress refuses', () => {
+      throwsSdlc(() => runSdlc(['heal', 'build', '--progress'], { gh: fakeExec({}), log: () => {} }),
+        /heal --progress needs an issue/);
+    });
+
+    it('without --progress, heal reads no comments for an unlocked issue', () => {
+      const gh = fakeExec({ [LABELS]: 'stage:build\n', [commentsKey(7)]: JSON.stringify(stalled) });
+      const logs = [];
+      runSdlc(['heal', '7'], { gh, log: (m) => logs.push(m) });
+      assert.deepEqual(logs, ['heal: #7 OK — lock cleared; now stage:build.']);
+      assert.equal(gh.calls.length, 1);
+    });
+  });
+
+  describe('runSdlc context progress line', () => {
+    const responses = (comments) => {
+      const r = {
+        'issue view 7 --json number,title,state,labels':
+          JSON.stringify({ number: 7, title: 'T', state: 'OPEN', labels: [{ name: 'stage:build' }] }),
+        'pr list --head feat/7 --json number,title,state': '[]',
+      };
+      if (comments !== undefined) r[commentsKey(7)] = comments;
+      return r;
+    };
+    const git = fakeExec({ 'rev-parse --abbrev-ref HEAD': 'feat/7\n', 'status --short': '' });
+    const run = (gh) => {
+      const logs = [];
+      runSdlc(['context', '7'], { gh, git, log: (m) => logs.push(m) });
+      return logs;
+    };
+
+    it('prints progress: none beside bounces: from the same single comments read', () => {
+      const gh = fakeExec(responses('[]'));
+      const logs = run(gh);
+      assert.ok(logs.includes('progress: none'), logs.join('\n'));
+      assert.equal(logs.indexOf('progress: none'), logs.indexOf('bounces: none') + 1);
+      assert.equal(gh.calls.filter((c) => c.join(' ') === commentsKey(7)).length, 1);
+    });
+
+    it('prints a stall line', () => {
+      const logs = run(fakeExec(responses(JSON.stringify(
+        [cont('r1', SHA_A), cont('r2', SHA_A), cont('r3', SHA_A)],
+      ))));
+      assert.ok(logs.includes(
+        `progress: no-progress-continue — 3 CONTINUE at head ${SHA_A.slice(0, 7)} (r1, r2, r3)`,
+      ), logs.join('\n'));
+    });
+
+    it('prints progress: unavailable when the comments read throws', () => {
+      const logs = run(failingOn(responses('[]'), commentsKey(7)));
+      assert.ok(logs.includes('bounces: unavailable'));
+      assert.ok(logs.includes('progress: unavailable'), logs.join('\n'));
+    });
+  });
+});
+
+describe('post-pass checks and held findings (#89)', () => {
+  const SHA1 = 'a'.repeat(40);
+  const SHA2 = 'b'.repeat(40);
+  const SHA3 = 'c'.repeat(40);
+  const RUN = 'dispatch-20261206-0000-b622-build';
+  const at = (min) => new Date(Date.UTC(2026, 11, 6, 0, min)).toISOString();
+  const claimC = (run, min, lane = 'build') => ({ body: `sdlc:claim ${run} ${lane}`, createdAt: at(min) });
+  const emitC = (run, min, rest = 'ADVANCE → stage:verify', attrs = []) => ({
+    body: [`sdlc:emit ${run} ${rest}`, ...attrs, '', 'body'].join('\n'), createdAt: at(min),
+  });
+
+  describe('diffStatusLines', () => {
+    it('equal sets give no change, order-insensitive', () => {
+      assert.deepEqual(diffStatusLines(' M a\n?? b\n', '?? b\r\n M a\n'), { added: [], removed: [] });
+    });
+    it('reports added and removed lines', () => {
+      assert.deepEqual(diffStatusLines(' M a\n', ' M a\n?? new\n'), { added: ['?? new'], removed: [] });
+      assert.deepEqual(diffStatusLines(' M a\n?? x\n', ''), { added: [], removed: [' M a', '?? x'] });
+    });
+  });
+
+  describe('checkClaimBeforeOutcome / findRunOutcome', () => {
+    it('passes with a trusted claim then the emit', () => {
+      const c = trusted([claimC(RUN, 0), emitC(RUN, 5)]);
+      assert.equal(checkClaimBeforeOutcome(c, RUN).result, 'pass');
+      assert.deepEqual(findRunOutcome(c, RUN), { outcome: 'ADVANCE', to: 'verify', createdAt: at(5), index: 1 });
+    });
+    it('fails with no claim, a claim after the emit, or a same-second claim', () => {
+      assert.equal(checkClaimBeforeOutcome(trusted([emitC(RUN, 5)]), RUN).result, 'fail');
+      assert.equal(checkClaimBeforeOutcome(trusted([emitC(RUN, 5), claimC(RUN, 6)]), RUN).result, 'fail');
+      assert.equal(checkClaimBeforeOutcome(trusted([claimC(RUN, 5), emitC(RUN, 5)]), RUN).result, 'fail');
+    });
+    it('fails when the only claim is untrusted, superseded or before a settle marker', () => {
+      const untrusted = [{ ...claimC(RUN, 0), authorAssociation: 'NONE' }, ...trusted([emitC(RUN, 5)])];
+      assert.equal(checkClaimBeforeOutcome(untrusted, RUN).result, 'fail');
+      const sup = trusted([{ body: `sdlc:claim ${RUN} build (superseded)`, createdAt: at(0) }, emitC(RUN, 5)]);
+      assert.equal(checkClaimBeforeOutcome(sup, RUN).result, 'fail');
+      const settled = trusted([claimC(RUN, 0), emitC('other-run', 2), emitC(RUN, 5)]);
+      assert.equal(checkClaimBeforeOutcome(settled, RUN).result, 'fail');
+      assert.match(checkClaimBeforeOutcome(settled, RUN).detail, /no trusted claim by/);
+    });
+    it('skips with no outcome record by the run-id', () => {
+      assert.equal(checkClaimBeforeOutcome(trusted([claimC(RUN, 0)]), RUN).result, 'skip');
+      assert.equal(findRunOutcome(trusted([emitC('other', 1)]), RUN), null);
+    });
+    it("reads ship's terminal ADVANCE as to null", () => {
+      assert.deepEqual(
+        findRunOutcome(trusted([claimC(RUN, 0), emitC(RUN, 1, 'ADVANCE')]), RUN),
+        { outcome: 'ADVANCE', to: null, createdAt: at(1), index: 1 },
+      );
+    });
+  });
+
+  describe('matchRemoteHead', () => {
+    const ls = `${SHA2}\trefs/heads/dev\n${SHA1}\trefs/heads/feat/83-x\n${SHA3}\trefs/heads/feat/830-x\n`;
+    it('passes on a full SHA and a 7-char prefix', () => {
+      assert.equal(matchRemoteHead(ls, 83, SHA1).result, 'pass');
+      assert.equal(matchRemoteHead(ls, 83, SHA1.slice(0, 7)).result, 'pass');
+    });
+    it('fails on a mismatch with a branch present, naming it', () => {
+      const r = matchRemoteHead(ls, 83, SHA3);
+      assert.equal(r.result, 'fail');
+      assert.equal(r.detail, 'reported head ccccccc is not the remote head of feat/83-x');
+    });
+    it('is unavailable with no issue branch; feat/830-x is not #83', () => {
+      assert.equal(matchRemoteHead(`${SHA3}\trefs/heads/feat/830-x\n`, 83, SHA3).result, 'unavailable');
+    });
+    it('fails on two conforming branches even when the head matches one of them (#100)', () => {
+      const two = `${SHA1}\trefs/heads/feat/83-a\n${SHA2}\trefs/heads/fix/83-b\n`;
+      assert.deepEqual(matchRemoteHead(two, 83, SHA1), { result: 'fail', detail: '2 issue branches on origin' });
+    });
+    it('excludes the design branch: its head fails naming only the issue branch; alone it is unavailable (#100)', () => {
+      const withDesign = `${SHA3}\trefs/heads/docs/83-design\n${SHA1}\trefs/heads/feat/83-x\n`;
+      assert.deepEqual(matchRemoteHead(withDesign, 83, SHA3), {
+        result: 'fail', detail: 'reported head ccccccc is not the remote head of feat/83-x',
+      });
+      assert.equal(matchRemoteHead(withDesign, 83, SHA1).result, 'pass');
+      assert.deepEqual(matchRemoteHead(`${SHA3}\trefs/heads/docs/83-design\n`, 83, SHA3),
+        { result: 'unavailable', detail: 'no issue branch on origin' });
+    });
+    it('adopted off-pattern branch: alone unavailable; beside its recut, the recut is read (#100)', () => {
+      const adopted = `${SHA2}\trefs/heads/feature/legacy-export\n`;
+      assert.equal(matchRemoteHead(adopted, 83, SHA2).result, 'unavailable');
+      const recut = `${adopted}${SHA2}\trefs/heads/feat/83-x\n`;
+      assert.deepEqual(matchRemoteHead(recut, 83, SHA2), { result: 'pass', detail: 'remote head of feat/83-x' });
+    });
+  });
+
+  describe('soleIssueBranch (#100)', () => {
+    const ref = (sha, name) => `${sha}\trefs/heads/${name}\n`;
+    it('zero gives count 0, one gives the branch, two conforming give count 2', () => {
+      assert.deepEqual(soleIssueBranch(ref(SHA2, 'dev'), 83), { count: 0 });
+      assert.deepEqual(soleIssueBranch(ref(SHA1, 'feat/83-x'), 83), { branch: 'feat/83-x', sha: SHA1 });
+      assert.deepEqual(soleIssueBranch(ref(SHA1, 'feat/83-a') + ref(SHA2, 'fix/83-b'), 83), { count: 2 });
+    });
+    it('excludes docs/<N>-design', () => {
+      assert.deepEqual(soleIssueBranch(ref(SHA3, 'docs/83-design'), 83), { count: 0 });
+      assert.deepEqual(soleIssueBranch(ref(SHA3, 'docs/83-design') + ref(SHA1, 'feat/83-x'), 83),
+        { branch: 'feat/83-x', sha: SHA1 });
+    });
+    it('feat/830-x is not #83; a test/<N>-host branch is accepted as the sole branch', () => {
+      assert.deepEqual(soleIssueBranch(ref(SHA1, 'feat/830-x'), 83), { count: 0 });
+      assert.deepEqual(soleIssueBranch(ref(SHA1, 'test/83-host'), 83), { branch: 'test/83-host', sha: SHA1 });
+    });
+    it('adopted off-pattern branch: alone count 0; beside its recut, the recut', () => {
+      assert.deepEqual(soleIssueBranch(ref(SHA2, 'feature/legacy-export'), 83), { count: 0 });
+      assert.deepEqual(soleIssueBranch(ref(SHA2, 'feature/legacy-export') + ref(SHA2, 'feat/83-x'), 83),
+        { branch: 'feat/83-x', sha: SHA2 });
+    });
+    it('empty or missing input gives count 0', () => {
+      assert.deepEqual(soleIssueBranch('', 83), { count: 0 });
+      assert.deepEqual(soleIssueBranch(undefined, 83), { count: 0 });
+    });
+  });
+
+  describe('checkIntakeHeadings', () => {
+    it('passes with both headings at column 0', () => {
+      assert.deepEqual(checkIntakeHeadings('text\n## Requirements\nr\n## Acceptance criteria  \n- [ ] a\n'),
+        { result: 'pass', missing: [] });
+    });
+    it('fails with one missing, indented, only inside a fence, or setext', () => {
+      assert.deepEqual(checkIntakeHeadings('## Requirements\n').missing, ['## Acceptance criteria']);
+      assert.equal(checkIntakeHeadings(' ## Requirements\n## Acceptance criteria\n').result, 'fail');
+      assert.equal(checkIntakeHeadings('```\n## Requirements\n```\n## Acceptance criteria\n').result, 'fail');
+      assert.equal(checkIntakeHeadings('Requirements\n---\n## Acceptance criteria\n').result, 'fail');
+    });
+  });
+
+  describe('matchDocPath / classifyShipCommits', () => {
+    const DOCS = ['README.md', 'docs/', 'sdlc/README.md', '.github/skills/*/SKILL.md', 'docs/lessons'];
+    it('matches equal paths, directory prefixes and one-segment globs only', () => {
+      assert.equal(matchDocPath('README.md', DOCS), true);
+      assert.equal(matchDocPath('docs/x/y.md', DOCS), true);
+      assert.equal(matchDocPath('.github/skills/a/SKILL.md', DOCS), true);
+      assert.equal(matchDocPath('.github/skills/a/b/SKILL.md', DOCS), false);
+      assert.equal(matchDocPath('sdlc/README.md.bak', DOCS), false);
+      assert.equal(matchDocPath('sdlc/bindings/gh-issue/sdlc.mjs', DOCS), false);
+      assert.equal(matchDocPath('docs/lessons/9.md', ['docs/lessons']), true);
+      assert.equal(matchDocPath('docs/lessonsX.md', ['docs/lessons']), false);
+    });
+    it('docs-only commits and a clean merge pass', () => {
+      const commits = [
+        { sha: SHA1, parents: [SHA2], files: ['docs/a.md'] },
+        { sha: SHA3, parents: [SHA1, SHA2], files: [] },
+      ];
+      assert.deepEqual(classifyShipCommits(commits, { [SHA3]: [] }, DOCS), { result: 'pass', offending: [] });
+    });
+    it('a non-doc commit fails naming its SHA', () => {
+      const commits = [{ sha: SHA1, parents: [SHA2], files: ['docs/a.md', 'test/x.mjs'] }];
+      assert.deepEqual(classifyShipCommits(commits, {}, DOCS), { result: 'fail', offending: [SHA1] });
+    });
+    it('a merge with a hand-resolved non-doc path fails', () => {
+      const commits = [{ sha: SHA3, parents: [SHA1, SHA2], files: [] }];
+      assert.equal(classifyShipCommits(commits, { [SHA3]: ['code.js'] }, DOCS).result, 'fail');
+    });
+    it('remerge unsupported: a merge touching a non-doc path fails, a docs-only one passes', () => {
+      const bad = [{ sha: SHA3, parents: [SHA1, SHA2], files: ['code.js'] }];
+      assert.equal(classifyShipCommits(bad, { [SHA3]: null }, DOCS).result, 'fail');
+      const ok = [{ sha: SHA3, parents: [SHA1, SHA2], files: ['docs/a.md'] }];
+      assert.equal(classifyShipCommits(ok, { [SHA3]: null }, DOCS).result, 'pass');
+    });
+  });
+
+  describe('auditedHeadFrom', () => {
+    const audit = (run, min, head) => emitC(run, min, 'ADVANCE → stage:ship', [`sdlc:head ${head}`]);
+    it('the newest trusted audit ADVANCE head wins', () => {
+      assert.equal(auditedHeadFrom(trusted([audit('r1-audit', 1, SHA1), audit('r2-audit', 2, SHA2)])), SHA2);
+    });
+    it('an untrusted record is ignored; unknown or no head gives null', () => {
+      const forged = [...trusted([audit('r1-audit', 1, SHA1)]), { ...audit('x', 2, SHA3), authorAssociation: 'NONE' }];
+      assert.equal(auditedHeadFrom(forged), SHA1);
+      assert.equal(auditedHeadFrom(trusted([audit('r1', 1, SHA1), audit('r2', 2, 'unknown')])), null);
+      assert.equal(auditedHeadFrom(trusted([emitC('r', 1, 'ADVANCE → stage:ship')])), null);
+      assert.equal(auditedHeadFrom(trusted([emitC('r', 1, 'ADVANCE → stage:audit', [`sdlc:head ${SHA1}`])])), null);
+    });
+  });
+
+  describe('planPostCheckPark', () => {
+    it('writes when open and unlocked, or locked by this run-id; a stage-less shipped issue is not skipped', () => {
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: ['stage:verify'], owner: null }, RUN).write, true);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [WIP_LABEL], owner: RUN }, RUN).write, true);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [SHIPPED_LABEL], owner: null }, RUN).write, true);
+    });
+    it('skips closed, already parked, locked by another or by an unknown owner', () => {
+      assert.equal(planPostCheckPark({ state: 'CLOSED', labels: [], owner: null }, RUN).write, false);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: ['sdlc:needs-human'] }, RUN).write, false);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [WIP_LABEL], owner: 'other' }, RUN).write, false);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [WIP_LABEL], owner: null }, RUN).write, false);
+    });
+    it('skips when a newer outcome by another run-id was recorded since (#91)', () => {
+      assert.deepEqual(
+        planPostCheckPark({ state: 'OPEN', labels: ['stage:audit'], owner: null, newerOutcome: 'other-run' }, RUN),
+        { write: false, reason: 'newer outcome by other-run since' },
+      );
+    });
+    it('writes when the newer-outcome field is absent, null or the judged run-id (#91)', () => {
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [], owner: null, newerOutcome: null }, RUN).write, true);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [], owner: null, newerOutcome: RUN }, RUN).write, true);
+      assert.equal(planPostCheckPark({ state: 'OPEN', labels: [], owner: null }, RUN).write, true);
+    });
+  });
+
+  describe('newerOutcomeRunId (#91)', () => {
+    it('a different run-id\'s outcome after the judged run\'s own outcome is newer', () => {
+      const c = trusted([claimC(RUN, 0), emitC(RUN, 5), claimC('later-run', 6, 'verify'), emitC('later-run', 7)]);
+      assert.equal(newerOutcomeRunId(c, RUN), 'later-run');
+    });
+    it('the judged run\'s own outcome being newest gives null', () => {
+      const c = trusted([emitC('earlier-run', 0), claimC(RUN, 1), emitC(RUN, 5)]);
+      assert.equal(newerOutcomeRunId(c, RUN), null);
+    });
+    it('judged run claimed, emitted nothing, newest outcome is an earlier run\'s: null, so the park is written', () => {
+      const c = trusted([claimC('earlier-run', 0, 'design'), emitC('earlier-run', 1), claimC(RUN, 2)]);
+      assert.equal(newerOutcomeRunId(c, RUN), null);
+      assert.equal(planPostCheckPark({
+        state: 'OPEN', labels: ['stage:build'], owner: null, newerOutcome: newerOutcomeRunId(c, RUN),
+      }, RUN).write, true);
+    });
+    it('judged run claimed and emitted nothing, then another run emitted: that run is newer', () => {
+      const c = trusted([claimC(RUN, 0), claimC('other-run', 3), emitC('other-run', 4)]);
+      assert.equal(newerOutcomeRunId(c, RUN), 'other-run');
+    });
+    it('untrusted outcomes are ignored; no claim and no outcome by the run gives null', () => {
+      const forged = [...trusted([claimC(RUN, 0), emitC(RUN, 5)]), { ...emitC('forger', 6), authorAssociation: 'NONE' }];
+      assert.equal(newerOutcomeRunId(forged, RUN), null);
+      assert.equal(newerOutcomeRunId(trusted([emitC('other-run', 1)]), RUN), null);
+      assert.equal(newerOutcomeRunId(undefined, RUN), null);
+    });
+    it('a superseded own claim is not a reference point', () => {
+      const c = trusted([{ body: `sdlc:claim ${RUN} build (superseded)`, createdAt: at(0) }, emitC('other-run', 1)]);
+      assert.equal(newerOutcomeRunId(c, RUN), null);
+    });
+  });
+
+  describe('checkAuditedHead (#91)', () => {
+    it('match is ok; a different remote head is a mismatch; no remote head is unreadable', () => {
+      assert.deepEqual(checkAuditedHead(SHA1, SHA1), { ok: true });
+      assert.deepEqual(checkAuditedHead(SHA1, SHA2), { ok: false, reason: 'mismatch' });
+      assert.deepEqual(checkAuditedHead(SHA1, null), { ok: false, reason: 'unreadable' });
+    });
+  });
+
+  describe('capture and held-finding paths', () => {
+    it('build the paths under .git/ and refuse a bad run-id or issue', () => {
+      const root = path.join(os.tmpdir(), 'repo');
+      assert.equal(statusCapturePath(root, RUN), path.join(root, '.git', STATUS_CAPTURE_DIR, `${RUN}.txt`));
+      assert.equal(heldFindingPath(root, '89', RUN, Date.UTC(2026, 11, 6, 1, 2, 3, 456)),
+        path.join(root, '.git', HELD_FINDING_DIR, `20261206T010203Z-89-${RUN}.md`));
+      throwsSdlc(() => statusCapturePath(root, '../x'));
+      throwsSdlc(() => heldFindingPath(root, '089', RUN, 0));
+      assert.equal(formatPostCheckLine(89, 'build', 'remote-head', { result: 'skip', detail: 'no head reported' }),
+        'post-check: #89 (build) remote-head skip — no head reported');
+    });
+  });
+
+  describe('computeLanes ship-check park exemption', () => {
+    const z = (n, labels) => ({ number: n, labels, createdAt: at(n), authorAssociation: 'OWNER' });
+    it('zero-stage shipped + needs-human is not an integrity fault, not enrolled, counted as shipped', () => {
+      const { integrity, enrol, enrolSkipped } = computeLanes([z(1, [SHIPPED_LABEL, 'sdlc:needs-human'])]);
+      assert.deepEqual(integrity, []);
+      assert.deepEqual(enrol, []);
+      assert.equal(enrolSkipped.shipped, 1);
+    });
+    it('zero-stage shipped + wip, or needs-human without shipped, is still a fault', () => {
+      const { integrity } = computeLanes([
+        z(2, [SHIPPED_LABEL, WIP_LABEL]),
+        z(3, [SHIPPED_LABEL, 'sdlc:needs-human', WIP_LABEL]),
+        z(4, ['sdlc:needs-human']),
+      ]);
+      assert.deepEqual(integrity.map((v) => v.number), [2, 3, 4]);
+    });
+  });
+
+  describe('runSdlc emit records the audited head', () => {
+    const N = '89';
+    const LABELS = 'issue view 89 --json labels --jq .labels[].name';
+    const BRANCHES = 'api repos/{owner}/{repo}/branches --paginate --jq .[] | [.name, .commit.sha] | @tsv';
+    const base = {
+      [commentsKey(89)]: JSON.stringify(trusted([claimC('run-a', 0, 'audit')])),
+      [BRANCHES]: `dev\t${SHA2}\nfeat/89-x\t${SHA1}\n`,
+    };
+    const posted = (gh) => gh.calls.find((c) => c[1] === 'comment')[4];
+    it('an audit → ship ADVANCE writes sdlc:head <sha> under the marker', () => {
+      const gh = fakeExec({ ...base, [LABELS]: 'stage:audit\nsdlc:wip\n' });
+      runSdlc(['emit', N, 'run-a', 'ADVANCE', '--to', 'ship', '--audited-sha', SHA1, '--body', 'ok'], { gh, log: () => {} });
+      assert.equal(posted(gh), `sdlc:emit run-a ADVANCE → stage:ship\nsdlc:head ${SHA1}\n\nok`);
+    });
+    describe('--audited-sha (#91)', () => {
+      const auditGh = (over = {}) => fakeExec({ ...base, [LABELS]: 'stage:audit\nsdlc:wip\n', ...over });
+      const emitArgs = (extra = []) => ['emit', N, 'run-a', 'ADVANCE', '--to', 'ship', ...extra, '--body', 'ok'];
+      const writes = (gh) => writesOf62(gh.calls);
+      it('records the passed SHA when it equals the remote head', () => {
+        const gh = auditGh();
+        runSdlc(emitArgs(['--audited-sha', SHA1]), { gh, log: () => {} });
+        assert.equal(posted(gh), `sdlc:emit run-a ADVANCE → stage:ship\nsdlc:head ${SHA1}\n\nok`);
+      });
+      it('refuses with nothing written when the remote head differs', () => {
+        const gh = auditGh();
+        throwsSdlc(() => runSdlc(emitArgs(['--audited-sha', SHA2]), { gh, log: () => {} }),
+          /remote head aaaaaaa differs from audited bbbbbbb/);
+        assert.deepEqual(writes(gh), []);
+      });
+      it('refuses with nothing written when the remote head is unreadable', () => {
+        for (const gh of [
+          auditGh({ [BRANCHES]: `dev\t${SHA2}\n` }),
+          auditGh({ [BRANCHES]: `feat/89-a\t${SHA1}\nfix/89-b\t${SHA2}\n` }),
+          failingOn({ ...base, [LABELS]: 'stage:audit\nsdlc:wip\n' }, BRANCHES),
+        ]) {
+          throwsSdlc(() => runSdlc(emitArgs(['--audited-sha', SHA1]), { gh, log: () => {} }),
+            /could not read the remote head/);
+          assert.deepEqual(writes(gh), []);
+        }
+      });
+      it('passes against a sole test/<N>-host branch (#100 no-branch fallback)', () => {
+        const gh = auditGh({ [BRANCHES]: `dev\t${SHA2}\ntest/89-host\t${SHA1}\n` });
+        runSdlc(emitArgs(['--audited-sha', SHA1]), { gh, log: () => {} });
+        assert.equal(posted(gh), `sdlc:emit run-a ADVANCE → stage:ship\nsdlc:head ${SHA1}\n\nok`);
+      });
+      it('refuses an audit ADVANCE without the flag, with nothing written', () => {
+        const gh = auditGh();
+        throwsSdlc(() => runSdlc(emitArgs(), { gh, log: () => {} }), /needs --audited-sha/);
+        assert.deepEqual(writes(gh), []);
+      });
+      it('refuses the flag on a build ADVANCE, with nothing written', () => {
+        const gh = fakeExec({ ...base, [LABELS]: 'stage:build\nsdlc:wip\n' });
+        throwsSdlc(() => runSdlc(['emit', N, 'run-a', 'ADVANCE', '--to', 'verify', '--audited-sha', SHA1], {
+          gh, log: () => {},
+        }), /--audited-sha/);
+        assert.deepEqual(writes(gh), []);
+      });
+      it('refuses the flag on a BOUNCE, or a short or uppercase SHA, before any gh call', () => {
+        for (const extra of [
+          ['BOUNCE', '--to', 'build', '--audited-sha', SHA1],
+          ['ADVANCE', '--to', 'ship', '--audited-sha', SHA1.slice(0, 7)],
+          ['ADVANCE', '--to', 'ship', '--audited-sha', SHA1.toUpperCase()],
+          ['ADVANCE', '--to', 'ship', '--audited-sha'],
+        ]) {
+          const gh = auditGh();
+          throwsSdlc(() => runSdlc(['emit', N, 'run-a', ...extra], { gh, log: () => {} }), /--audited-sha/);
+          assert.deepEqual(gh.calls, [], extra.join(' '));
+        }
+      });
+      it('usage lists --audited-sha on emit and --idle on post-check', () => {
+        const logs = [];
+        runSdlc(['--help'], { log: (m) => logs.push(m) });
+        assert.match(logs.join('\n'), /sdlc emit .*--audited-sha <sha>/);
+        assert.match(logs.join('\n'), /sdlc post-check --idle <run-id>/);
+      });
+    });
+    it('a build → verify ADVANCE comment is unchanged', () => {
+      const gh = fakeExec({ ...base, [LABELS]: 'stage:build\nsdlc:wip\n' });
+      runSdlc(['emit', N, 'run-a', 'ADVANCE', '--to', 'verify', '--body', 'ok'], { gh, log: () => {} });
+      assert.equal(posted(gh), 'sdlc:emit run-a ADVANCE → stage:verify\n\nok');
+    });
+    it('an audit ADVANCE head does not change progress-stall results', () => {
+      const cont = (min) => emitC('b', min, 'CONTINUE', [`sdlc:head ${SHA1}`]);
+      const three = trusted([cont(1), cont(2), cont(3)]);
+      const broken = trusted([cont(1), cont(2), emitC('a', 3, 'ADVANCE → stage:ship', [`sdlc:head ${SHA1}`])]);
+      assert.deepEqual(detectProgressStalls(three).map((s) => s.signal), ['no-progress-continue']);
+      assert.deepEqual(detectProgressStalls(broken), []);
+    });
+  });
+
+  // --- command-level tests with fake gh / git / fs -----------------------------
+  const ROOT = path.join(os.tmpdir(), 'sdlc89-main');
+  const GITDIR = path.join(ROOT, '.git');
+  function fakeFiles(initial = {}) {
+    const store = new Map(Object.entries(initial));
+    const ops = [];
+    return {
+      store,
+      ops,
+      mkdirSync: (p, opts) => ops.push(['mkdir', p, opts]),
+      writeFileSync: (p, data, opts) => {
+        ops.push(['write', p, opts]);
+        if (opts?.flag === 'wx' && store.has(p)) {
+          const e = new Error('exists');
+          e.code = 'EEXIST';
+          throw e;
+        }
+        store.set(p, String(data));
+      },
+      readFileSync: (p) => {
+        if (!store.has(p)) {
+          const e = new Error('ENOENT');
+          e.code = 'ENOENT';
+          throw e;
+        }
+        return store.get(p);
+      },
+      rmSync: (p) => {
+        ops.push(['rm', p]);
+        store.delete(p);
+      },
+    };
+  }
+  function fakeGit({ status = '', ls = '', log = '', remerge = {} } = {}) {
+    const calls = [];
+    const fn = (args) => {
+      calls.push(args);
+      const a = args[0] === '-C' ? args.slice(2) : args;
+      if (a[0] === 'rev-parse' && a.includes('--git-common-dir')) return `${GITDIR}\n`;
+      if (a[0] === 'rev-parse') return `${GITDIR}\n${ROOT}\n`;
+      if (a[0] === 'status') return status;
+      if (a[0] === 'ls-remote') return ls;
+      if (a[0] === 'log') return log;
+      if (a[0] === 'show') {
+        const sha = a.at(-1);
+        if (remerge[sha] === null) throw new Error('unknown option');
+        return (remerge[sha] ?? []).join('\n');
+      }
+      if (a[0] === 'diff') return 'code.js\n';
+      return '';
+    };
+    fn.calls = calls;
+    return fn;
+  }
+  const N = '89';
+  const CAP = statusCapturePath(ROOT, RUN);
+  const PR_KEY = (b) => `pr view ${b} --json state --jq .state`;
+  const ghFor = ({ labels = ['stage:verify'], comments, body = '', state = 'open', timeline = [], pr = 'OPEN\n' } = {}) => fakeExec({
+    [issueTrustKey(N)]: issueTrust(89, { labels, body, state }),
+    [commentsKey(N)]: JSON.stringify(trusted(comments ?? [claimC(RUN, 0), emitC(RUN, 5)])),
+    [timelineKey(N)]: JSON.stringify(timeline),
+    [PR_KEY('feat/89-x')]: pr,
+  });
+  const run = (argv, { gh = ghFor(), git = fakeGit(), files = fakeFiles({ [CAP]: '' }) } = {}) => {
+    const logs = [];
+    runSdlc(['post-check', ...argv], { gh, git, files, log: (m) => logs.push(m) });
+    return { logs, gh, git, files };
+  };
+  const line = (logs, check) => logs.find((l) => /^post-check: #89 \(\w+\) /.test(l) && l.includes(`) ${check} `));
+  const ghWrites = (gh) => writesOf62(gh.calls);
+
+  describe('runSdlc post-check', () => {
+    it('--capture writes the main checkout status under the injected main root', () => {
+      const files = fakeFiles();
+      const logs = [];
+      runSdlc(['post-check', '--capture', RUN], {
+        git: fakeGit({ status: ' M a\n?? b\n' }), files, log: (m) => logs.push(m),
+      });
+      assert.equal(files.store.get(CAP), ' M a\n?? b\n');
+      assert.deepEqual(logs, [`post-check: captured main-checkout status for ${RUN} (2 entries)`]);
+    });
+
+    it('all checks pass or skip on a clean build ADVANCE; --apply writes nothing and deletes the capture', () => {
+      const { logs, gh, files } = run(['build', N, RUN, '--apply']);
+      assert.match(line(logs, 'main-checkout'), / pass$/);
+      assert.match(line(logs, 'claim-before-outcome'), / pass$/);
+      assert.match(line(logs, 'remote-head'), / skip — no head reported$/);
+      assert.match(line(logs, 'intake-sections'), / skip/);
+      assert.match(line(logs, 'ship-evidence'), / skip/);
+      assert.ok(logs.includes('post-check: #89 (build) OK'), logs.join('\n'));
+      assert.deepEqual(ghWrites(gh), []);
+      assert.ok(!files.store.has(CAP));
+      assert.deepEqual(files.ops.filter((o) => o[0] === 'rm'), [['rm', CAP]]);
+    });
+
+    it('main-checkout change is a warn with one changed line per entry and no park, even with --apply', () => {
+      const { logs, gh } = run(['build', N, RUN, '--apply'], {
+        git: fakeGit({ status: '?? stray\n' }), files: fakeFiles({ [CAP]: ' M gone\n' }),
+      });
+      assert.match(line(logs, 'main-checkout'), /warn — main checkout changed \(1 entries added, 1 removed\)/);
+      assert.ok(logs.includes('post-check: #89 (build) main-checkout changed ?? stray'));
+      assert.ok(logs.includes('post-check: #89 (build) main-checkout changed  M gone'));
+      assert.ok(logs.includes('post-check: #89 (build) OK'));
+      assert.ok(logs.some((l) => l.startsWith('post-check: #89 (build) notes main-checkout: warn')));
+      assert.deepEqual(ghWrites(gh), []);
+    });
+
+    it('main-checkout is unavailable without a capture', () => {
+      const { logs } = run(['build', N, RUN], { files: fakeFiles() });
+      assert.match(line(logs, 'main-checkout'), / unavailable/);
+    });
+
+    it('claim-before-outcome fail parks with a one-line names-only comment (label first)', () => {
+      const gh = ghFor({ comments: [emitC(RUN, 5)] });
+      const { logs } = run(['build', N, RUN, '--apply'], { gh });
+      assert.match(line(logs, 'claim-before-outcome'), / fail — no trusted claim/);
+      assert.ok(logs.includes('post-check: #89 (build) FAILED claim-before-outcome'));
+      assert.deepEqual(ghWrites(gh), [
+        ['issue', 'edit', N, '--add-label', 'sdlc:needs-human'],
+        ['issue', 'comment', N, '--body',
+          `sdlc-dispatch: post-pass check failed — claim-before-outcome (worker ${RUN}); parked for human review.`],
+      ]);
+    });
+
+    it('without --apply a fail writes nothing and deletes nothing', () => {
+      const gh = ghFor({ comments: [emitC(RUN, 5)] });
+      const files = fakeFiles({ [CAP]: '' });
+      run(['build', N, RUN], { gh, files });
+      assert.deepEqual(ghWrites(gh), []);
+      assert.ok(files.store.has(CAP));
+      assert.deepEqual(files.ops, []);
+    });
+
+    it('remote-head pass and fail', () => {
+      const ls = `${SHA1}\trefs/heads/feat/89-x\n`;
+      const ok = run(['build', N, RUN, '--head', SHA1.slice(0, 7)], { git: fakeGit({ ls }) });
+      assert.match(line(ok.logs, 'remote-head'), / pass/);
+      const gh = ghFor();
+      const bad = run(['build', N, RUN, '--head', SHA2, '--apply'], { gh, git: fakeGit({ ls }) });
+      assert.match(line(bad.logs, 'remote-head'), / fail — reported head bbbbbbb is not the remote head of feat\/89-x/);
+      assert.match(ghWrites(gh)[1][4], /check failed — remote-head \(worker/);
+      assert.ok(!ghWrites(gh)[1][4].includes('bbbbbbb'), 'no SHA in the park comment');
+    });
+
+    it('intake-sections pass and fail after an intake ADVANCE', () => {
+      const IRUN = 'dispatch-20261206-0000-b622-intake';
+      const comments = [claimC(IRUN, 0, 'intake'), emitC(IRUN, 5, 'ADVANCE → stage:design')];
+      const files = () => fakeFiles({ [statusCapturePath(ROOT, IRUN)]: '' });
+      const ok = run(['intake', N, IRUN], {
+        gh: ghFor({ comments, body: 'x\n## Requirements\n## Acceptance criteria\n' }), files: files(),
+      });
+      assert.match(line(ok.logs, 'intake-sections'), / pass$/);
+      const gh = ghFor({ comments, body: 'x\n## Requirements\n' });
+      const bad = run(['intake', N, IRUN, '--apply'], { gh, files: files() });
+      assert.match(line(bad.logs, 'intake-sections'), /fail — missing heading\(s\) ## Acceptance criteria at line start/);
+      assert.equal(ghWrites(gh).length, 2);
+    });
+
+    describe('ship-evidence', () => {
+      const SRUN = 'dispatch-20261206-0000-b622-ship';
+      const comments = [
+        emitC('a-audit', 1, 'ADVANCE → stage:ship', [`sdlc:head ${SHA1}`]),
+        claimC(SRUN, 2, 'ship'),
+        emitC(SRUN, 5, 'ADVANCE'),
+      ];
+      const ls = `${SHA2}\trefs/heads/feat/89-x\n${SHA3}\trefs/heads/docs/89-design\n`;
+      const files = () => fakeFiles({ [statusCapturePath(ROOT, SRUN)]: '' });
+      const DOCS = ['--doc-path', 'docs/', '--doc-path', 'README.md'];
+      const shipGh = (over = {}) => ghFor({ labels: [SHIPPED_LABEL], comments, ...over });
+
+      it('passes on docs-only commits and a clean merge', () => {
+        const git = fakeGit({
+          ls,
+          log: `\0${SHA2} ${SHA3}\n\ndocs/a.md\n\0${SHA3} ${SHA1} ${SHA2}\n`,
+          remerge: { [SHA3]: [] },
+        });
+        const { logs } = run(['ship', N, SRUN, ...DOCS], { gh: shipGh(), git, files: files() });
+        assert.match(line(logs, 'ship-evidence'), / pass$/);
+        const logCall = git.calls.find((c) => c.includes('log'));
+        assert.ok(logCall.includes(`${SHA1}..origin/feat/89-x`) && logCall.includes(`origin/${DEFAULT_BRANCH}`));
+      });
+
+      it('fails on a non-doc commit and parks the stage-less shipped issue', () => {
+        const git = fakeGit({ ls, log: `\0${SHA2} ${SHA1}\n\nsdlc/x.mjs\n` });
+        const gh = shipGh();
+        const { logs } = run(['ship', N, SRUN, ...DOCS, '--apply'], { gh, git, files: files() });
+        assert.match(line(logs, 'ship-evidence'), /fail — non-doc commits after aaaaaaa: bbbbbbb/);
+        assert.deepEqual(ghWrites(gh)[0], ['issue', 'edit', N, '--add-label', 'sdlc:needs-human']);
+        assert.ok(!ghWrites(gh)[1][4].includes('sdlc/x.mjs'));
+      });
+
+      it('fails on a hand-resolved non-doc merge, and on a merge when remerge-diff is unsupported', () => {
+        const log = `\0${SHA3} ${SHA1} ${SHA2}\n`;
+        const a = run(['ship', N, SRUN, ...DOCS], {
+          gh: shipGh(), git: fakeGit({ ls, log, remerge: { [SHA3]: ['code.js'] } }), files: files(),
+        });
+        assert.match(line(a.logs, 'ship-evidence'), / fail/);
+        const b = run(['ship', N, SRUN, ...DOCS], {
+          gh: shipGh(), git: fakeGit({ ls, log, remerge: { [SHA3]: null } }), files: files(),
+        });
+        assert.match(line(b.logs, 'ship-evidence'), / fail/);
+      });
+
+      it('fails on wrong labels or a non-open PR', () => {
+        const git = fakeGit({ ls, log: '' });
+        const a = run(['ship', N, SRUN, ...DOCS], { gh: shipGh({ labels: ['stage:ship'] }), git, files: files() });
+        assert.match(line(a.logs, 'ship-evidence'), /fail — labels are not/);
+        const b = run(['ship', N, SRUN, ...DOCS], { gh: shipGh({ pr: 'MERGED\n' }), git, files: files() });
+        assert.match(line(b.logs, 'ship-evidence'), /fail — PR is MERGED/);
+      });
+
+      it('is unavailable with no doc paths or no audited SHA, and --audited-sha supplies one', () => {
+        const git = fakeGit({ ls, log: '' });
+        const a = run(['ship', N, SRUN], { gh: shipGh(), git, files: files() });
+        assert.match(line(a.logs, 'ship-evidence'), /unavailable — no --doc-path/);
+        const noAudit = [claimC(SRUN, 2, 'ship'), emitC(SRUN, 5, 'ADVANCE')];
+        const b = run(['ship', N, SRUN, ...DOCS], { gh: shipGh({ comments: noAudit }), git, files: files() });
+        assert.match(line(b.logs, 'ship-evidence'), /unavailable — no audited SHA/);
+        const c = run(['ship', N, SRUN, ...DOCS, '--audited-sha', SHA1], {
+          gh: shipGh({ comments: noAudit }), git, files: files(),
+        });
+        assert.match(line(c.logs, 'ship-evidence'), / pass$/);
+      });
+
+      it('is unavailable with zero or two conforming branches (#100)', () => {
+        const zero = run(['ship', N, SRUN, ...DOCS], {
+          gh: shipGh(), git: fakeGit({ ls: `${SHA3}\trefs/heads/docs/89-design\n`, log: '' }), files: files(),
+        });
+        assert.match(line(zero.logs, 'ship-evidence'), /unavailable — 0 issue branches on origin/);
+        const two = run(['ship', N, SRUN, ...DOCS], {
+          gh: shipGh(), git: fakeGit({ ls: `${SHA2}\trefs/heads/feat/89-a\n${SHA3}\trefs/heads/fix/89-b\n`, log: '' }),
+          files: files(),
+        });
+        assert.match(line(two.logs, 'ship-evidence'), /unavailable — 2 issue branches on origin/);
+      });
+
+      it('a sole test/<N>-host branch is used for the PR view and the log range (#100)', () => {
+        const gh = fakeExec({
+          [issueTrustKey(N)]: issueTrust(89, { labels: [SHIPPED_LABEL], body: '', state: 'open' }),
+          [commentsKey(N)]: JSON.stringify(trusted(comments)),
+          [timelineKey(N)]: JSON.stringify([]),
+          [PR_KEY('test/89-host')]: 'OPEN\n',
+        });
+        const git = fakeGit({ ls: `${SHA2}\trefs/heads/test/89-host\n`, log: `\0${SHA2} ${SHA1}\n\ndocs/a.md\n` });
+        const { logs } = run(['ship', N, SRUN, ...DOCS], { gh, git, files: files() });
+        assert.match(line(logs, 'ship-evidence'), / pass$/);
+        assert.ok(gh.calls.some((c) => c.join(' ') === PR_KEY('test/89-host')));
+        assert.ok(git.calls.find((c) => c.includes('log')).includes(`${SHA1}..origin/test/89-host`));
+      });
+
+      it('adopted off-pattern branch beside its recut: the recut is read (#100)', () => {
+        const git = fakeGit({
+          ls: `${SHA2}\trefs/heads/feature/legacy-export\n${SHA2}\trefs/heads/feat/89-x\n`,
+          log: `\0${SHA2} ${SHA1}\n\ndocs/a.md\n`,
+        });
+        const { logs } = run(['ship', N, SRUN, ...DOCS], { gh: shipGh(), git, files: files() });
+        assert.match(line(logs, 'ship-evidence'), / pass$/);
+        assert.ok(git.calls.find((c) => c.includes('log')).includes(`${SHA1}..origin/feat/89-x`));
+      });
+    });
+
+    it('still locked by the run-id: every check skips and the capture is kept', () => {
+      const gh = ghFor({ labels: ['stage:build', WIP_LABEL], comments: [claimC(RUN, 0)] });
+      const files = fakeFiles({ [CAP]: '' });
+      const { logs } = run(['build', N, RUN, '--apply'], { gh, files });
+      for (const check of POST_CHECKS) assert.match(line(logs, check), /skip — still locked/);
+      assert.ok(files.store.has(CAP));
+      assert.deepEqual(ghWrites(gh), []);
+    });
+
+    it('no outcome record: every check skips, and --apply still deletes the capture', () => {
+      const gh = ghFor({ comments: [claimC(RUN, 0), emitC('someone-else', 3)] });
+      const files = fakeFiles({ [CAP]: '' });
+      const { logs } = run(['build', N, RUN, '--apply'], { gh, files });
+      for (const check of POST_CHECKS) assert.match(line(logs, check), /skip — no outcome record/);
+      assert.ok(!files.store.has(CAP));
+    });
+
+    it('verify-before-write: a park is skipped when the issue was claimed by another run since', () => {
+      const other = 'dispatch-x-verify';
+      const gh = ghFor({
+        labels: ['stage:verify', WIP_LABEL],
+        comments: [emitC(RUN, 5), claimC(other, 6, 'verify')],
+      });
+      const { logs } = run(['build', N, RUN, '--apply'], { gh });
+      assert.ok(logs.includes(`post-check: #89 park skipped — claimed by ${other} since`), logs.join('\n'));
+      assert.deepEqual(ghWrites(gh), []);
+    });
+
+    it('verify-before-write: a park is skipped when another run recorded a newer outcome since (#91)', () => {
+      const other = 'dispatch-x-verify';
+      const ls = `${SHA1}\trefs/heads/feat/89-x\n`;
+      const gh = ghFor({
+        labels: ['stage:audit'],
+        comments: [claimC(RUN, 0), emitC(RUN, 5), claimC(other, 6, 'verify'), emitC(other, 7, 'ADVANCE → stage:audit')],
+      });
+      const { logs } = run(['build', N, RUN, '--head', SHA2, '--apply'], { gh, git: fakeGit({ ls }) });
+      assert.ok(logs.includes('post-check: #89 (build) FAILED remote-head'), logs.join('\n'));
+      assert.ok(logs.includes(`post-check: #89 park skipped — newer outcome by ${other} since`), logs.join('\n'));
+      assert.deepEqual(ghWrites(gh), []);
+    });
+
+    it('an outcome by an earlier run that predates the judged claim never skips the park (#91)', () => {
+      const ls = `${SHA1}\trefs/heads/feat/89-x\n`;
+      const gh = ghFor({
+        comments: [claimC('earlier-design', 0, 'design'), emitC('earlier-design', 1, 'ADVANCE → stage:queued'),
+          claimC(RUN, 2), emitC(RUN, 5)],
+      });
+      const { logs } = run(['build', N, RUN, '--head', SHA2, '--apply'], { gh, git: fakeGit({ ls }) });
+      assert.ok(logs.includes('post-check: #89 parked (+sdlc:needs-human)'), logs.join('\n'));
+      assert.equal(ghWrites(gh).length, 2);
+    });
+
+    describe('--idle <run-id> (#91)', () => {
+      const idle = (git, files) => {
+        const logs = [];
+        const gh = fakeExec();
+        runSdlc(['post-check', '--idle', RUN], { gh, git, files, log: (m) => logs.push(m) });
+        return { logs, gh };
+      };
+      it('unchanged status: pass, capture deleted, no gh call', () => {
+        const files = fakeFiles({ [CAP]: ' M a\n' });
+        const { logs, gh } = idle(fakeGit({ status: ' M a\n' }), files);
+        assert.deepEqual(logs, [
+          `post-check: idle ${RUN} main-checkout pass`,
+          `post-check: idle ${RUN} capture deleted`,
+        ]);
+        assert.ok(!files.store.has(CAP));
+        assert.deepEqual(files.ops.filter((o) => o[0] === 'rm'), [['rm', CAP]]);
+        assert.deepEqual(gh.calls, []);
+      });
+      it('changed status: warn plus one changed line per entry, capture deleted', () => {
+        const files = fakeFiles({ [CAP]: ' M gone\n' });
+        const { logs } = idle(fakeGit({ status: '?? stray\n' }), files);
+        assert.deepEqual(logs, [
+          `post-check: idle ${RUN} main-checkout warn — main checkout changed (1 entries added, 1 removed)`,
+          `post-check: idle ${RUN} main-checkout changed ?? stray`,
+          `post-check: idle ${RUN} main-checkout changed  M gone`,
+          `post-check: idle ${RUN} capture deleted`,
+        ]);
+        assert.ok(!files.store.has(CAP));
+      });
+      it('missing capture: unavailable, nothing deleted', () => {
+        const files = fakeFiles();
+        const { logs } = idle(fakeGit({ status: ' M a\n' }), files);
+        assert.deepEqual(logs, [`post-check: idle ${RUN} main-checkout unavailable — no status capture for this run-id`]);
+        assert.deepEqual(files.ops, []);
+      });
+    });
+
+    it('refuses bad arguments before any call', () => {
+      for (const argv of [
+        ['build', N, RUN, '--head', 'XYZ'],
+        ['build', N, RUN, '--audited-sha', '123'],
+        ['build', N, RUN, '--doc-path', '../etc'],
+        ['build', N, RUN, '--doc-path', '/abs'],
+        ['build', N, RUN, '--bogus'],
+        ['nolane', N, RUN],
+        ['build', '089', RUN],
+        ['build', N, 'unknown'],
+        ['build', N],
+        ['--capture'],
+        ['--idle'],
+        ['--idle', RUN, 'extra'],
+        ['--idle', '../x'],
+      ]) {
+        const gh = fakeExec();
+        const git = fakeGit();
+        throwsSdlc(() => runSdlc(['post-check', ...argv], { gh, git, files: fakeFiles(), log: () => {} }));
+        assert.deepEqual(gh.calls, [], argv.join(' '));
+        assert.deepEqual(git.calls, [], argv.join(' '));
+      }
+    });
+  });
+
+  describe('runSdlc held-finding', () => {
+    const DETAIL = 'SECRET-DETAIL path/to/thing weakness';
+    const NOW = () => new Date(Date.UTC(2026, 11, 6, 1, 2, 3));
+    const FILE = path.join(ROOT, '.git', HELD_FINDING_DIR, `20261206T010203Z-89-${RUN}.md`);
+    it('writes stdin verbatim (exclusive, 0o600), prints only the path; no gh call, git reads only', () => {
+      const gh = fakeExec();
+      const git = fakeGit();
+      const files = fakeFiles();
+      const logs = [];
+      runSdlc(['held-finding', N, RUN], { gh, git, files, readStdin: () => DETAIL, now: NOW, log: (m) => logs.push(m) });
+      assert.equal(files.store.get(FILE), DETAIL);
+      assert.deepEqual(files.ops.find((o) => o[0] === 'write')[2], { flag: 'wx', mode: 0o600 });
+      assert.deepEqual(logs, [`held-finding: #89 held at ${FILE}`]);
+      assert.ok(!logs.join('\n').includes('SECRET-DETAIL'));
+      assert.deepEqual(gh.calls, []);
+      assert.ok(git.calls.every((c) => c[0] === 'rev-parse'), JSON.stringify(git.calls));
+    });
+    it('a second write with the same name refuses (exclusive create)', () => {
+      const files = fakeFiles({ [FILE]: 'first' });
+      throwsSdlc(() => runSdlc(['held-finding', N, RUN], {
+        gh: fakeExec(), git: fakeGit(), files, readStdin: () => DETAIL, now: NOW, log: () => {},
+      }), /already exists/);
+      assert.equal(files.store.get(FILE), 'first');
+    });
+    it('refuses empty stdin, a bad issue or run-id, with nothing written', () => {
+      for (const [argv, stdin] of [[[N, RUN], '  '], [['0', RUN], DETAIL], [[N, '../x'], DETAIL], [[N], DETAIL]]) {
+        const files = fakeFiles();
+        throwsSdlc(() => runSdlc(['held-finding', ...argv], {
+          gh: fakeExec(), git: fakeGit(), files, readStdin: () => stdin, now: NOW, log: () => {},
+        }));
+        assert.equal(files.ops.filter((o) => o[0] === 'write').length, 0);
+      }
+    });
+    it('creates the held directory with mode 0o700', () => {
+      const files = fakeFiles();
+      runSdlc(['held-finding', N, RUN], {
+        gh: fakeExec(), git: fakeGit(), files, readStdin: () => DETAIL, now: NOW, log: () => {},
+      });
+      assert.deepEqual(files.ops.find((o) => o[0] === 'mkdir'),
+        ['mkdir', path.dirname(FILE), { recursive: true, mode: 0o700 }]);
+    });
+    describe('--file input (no shell string carries the detail)', () => {
+      const SCRATCH = path.join(path.parse(ROOT).root, 'scratch', 'held.txt');
+      const RAW = "SECRET-DETAIL with 'quotes' $(cmd) `tick` → arrow > redirect\nline two\n";
+      const noStdin = () => { throw new Error('stdin must not be read with --file'); };
+      it('reads the file verbatim, never stdin; prints only the path; no gh call, git reads only', () => {
+        const gh = fakeExec();
+        const git = fakeGit();
+        const files = fakeFiles({ [SCRATCH]: RAW });
+        const logs = [];
+        runSdlc(['held-finding', N, RUN, '--file', SCRATCH], {
+          gh, git, files, readStdin: noStdin, now: NOW, log: (m) => logs.push(m),
+        });
+        assert.equal(files.store.get(FILE), RAW);
+        assert.deepEqual(files.ops.find((o) => o[0] === 'write')[2], { flag: 'wx', mode: 0o600 });
+        assert.deepEqual(logs, [`held-finding: #89 held at ${FILE}`]);
+        assert.ok(!logs.join('\n').includes('SECRET-DETAIL'));
+        assert.deepEqual(gh.calls, []);
+        assert.ok(git.calls.every((c) => c[0] === 'rev-parse'), JSON.stringify(git.calls));
+      });
+      it('also accepts the --file=<path> form', () => {
+        const files = fakeFiles({ [SCRATCH]: RAW });
+        runSdlc(['held-finding', N, RUN, `--file=${SCRATCH}`], {
+          gh: fakeExec(), git: fakeGit(), files, readStdin: noStdin, now: NOW, log: () => {},
+        });
+        assert.equal(files.store.get(FILE), RAW);
+      });
+      it('refuses a missing, empty or unreadable file, writing nothing', () => {
+        for (const initial of [{}, { [SCRATCH]: ' \n ' }]) {
+          const files = fakeFiles(initial);
+          throwsSdlc(() => runSdlc(['held-finding', N, RUN, '--file', SCRATCH], {
+            gh: fakeExec(), git: fakeGit(), files, readStdin: noStdin, now: NOW, log: () => {},
+          }));
+          assert.equal(files.ops.filter((o) => o[0] === 'write').length, 0);
+        }
+      });
+      it('refuses a bad --file value or an unknown flag before any call', () => {
+        for (const argv of [
+          [N, RUN, '--file'],
+          [N, RUN, '--file', ''],
+          [N, RUN, '--file='],
+          [N, RUN, '--file', 'a\nb'],
+          [N, RUN, '--file', SCRATCH, '--file', SCRATCH],
+          [N, RUN, '--bogus'],
+          [N, RUN, SCRATCH],
+        ]) {
+          const gh = fakeExec();
+          const git = fakeGit();
+          const files = fakeFiles({ [SCRATCH]: RAW });
+          throwsSdlc(() => runSdlc(['held-finding', ...argv], {
+            gh, git, files, readStdin: noStdin, now: NOW, log: () => {},
+          }));
+          assert.deepEqual(gh.calls, [], JSON.stringify(argv));
+          assert.deepEqual(git.calls, [], JSON.stringify(argv));
+          assert.equal(files.ops.length, 0, JSON.stringify(argv));
+        }
+      });
+    });
+  });
+});
+
+describe('trust park and vouch (#88)', () => {
+  const issue = (number, authorAssociation, labels = [], extra = {}) =>
+    ({ number, createdAt: '2026-07-01T00:00:00Z', labels, authorAssociation, ...extra });
+  const DISPATCH_PARK = /^sdlc-dispatch:.*parked for human review/;
+
+  describe('isUntrustedAssociation', () => {
+    it('is true only for a non-empty association string outside the trusted set', () => {
+      for (const a of ['NONE', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER', 'MANNEQUIN']) {
+        assert.equal(isUntrustedAssociation(a), true, a);
+      }
+      for (const a of [...TRUSTED_ASSOCIATIONS, null, undefined, '', ['NONE'], 7]) {
+        assert.equal(isUntrustedAssociation(a), false, String(a));
+      }
+    });
+  });
+
+  describe('the park comment', () => {
+    it('is one fixed line with only the validated issue number substituted', () => {
+      const body = trustParkComment(42);
+      assert.equal(
+        body,
+        'sdlc-dispatch: this issue was not filed by a trusted author of this repository, so the '
+        + 'pipeline will not work it until an authorized user approves it (gh-issue: '
+        + '`sdlc vouch 42`, run by a human).',
+      );
+      assert.equal(body, TRUST_PARK_COMMENT.replace('<issue>', '42'));
+      assert.ok(body.startsWith(TRUST_PARK_COMMENT_PREFIX));
+      assert.ok(!TRUST_PARK_COMMENT_PREFIX.includes('42'));
+      assert.equal(trustParkComment('42'), body);
+      assert.ok(!/\r|\n/.test(body));
+    });
+
+    it('BINDING.md quotes it byte-identically on its own line inside a fenced block', () => {
+      const binding = fs.readFileSync(
+        fileURLToPath(new URL('../sdlc/bindings/gh-issue/BINDING.md', import.meta.url)), 'utf8',
+      );
+      const lines = binding.split(/\r?\n/).map((l) => l.trim());
+      const at = lines.indexOf(TRUST_PARK_COMMENT);
+      assert.ok(at > 0, 'comment line not found verbatim');
+      assert.match(lines[at - 1], /^```/);
+      assert.equal(lines[at + 1], '```');
+    });
+
+    it('never matches the human-review boundary marker', () => {
+      assert.equal(DISPATCH_PARK.test(TRUST_PARK_COMMENT), false);
+      assert.equal(DISPATCH_PARK.test(trustParkComment(5)), false);
+      assert.ok(!TRUST_PARK_COMMENT.includes('parked for human review'));
+    });
+
+    it('refuses anything but a canonical issue number', () => {
+      for (const bad of ['0', '-1', '1e3', '4 2', '#4', '`x`', '', null, undefined, 1.5, '042']) {
+        throwsSdlc(() => trustParkComment(bad));
+      }
+    });
+
+    it('hasTrustParkComment counts only a trusted comment starting with the fixed prefix', () => {
+      const text = trustParkComment(9);
+      assert.equal(hasTrustParkComment(trusted([{ body: text }])), true);
+      assert.equal(hasTrustParkComment(trusted([{ body: `${TRUST_PARK_COMMENT_PREFIX} (old)` }])), true);
+      assert.equal(hasTrustParkComment([{ body: text, authorAssociation: 'NONE' }]), false);
+      assert.equal(hasTrustParkComment([{ body: text }]), false);
+      assert.equal(hasTrustParkComment(trusted([{ body: `> ${text}` }])), false);
+      assert.equal(hasTrustParkComment([]), false);
+      assert.equal(hasTrustParkComment(null), false);
+    });
+  });
+
+  describe('planTrustPark', () => {
+    it('lists open, positively untrusted, unvouched, unheld, unparked, zero-stage, unlocked issues', () => {
+      const plan = planTrustPark([
+        issue(1, 'NONE'),
+        issue(2, 'OWNER'),
+        issue(3, 'MEMBER', ['stage:build']),
+        issue(4, 'NONE', [VOUCHED_LABEL]),
+        issue(5, 'CONTRIBUTOR', ['sdlc:hold']),
+        issue(6, 'FIRST_TIMER', ['sdlc:needs-human']),
+        issue(7, null),
+        issue(8, undefined),
+        issue(9, ''),
+        issue(10, 'NONE', [], { pullRequest: true }),
+        issue(11, 'NONE', [], { isPullRequest: true }),
+        issue(12, 'FIRST_TIME_CONTRIBUTOR', [{ name: 'stage:intake' }]),
+        issue(13, 'NONE', ['bug', { name: 'priority:medium' }]),
+        issue(14, 'NONE', [WIP_LABEL]),
+        issue(15, 'CONTRIBUTOR', ['stage:build', WIP_LABEL]),
+        issue(16, 'NONE', [{ name: SHIPPED_LABEL }]),
+        issue(17, 'NONE', ['stage:ship', SHIPPED_LABEL]),
+      ]);
+      assert.equal(plan.available, true);
+      assert.deepEqual(plan.candidates, [1, 13]);
+      assert.deepEqual(plan.skipped, {
+        pullRequest: 2, unknown: 3, trusted: 2, vouched: 1, hold: 1, 'needs-human': 1,
+        wip: 2, shipped: 2, staged: 1,
+      });
+    });
+
+    it('never plans a shipped untrusted issue (vouch leaves a shipped park in place)', () => {
+      const plan = planTrustPark([issue(4, 'NONE', [{ name: SHIPPED_LABEL }])]);
+      assert.deepEqual(plan.candidates, []);
+      assert.equal(plan.skipped.shipped, 1);
+      // Every planned park is one vouch would lift.
+      assert.deepEqual(planTrustPark([issue(5, 'NONE')]).candidates, [5]);
+      assert.equal(planVouch({
+        state: 'OPEN', labels: ['sdlc:needs-human'], authorAssociation: 'NONE',
+      }).removePark, true);
+    });
+
+    it('never plans a staged or locked untrusted issue', () => {
+      const plan = planTrustPark([
+        issue(20, 'NONE', ['stage:queued']),
+        issue(21, 'NONE', ['stage:ship', 'stage:build']),
+        issue(22, 'NONE', [WIP_LABEL]),
+        issue(23, 'NONE'),
+      ]);
+      assert.deepEqual(plan.candidates, [23]);
+      assert.equal(plan.skipped.staged, 2);
+      assert.equal(plan.skipped.wip, 1);
+    });
+
+    it('sorts candidates and tolerates an empty snapshot', () => {
+      assert.deepEqual(planTrustPark([issue(9, 'NONE'), issue(3, 'NONE')]).candidates, [3, 9]);
+      assert.deepEqual(planTrustPark([]).candidates, []);
+      assert.deepEqual(planTrustPark(null).candidates, []);
+    });
+
+    it('an unavailable snapshot plans nothing at all', () => {
+      const plan = planTrustPark([issue(1, 'NONE'), issue(2, null)], { available: false });
+      assert.equal(plan.available, false);
+      assert.deepEqual(plan.candidates, []);
+    });
+  });
+
+  describe('planTrustParkWrite (verify-before-write)', () => {
+    const live = (over = {}) => ({
+      state: 'OPEN', isPullRequest: false, labels: [], authorAssociation: 'NONE',
+      alreadyCommented: false, ...over,
+    });
+
+    it('writes the label and the comment for a still-untrusted open issue', () => {
+      assert.deepEqual(planTrustParkWrite(live()), { write: true, comment: true, reason: null });
+    });
+
+    it('writes the label only when a trusted park comment is already present', () => {
+      assert.deepEqual(
+        planTrustParkWrite(live({ alreadyCommented: true })),
+        { write: true, comment: false, reason: null },
+      );
+    });
+
+    it('writes nothing when anything changed since the snapshot', () => {
+      const cases = [
+        [{ state: 'CLOSED' }, 'issue is not open'],
+        [{ isPullRequest: true }, 'is a pull request'],
+        [{ authorAssociation: 'COLLABORATOR' }, 'author is trusted'],
+        [{ authorAssociation: null }, 'author association unknown'],
+        [{ authorAssociation: '' }, 'author association unknown'],
+        [{ labels: [VOUCHED_LABEL] }, `now ${VOUCHED_LABEL}`],
+        [{ labels: ['sdlc:hold'] }, 'now on sdlc:hold'],
+        [{ labels: ['sdlc:needs-human'] }, 'already sdlc:needs-human'],
+        [{ labels: [WIP_LABEL] }, `now ${WIP_LABEL}`],
+        [{ labels: ['stage:intake'] }, 'now has a stage label'],
+        [{ labels: ['stage:build', WIP_LABEL] }, `now ${WIP_LABEL}`],
+        [{ labels: [SHIPPED_LABEL] }, `now ${SHIPPED_LABEL}`],
+        [{ labels: ['stage:ship', SHIPPED_LABEL] }, `now ${SHIPPED_LABEL}`],
+      ];
+      for (const [over, reason] of cases) {
+        const plan = planTrustParkWrite(live(over));
+        assert.equal(plan.write, false, JSON.stringify(over));
+        assert.equal(plan.comment, false, JSON.stringify(over));
+        assert.equal(plan.reason, reason, JSON.stringify(over));
+      }
+      assert.equal(planTrustParkWrite().write, false);
+    });
+  });
+
+  describe('runSdlc trust-park', () => {
+    const SNAP = 'issue list --state open --json number,labels,createdAt,title --limit 200';
+    const N = 60;
+    const snapGh = (nodes, extra = {}) => fakeExec({
+      [SNAP]: JSON.stringify(nodes.map((n) => ({
+        number: n.number, createdAt: '2026-07-01T00:00:00Z',
+        labels: (n.labels ?? []).map((name) => ({ name })),
+      }))),
+      [graphqlKey('OPEN')]: graphqlPage(nodes),
+      ...extra,
+    });
+    const writes = (gh) => gh.calls.filter(
+      (c) => c[0] === 'issue' && ['edit', 'comment'].includes(c[1]),
+    );
+    const run = (argv, gh) => {
+      const logs = [];
+      runSdlc(['trust-park', ...argv], { gh, log: (m) => logs.push(m) });
+      return logs;
+    };
+
+    it('dry run lists candidates and writes nothing', () => {
+      const gh = snapGh([
+        { number: 61, authorAssociation: 'NONE' },
+        { number: N, authorAssociation: 'NONE' },
+        { number: 62 },
+      ]);
+      const logs = run([], gh);
+      assert.deepEqual(logs, ['trust-park: would park #60, #61']);
+      assert.deepEqual(writes(gh), []);
+      assert.equal(gh.calls.some((c) => c[0] === 'api' && c[1] !== 'graphql'), false);
+    });
+
+    it('--apply never touches a staged or locked untrusted issue; a zero-stage one is still parked', () => {
+      const gh = snapGh([
+        { number: N, authorAssociation: 'NONE' },
+        { number: 63, authorAssociation: 'NONE', labels: ['stage:build'] },
+        { number: 64, authorAssociation: 'CONTRIBUTOR', labels: [WIP_LABEL] },
+      ], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: '[]',
+      });
+      const logs = run(['--apply'], gh);
+      assert.deepEqual(writes(gh), [
+        ['issue', 'edit', '60', '--add-label', 'sdlc:needs-human'],
+        ['issue', 'comment', '60', '--body', trustParkComment(N)],
+      ]);
+      // Neither the staged nor the locked issue is even re-read.
+      for (const n of [63, 64]) {
+        assert.equal(gh.calls.some((c) => c.join(' ') === issueTrustKey(n)), false, String(n));
+      }
+      assert.ok(logs.includes('trust-park: skipped: wip 1, staged 1'), logs.join('\n'));
+      assert.ok(logs.includes('trust-park: parked 1, skipped 0'), logs.join('\n'));
+    });
+
+    it('dry run with only staged or locked untrusted issues parks nothing', () => {
+      const gh = snapGh([
+        { number: 63, authorAssociation: 'NONE', labels: ['stage:intake'] },
+        { number: 64, authorAssociation: 'NONE', labels: [WIP_LABEL] },
+      ]);
+      assert.deepEqual(run([], gh), [
+        'trust-park: skipped: wip 1, staged 1', 'trust-park: nothing to park',
+      ]);
+      assert.deepEqual(writes(gh), []);
+    });
+
+    it('--apply never touches a shipped untrusted issue', () => {
+      const gh = snapGh([
+        { number: 65, authorAssociation: 'NONE', labels: [SHIPPED_LABEL] },
+        { number: 66, authorAssociation: 'NONE', labels: [WIP_LABEL] },
+        { number: 67, authorAssociation: 'NONE', labels: ['stage:build'] },
+      ]);
+      const logs = run(['--apply'], gh);
+      assert.deepEqual(writes(gh), []);
+      assert.equal(gh.calls.some((c) => c.join(' ') === issueTrustKey(65)), false);
+      assert.deepEqual(logs, [
+        'trust-park: skipped: wip 1, shipped 1, staged 1', 'trust-park: nothing to park',
+      ]);
+    });
+
+    it('dry run with no candidate says so', () => {
+      const gh = snapGh([{ number: 62 }]);
+      assert.deepEqual(run([], gh), ['trust-park: nothing to park']);
+      assert.deepEqual(writes(gh), []);
+    });
+
+    it('counts issues whose association is unknown and never parks them', () => {
+      const gh = snapGh([{ number: N, authorAssociation: undefined }]);
+      const logs = run(['--apply'], gh);
+      assert.ok(logs.includes('trust-park: skipped: association unknown 1'), logs.join('\n'));
+      assert.ok(logs.includes('trust-park: nothing to park'), logs.join('\n'));
+      assert.deepEqual(writes(gh), []);
+    });
+
+    it('an issue missing from the trust query is unknown, not untrusted', () => {
+      const gh = fakeExec({
+        [SNAP]: JSON.stringify([{ number: N, labels: [] }]),
+        [graphqlKey('OPEN')]: graphqlPage([]),
+      });
+      const logs = run(['--apply'], gh);
+      assert.ok(logs.includes('trust-park: skipped: association unknown 1'));
+      assert.deepEqual(writes(gh), []);
+    });
+
+    it('unavailable associations: one line, nothing read per issue, nothing written', () => {
+      for (const argv of [[], ['--apply']]) {
+        const gh = fakeExec({ [SNAP]: JSON.stringify([{ number: N, labels: [] }]) });
+        const logs = run(argv, gh);
+        assert.deepEqual(logs, [
+          'trust-park: unavailable — author associations could not be read; nothing parked',
+        ]);
+        assert.deepEqual(writes(gh), []);
+        assert.equal(gh.calls.some((c) => c[0] === 'api' && c[1] !== 'graphql'), false);
+      }
+    });
+
+    it('--apply re-reads, then adds the label and posts the comment, in that order', () => {
+      const gh = snapGh([{ number: N, authorAssociation: 'NONE' }], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: '[]',
+      });
+      const logs = run(['--apply'], gh);
+      assert.deepEqual(writes(gh), [
+        ['issue', 'edit', '60', '--add-label', 'sdlc:needs-human'],
+        ['issue', 'comment', '60', '--body', trustParkComment(N)],
+      ]);
+      const keys = gh.calls.map((c) => c.join(' '));
+      assert.ok(keys.indexOf(issueTrustKey(N)) < keys.indexOf('issue edit 60 --add-label sdlc:needs-human'));
+      assert.deepEqual(logs, ['trust-park: #60 parked', 'trust-park: parked 1, skipped 0']);
+    });
+
+    it('a trusted copy of the comment suppresses a second one; the label still goes back', () => {
+      const gh = snapGh([{ number: N, authorAssociation: 'NONE' }], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: JSON.stringify(trusted([{ body: trustParkComment(N) }])),
+      });
+      const logs = run(['--apply'], gh);
+      assert.deepEqual(writes(gh), [['issue', 'edit', '60', '--add-label', 'sdlc:needs-human']]);
+      assert.ok(logs.includes('trust-park: #60 parked (comment already present)'));
+    });
+
+    it('an untrusted comment carrying the fixed text does not suppress the comment', () => {
+      const gh = snapGh([{ number: N, authorAssociation: 'NONE' }], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: JSON.stringify([
+          { body: trustParkComment(N), authorAssociation: 'NONE' },
+          { body: trustParkComment(N) },
+        ]),
+      });
+      run(['--apply'], gh);
+      assert.deepEqual(writes(gh), [
+        ['issue', 'edit', '60', '--add-label', 'sdlc:needs-human'],
+        ['issue', 'comment', '60', '--body', trustParkComment(N)],
+      ]);
+    });
+
+    it('each verify-before-write skip writes nothing and logs the reason', () => {
+      const cases = [
+        [{ state: 'closed' }, 'issue is not open'],
+        [{ pullRequest: true }, 'is a pull request'],
+        [{ authorAssociation: 'MEMBER' }, 'author is trusted'],
+        [{ authorAssociation: null }, 'author association unknown'],
+        [{ authorAssociation: 'NONE', labels: [VOUCHED_LABEL] }, `now ${VOUCHED_LABEL}`],
+        [{ authorAssociation: 'NONE', labels: ['sdlc:hold'] }, 'now on sdlc:hold'],
+        [{ authorAssociation: 'NONE', labels: ['sdlc:needs-human'] }, 'already sdlc:needs-human'],
+        [{ authorAssociation: 'NONE', labels: [WIP_LABEL] }, `now ${WIP_LABEL}`],
+        [{ authorAssociation: 'NONE', labels: ['stage:intake'] }, 'now has a stage label'],
+        [{ authorAssociation: 'NONE', labels: [SHIPPED_LABEL] }, `now ${SHIPPED_LABEL}`],
+      ];
+      for (const [over, reason] of cases) {
+        const gh = snapGh([{ number: N, authorAssociation: 'NONE' }], {
+          [issueTrustKey(N)]: issueTrust(N, over),
+          [commentsKey(N)]: '[]',
+        });
+        const logs = run(['--apply'], gh);
+        assert.deepEqual(writes(gh), [], JSON.stringify(over));
+        assert.ok(logs.includes(`trust-park: #60 skipped — ${reason}`), logs.join('\n'));
+        assert.ok(logs.includes('trust-park: parked 0, skipped 1'), logs.join('\n'));
+      }
+    });
+
+    it('a failed re-read (issue or comments) writes nothing', () => {
+      for (const extra of [
+        { [commentsKey(N)]: '[]' },
+        { [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }) },
+        { [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }), [commentsKey(N)]: '{}' },
+      ]) {
+        const gh = snapGh([{ number: N, authorAssociation: 'NONE' }], extra);
+        const logs = run(['--apply'], gh);
+        assert.deepEqual(writes(gh), []);
+        assert.ok(logs.some((l) => l.startsWith('trust-park: #60 skipped — could not re-read #60')), logs.join('\n'));
+      }
+    });
+
+    it('a failed comment after the label is logged; the label alone stays', () => {
+      const base = snapGh([{ number: N, authorAssociation: 'NONE' }], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: '[]',
+      });
+      const gh = (args) => {
+        if (args[0] === 'issue' && args[1] === 'comment') {
+          base.calls.push(args);
+          throw new Error('rate limited\nmore');
+        }
+        return base(args);
+      };
+      gh.calls = base.calls;
+      const logs = [];
+      runSdlc(['trust-park', '--apply'], { gh, log: (m) => logs.push(m) });
+      assert.deepEqual(writes(base).map((c) => c[1]), ['edit', 'comment']);
+      assert.ok(logs.includes('trust-park: #60 parked (comment not posted — rate limited)'), logs.join('\n'));
+    });
+
+    it('a failed label write posts no comment and moves on', () => {
+      const base = snapGh([
+        { number: N, authorAssociation: 'NONE' }, { number: 61, authorAssociation: 'NONE' },
+      ], {
+        [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }),
+        [commentsKey(N)]: '[]',
+        [issueTrustKey(61)]: issueTrust(61, { authorAssociation: 'NONE' }),
+        [commentsKey(61)]: '[]',
+      });
+      const gh = (args) => {
+        if (args[0] === 'issue' && args[1] === 'edit' && args[2] === '60') {
+          base.calls.push(args);
+          throw new Error('forbidden');
+        }
+        return base(args);
+      };
+      gh.calls = base.calls;
+      const logs = [];
+      runSdlc(['trust-park', '--apply'], { gh, log: (m) => logs.push(m) });
+      assert.equal(writes(base).some((c) => c[1] === 'comment' && c[2] === '60'), false);
+      assert.ok(logs.includes('trust-park: #60 skipped — label write failed (forbidden)'));
+      assert.ok(logs.includes('trust-park: #61 parked'));
+      assert.ok(logs.includes('trust-park: parked 1, skipped 1'));
+    });
+  });
+
+  describe('computeLanes trust-park exemption', () => {
+    it('a zero-stage, untrusted, unvouched needs-human issue without wip is not a fault', () => {
+      const { integrity, enrol, enrolSkipped } = computeLanes([
+        issue(1, 'NONE', ['sdlc:needs-human']),
+        issue(2, null, ['sdlc:needs-human']),
+        issue(3, undefined, ['sdlc:needs-human', 'sdlc:hold']),
+      ]);
+      assert.deepEqual(integrity, []);
+      assert.deepEqual(enrol, []);
+      assert.deepEqual(enrolSkipped, { hold: 1, untrusted: 2, shipped: 0 });
+    });
+
+    it('the same labels on a trusted, vouched or wip issue stay a fault', () => {
+      const { integrity } = computeLanes([
+        issue(4, 'OWNER', ['sdlc:needs-human']),
+        issue(5, 'NONE', ['sdlc:needs-human', VOUCHED_LABEL]),
+        issue(6, 'NONE', ['sdlc:needs-human', WIP_LABEL]),
+      ]);
+      assert.deepEqual(integrity.map((v) => v.number), [4, 5, 6]);
+    });
+  });
+
+  describe('planVouch', () => {
+    const live = (over = {}) => ({
+      state: 'OPEN', isPullRequest: false, labels: [], authorAssociation: 'NONE', ...over,
+    });
+
+    it('refuses a pull request and a closed issue', () => {
+      assert.equal(planVouch(live({ isPullRequest: true })).action, 'refuse');
+      assert.equal(planVouch(live({ state: 'CLOSED' })).action, 'refuse');
+    });
+
+    it('is a no-op for a trusted author', () => {
+      assert.deepEqual(planVouch(live({ authorAssociation: 'OWNER' })), {
+        action: 'noop', reason: 'trusted', removePark: false, parkLeft: false,
+      });
+    });
+
+    it('vouches and removes a zero-stage trust park; an unknown association is untrusted', () => {
+      for (const authorAssociation of ['NONE', null]) {
+        assert.deepEqual(planVouch(live({ authorAssociation, labels: ['sdlc:needs-human'] })), {
+          action: 'edit', reason: null, removePark: true, parkLeft: false,
+        });
+      }
+    });
+
+    it('keeps a needs-human park beside a stage label, or on a shipped issue', () => {
+      for (const labels of [
+        ['stage:build', 'sdlc:needs-human'], [SHIPPED_LABEL, 'sdlc:needs-human'],
+      ]) {
+        assert.deepEqual(planVouch(live({ labels })), {
+          action: 'edit', reason: null, removePark: false, parkLeft: true,
+        });
+      }
+    });
+
+    it('is a no-op when already vouched with nothing to remove', () => {
+      assert.deepEqual(planVouch(live({ labels: [VOUCHED_LABEL] })), {
+        action: 'noop', reason: 'vouched', removePark: false, parkLeft: false,
+      });
+      assert.deepEqual(planVouch(live({ labels: [VOUCHED_LABEL, 'stage:build', 'sdlc:needs-human'] })), {
+        action: 'noop', reason: 'vouched', removePark: false, parkLeft: true,
+      });
+      assert.deepEqual(planVouch(live({ labels: [VOUCHED_LABEL, 'sdlc:needs-human'] })), {
+        action: 'edit', reason: null, removePark: true, parkLeft: false,
+      });
+    });
+  });
+
+  describe('runSdlc vouch', () => {
+    const N = 70;
+    const run = (over, { isTTY = true, argv = [String(N)] } = {}) => {
+      const gh = fakeExec({ [issueTrustKey(N)]: issueTrust(N, over) });
+      const logs = [];
+      runSdlc(['vouch', ...argv], { gh, isTTY, log: (m) => logs.push(m) });
+      return { gh, logs };
+    };
+    const edits = (gh) => gh.calls.filter((c) => c[0] === 'issue' && c[1] === 'edit');
+    const REFUSAL =
+      'vouch refused: run it yourself in a terminal — vouching is a human\'s decision and '
+      + 'automation never does it';
+
+    it('refuses without a terminal before any gh call', () => {
+      for (const isTTY of [false, null, 'yes', 1, () => false, () => 'yes']) {
+        const gh = fakeExec({ [issueTrustKey(N)]: issueTrust(N, { authorAssociation: 'NONE' }) });
+        assert.throws(
+          () => runSdlc(['vouch', String(N)], { gh, isTTY, log: () => {} }),
+          (err) => err instanceof SdlcError && err.message === REFUSAL,
+        );
+        assert.deepEqual(gh.calls, [], String(isTTY));
+      }
+    });
+
+    it('refuses a bad or missing argument before any gh call', () => {
+      for (const argv of [[], ['x'], ['7a']]) {
+        const gh = fakeExec({});
+        throwsSdlc(() => runSdlc(['vouch', ...argv], { gh, isTTY: true, log: () => {} }),
+          /expected an issue number/);
+        assert.deepEqual(gh.calls, []);
+      }
+    });
+
+    it('refuses a pull request, a closed issue and an unreadable issue, writing nothing', () => {
+      for (const [over, re] of [
+        [{ authorAssociation: 'NONE', pullRequest: true }, /^vouch refused: #70 is a pull request/],
+        [{ authorAssociation: 'NONE', state: 'closed' }, /^vouch refused: #70 is not open/],
+      ]) {
+        const gh = fakeExec({ [issueTrustKey(N)]: issueTrust(N, over) });
+        throwsSdlc(() => runSdlc(['vouch', String(N)], { gh, isTTY: true, log: () => {} }), re);
+        assert.deepEqual(edits(gh), []);
+      }
+      const gh = fakeExec({});
+      throwsSdlc(() => runSdlc(['vouch', String(N)], { gh, isTTY: true, log: () => {} }),
+        /^vouch refused: could not read #70/);
+      assert.deepEqual(edits(gh), []);
+    });
+
+    it('the CLI with piped stdin refuses (exit 1) without running gh', () => {
+      const cli = fileURLToPath(new URL('../sdlc/bindings/gh-issue/sdlc.mjs', import.meta.url));
+      // An empty PATH: any gh call would fail with ENOENT (exit 70), not this refusal.
+      const res = spawnSync(process.execPath, [cli, 'vouch', '1'], {
+        cwd: os.tmpdir(),
+        env: { SystemRoot: process.env.SystemRoot ?? '', PATH: '' },
+        input: '',
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 1, res.stderr);
+      assert.ok(res.stderr.startsWith(`sdlc: ${REFUSAL_TAG} ${REFUSAL}`), res.stderr);
+    });
+
+    it('accepts an injected terminal check that answers true', () => {
+      const { gh } = run({ authorAssociation: 'NONE' }, { isTTY: () => true });
+      assert.deepEqual(edits(gh), [['issue', 'edit', '70', '--add-label', VOUCHED_LABEL]]);
+    });
+
+    it('a trusted author is a logged no-op', () => {
+      const { gh, logs } = run({ authorAssociation: 'COLLABORATOR' });
+      assert.deepEqual(edits(gh), []);
+      assert.deepEqual(logs, ['vouch: #70 is by a trusted author — nothing to do']);
+    });
+
+    it('removes the trust park in the same single edit', () => {
+      const { gh, logs } = run({ authorAssociation: 'NONE', labels: ['sdlc:needs-human'] });
+      assert.deepEqual(edits(gh), [[
+        'issue', 'edit', '70', '--add-label', VOUCHED_LABEL, '--remove-label', 'sdlc:needs-human',
+      ]]);
+      assert.deepEqual(logs, ['vouch: #70 vouched; trust park removed']);
+    });
+
+    it('accepts #N and vouches an unparked issue; an unknown association counts as untrusted', () => {
+      const { gh, logs } = run({ authorAssociation: null }, { argv: [`#${N}`] });
+      assert.deepEqual(edits(gh), [['issue', 'edit', '70', '--add-label', VOUCHED_LABEL]]);
+      assert.deepEqual(logs, ['vouch: #70 vouched']);
+    });
+
+    it('a staged, parked issue gets the vouch only; the park is left and said so', () => {
+      const { gh, logs } = run({ authorAssociation: 'NONE', labels: ['stage:build', 'sdlc:needs-human'] });
+      assert.deepEqual(edits(gh), [['issue', 'edit', '70', '--add-label', VOUCHED_LABEL]]);
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /^vouch: #70 vouched; sdlc:needs-human left in place — /);
+    });
+
+    it('already vouched with nothing to remove is a logged no-op', () => {
+      const { gh, logs } = run({ authorAssociation: 'NONE', labels: [VOUCHED_LABEL] });
+      assert.deepEqual(edits(gh), []);
+      assert.deepEqual(logs, [`vouch: #70 already ${VOUCHED_LABEL} — nothing to do`]);
+    });
+  });
+
+  describe('digest awaiting-approval line', () => {
+    const DIGEST_SNAP = 'issue list --state open --json number,labels --limit 200';
+    const runDigest = (gh) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-digest-test-'));
+      const statePath = path.join(dir, 'last-digest.json');
+      try {
+        const logs = [];
+        runSdlc(['digest', '--state', statePath], { gh, log: (m) => logs.push(m) });
+        const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        return { logs, saved };
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    const nodes = [
+      { number: 5, authorAssociation: 'NONE', labels: ['sdlc:needs-human'] },
+      { number: 3, authorAssociation: 'FIRST_TIMER', labels: ['sdlc:hold'] },
+      { number: 4, authorAssociation: 'NONE', labels: [VOUCHED_LABEL] },
+      { number: 6, labels: ['stage:build'] },
+      { number: 7, authorAssociation: undefined },
+    ];
+    const snap = (list) => JSON.stringify(list.map((n) => ({
+      number: n.number, labels: (n.labels ?? []).map((name) => ({ name })),
+    })));
+
+    it('lists open, positively untrusted, unvouched issues right after the hold line', () => {
+      const gh = fakeExec({ [DIGEST_SNAP]: snap(nodes), [graphqlKey('OPEN')]: graphqlPage(nodes) });
+      const { logs, saved } = runDigest(gh);
+      const hold = logs.findIndex((l) => l.startsWith('hold:'));
+      assert.equal(logs[hold + 1], 'awaiting approval: #3, #5');
+      // The persisted state keeps its existing fields only.
+      assert.deepEqual(Object.keys(saved).sort(), ['at', 'current', 'hold', 'parked']);
+    });
+
+    it('also lists a staged or locked untrusted, unvouched issue that trust-park leaves alone', () => {
+      const list = [
+        { number: 8, authorAssociation: 'NONE', labels: ['stage:build'] },
+        { number: 9, authorAssociation: 'CONTRIBUTOR', labels: ['stage:intake', WIP_LABEL] },
+        { number: 10, authorAssociation: 'NONE', labels: ['stage:build', VOUCHED_LABEL] },
+      ];
+      const gh = fakeExec({ [DIGEST_SNAP]: snap(list), [graphqlKey('OPEN')]: graphqlPage(list) });
+      assert.ok(runDigest(gh).logs.includes('awaiting approval: #8, #9'));
+    });
+
+    it('says none when every author is trusted or vouched', () => {
+      const list = [nodes[2], nodes[3]];
+      const gh = fakeExec({ [DIGEST_SNAP]: snap(list), [graphqlKey('OPEN')]: graphqlPage(list) });
+      assert.ok(runDigest(gh).logs.includes('awaiting approval: none'));
+    });
+
+    it('says unavailable when associations could not be read', () => {
+      const gh = fakeExec({ [DIGEST_SNAP]: snap(nodes) });
+      const { logs } = runDigest(gh);
+      const hold = logs.findIndex((l) => l.startsWith('hold:'));
+      assert.equal(logs[hold + 1], 'awaiting approval: unavailable');
+      assert.equal(logs.some((l) => l.startsWith('deps:') || l.startsWith('trust:')), false);
+    });
+
+    it('computeDigest carries the list, or null when trust is unavailable', () => {
+      const issues = nodes.map((n) => ({ ...n }));
+      assert.deepEqual(computeDigest(issues).awaitingApproval, [3, 5]);
+      assert.equal(computeDigest(issues, null, { trustAvailable: false }).awaitingApproval, null);
+    });
+  });
+
+  describe('usage', () => {
+    it('lists trust-park and vouch', () => {
+      const logs = [];
+      runSdlc(['--help'], { log: (m) => logs.push(m) });
+      assert.match(logs.join('\n'), /sdlc trust-park \[--apply\]/);
+      assert.match(logs.join('\n'), /sdlc vouch +<issue>/);
+    });
   });
 });

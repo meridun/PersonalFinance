@@ -34,7 +34,8 @@ The framework is delivered in three layers of decreasing normativity. Every proj
    - **bindings** (`sdlc/bindings/<name>/BINDING.md`) — one per substrate, each filling the
      operation contract in [`sdlc/bindings/README.md`](../sdlc/bindings/README.md): `gh-issue`,
      `ado-feature`, `ado-pbi`; picked, not edited;
-   - **profile** (`sdlc/PROFILE.md`) — the fork's bindings and keys; the only file a fork writes.
+   - **profile** (`.sdlc/PROFILE.md` when it exists, otherwise `sdlc/PROFILE.md`) — the fork's
+     bindings and keys; the only file a fork writes.
    A fork with write access copies the tree (per [Development_SdlcAdoption.md](Development_SdlcAdoption.md)); a **read-only
    consumer transcribes**: an agent reads this repo, compares against the local implementation,
    and ports the contract language by hand into whatever the local harness accepts (Copilot agent
@@ -219,7 +220,8 @@ files clean) rather than "lint clean" — declare which in the profile so the ga
 
 ## The conformance profile
 
-Each fork keeps one file — `sdlc/PROFILE.md`, filled from the shipped template
+Each fork keeps one file — `.sdlc/PROFILE.md` at the repository root, or `sdlc/PROFILE.md` when
+there is no `.sdlc/PROFILE.md`, filled from the shipped template
 ([`sdlc/PROFILE.md`](../sdlc/PROFILE.md)) — stating its bindings. It is **externalized
 configuration**, not documentation: every `<KEY>` a core prompt names resolves at runtime to a row
 of the profile's § Keys, and `BINDING` names which `bindings/<name>/BINDING.md` resolves the
@@ -236,7 +238,7 @@ Spec version: <framework tag>
 | PROJECT · REPO_PATH · WORKER_AGENT · DEFAULT_BRANCH · PROD_BRANCH · WORKTREE_ROOT | … |
 | BUILD_CMD · TEST_CMD · FULL_SUITE_CMD · LINT_CMD · SMOKE_CMD | … |
 | LANG_CONVENTIONS · INVARIANTS · DECISION_RECORD · DOCS_SINKS | … |
-| optional: DESIGN_ARTIFACTS · KNOWN_ENV_LIMITS · LINT_RATCHET_CMD · DEP_AUDIT_CMD · MIGRATIONS_DIR (+ down/up/dump) · DOCS_ROOT · DOC_DOMAINS · SDLC_DOCS · DOCS_SKILL · LESSONS_DIR · TOKEN_TOOL | unbound = the lane step is skipped |
+| optional: DESIGN_ARTIFACTS · KNOWN_ENV_LIMITS · LINT_RATCHET_CMD · DEP_AUDIT_CMD · MIGRATIONS_DIR (+ down/up/dump) · DOCS_ROOT · DOC_DOMAINS · SDLC_DOCS · DOCS_SKILL · LESSONS_DIR · TOKEN_TOOL · VERIFY_STANCE · AUDIT_STANCE · TELEMETRY_ENV | unbound = the lane step is skipped |
 | optional caps: PASS_TOKEN_CAP · PASS_DURATION_CAP_MIN · CYCLE_TOKEN_CAP | unbound = no cap |
 ## Variation points
 - Spine: intake → design → queued → build → verify → audit → ready → shipping → complete
@@ -252,8 +254,8 @@ Spec version: <framework tag>
 
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
-Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/f1410c2/docs/Development_SdlcProfileExample_AdoPbi.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
+Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoPbi.md)
 (single-repo Azure DevOps PBIs).
 
 The "known deviations" line is load-bearing: fork-per-project means divergence is legitimate, but
