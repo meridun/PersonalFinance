@@ -24,8 +24,8 @@ Prior work first: a clean audit report that already exists — even for the curr
 evidence, not a pass. Re-audit (README WORK, *Existing work is evidence, not proof*) and note in the
 emit body where the new result agrees or disagrees with it. Then:
 
-Apply the `security-executor` role's checklist **inline**, adversarially (see
-`.github/agents/security-executor.agent.md`). Never spawn it.
+Apply `<AUDIT_STANCE>` **inline**, adversarially. Never spawn or delegate it. Skip this when
+`<AUDIT_STANCE>` is unbound.
 
 - **Fetch build's branch** (`<type>/<issue#>-<slug>`, named in verify's ADVANCE comment) and diff it
   against `origin/<DEFAULT_BRANCH>` (fetch first — the diff must be against current
@@ -37,8 +37,10 @@ Apply the `security-executor` role's checklist **inline**, adversarially (see
   wave a commit through because verify authored it.
   - **No-branch fallback** (built outside the pipeline, already merged): reconstruct the diff from the
     introducing commits verify named (`git log -S`/`--grep`), scoped to the issue's files, so you audit
-    the *change* and not the whole repo. Note in the report that you reviewed the isolated diff on
-    `<DEFAULT_BRANCH>` with no feat branch.
+    the *change* and not the whole repo, **plus** the host branch verify cut
+    (`test/<issue#>-<slug>`, named in verify's report) diffed against `origin/<DEFAULT_BRANCH>` —
+    its marker commit and any tests verify added. Note in the report that you reviewed the
+    introducing commits plus the host branch's diff.
 - **Review the diff inline, read-only**, against:
   - **Authorization** at every trust boundary — does each state-changing path check the actor may do it?
   - **Input validation** of all externally-supplied data; **injection** surfaces (SQL / command /
@@ -70,6 +72,13 @@ Apply the `security-executor` role's checklist **inline**, adversarially (see
   `stage:ship`, remove `sdlc:wip`. Comment the **audit report**: what was reviewed — including the
   **branch HEAD SHA the diff was taken at** (ship checks later commits against it) — findings with
   severity, and anything ship should carry into the docs fan-out (e.g. a security-relevant rule).
+  Pass that same full SHA to `emit` as its **audited-SHA input** (gh-issue: `--audited-sha <sha>`;
+  on the no-branch fallback it is the host branch head): the outcome records it as the audited
+  head, and the op refuses, writing nothing, when the branch's remote head is no longer that SHA or
+  cannot be read — your claim stays live. On a
+  mismatch (a push landed after your review), re-review the diff at the new head once and emit
+  again with its SHA; a second mismatch is a **PARK** (someone keeps pushing to a branch under
+  audit). An unreadable head that persists after one retry is a PARK too.
 - **BOUNCE → `stage:build`** — a blocking, fixable defect: a missing authz check, unvalidated input, an
   injection surface, a single-actor assumption, an invariant violation. Swap `stage:audit` →
   `stage:build`, remove `sdlc:wip`, comment the specific finding (**file:line** + fix direction).
@@ -95,7 +104,9 @@ no `→` in a shell; EMIT only via `sdlc emit`, per the core loop):
   (build → verify → audit) so the fix is re-tested and re-audited. A security fix legitimately laps the
   loop — that's the cost of correctness, not a kink.
 - **Review the diff, not the world.** Scope to what the branch changed vs `<DEFAULT_BRANCH>`; full-repo
-  audits are a separate, human-initiated activity.
+  audits are a separate, human-initiated activity. A security-sensitive weakness you notice
+  outside the diff is not a discovery: PARK with a comment that names no detail of it, and give
+  the detail only to the dispatcher (README WORK, *Discoveries*).
 - **Prior work is re-checked, not trusted.** An existing report is re-audited, never skipped on
   (README WORK); a trusted human's rewind comment says where to look first. Evidence that the work
   already shipped (merged PR) → PARK with the evidence for a human to close.

@@ -8,7 +8,7 @@ home and everything tracker-, topology-, or project-specific lives in a file you
 |---|---|---|
 | **Core** — the universal worker loop, the lane prompts, the dispatcher protocol | this `README.md`, `lanes/*.md`, `dispatch.md` | nobody, on adoption — port fixes upstream instead |
 | **Binding** — how the abstract tracker/code-host operations are performed on one substrate | `bindings/<name>/BINDING.md` (+ that binding's deterministic core, if any) | nobody, on adoption — pick one; declare deviations in the profile |
-| **Profile** — this project's bindings: which binding, every `<KEY>`, the variation points, known deviations | `PROFILE.md` | **you** — the only file adoption fills |
+| **Profile** — this project's bindings: which binding, every `<KEY>`, the variation points, known deviations | `.sdlc/PROFILE.md` at the repository root when it exists, otherwise `PROFILE.md` here (the shipped blank template) | **you** — the only file adoption fills |
 
 Core text never names a tracker command. Where the core needs the tracker or code host it names
 an **abstract operation** in backticks — `claim`, `emit`, `dep-edge`, `dup-search`, … — and the
@@ -17,17 +17,26 @@ ritual). The contract every binding must fill is [`bindings/README.md`](bindings
 
 > **Resolution rules (binding on every reader).**
 >
+> - **The profile** is `.sdlc/PROFILE.md` at the repository root when that file exists,
+>   otherwise `sdlc/PROFILE.md`. "`PROFILE.md`" and "the profile" anywhere in this tree mean the
+>   file this rule resolves to; where `.sdlc/PROFILE.md` exists, `sdlc/PROFILE.md` is only the
+>   blank template and is never read for values.
 > - `<KEY>` — anything in angle brackets is a **profile key**; its value is the matching row of
->   `PROFILE.md` § Keys. Prompts are not edited to fill them (a fork *may* inline-substitute; the
->   profile stays authoritative either way). An unbound optional key means *the step it gates is
->   skipped, not improvised.*
+>   the profile's § Keys. Prompts are not edited to fill them (a fork *may* inline-substitute; the
+>   profile stays authoritative either way). A key bound to a derivation rule rather than a literal
+>   (e.g. a path read from `git worktree list`) is resolved by applying the rule; the dispatcher
+>   resolves it once per cycle and inlines the literal value in each worker prompt, and whoever
+>   fills a pasted or registered prompt (`dispatch.md`, `focus.md`, `attended.md`) writes the
+>   literal value too — for a derived `REPO_PATH`, the main checkout's path. An unbound optional
+>   key means *the step it gates is skipped, not improvised.*
 > - `` `op` `` — an abstract operation; its concrete form is the matching row of the bound
 >   binding's `BINDING.md` (`<BINDING>` names it). CLI-first: when the binding ships a
 >   deterministic core, use its one-shot for the op and never re-derive the state math by hand.
 >   `sdlc …` anywhere in this tree means `<SDLC_CLI> …`.
-> - **Read order for a worker:** this README → `PROFILE.md` → `bindings/<BINDING>/BINDING.md` →
->   `lanes/<lane>.md`. The dispatcher reads the same three, then `dispatch.md`; a focused run
->   adds `focus.md`, and an attended session adds `focus.md` then `attended.md`.
+> - **Read order for a worker:** this README → the profile (`.sdlc/PROFILE.md` if it exists, else
+>   `sdlc/PROFILE.md`) → `bindings/<BINDING>/BINDING.md` → `lanes/<lane>.md`. The dispatcher
+>   reads the same three, then `dispatch.md`; a focused run adds `focus.md`, and an attended
+>   session adds `focus.md` then `attended.md`.
 > - **"Issue"** in this tree means *the work item the binding designates as the pipeline's unit*
 >   — a GitHub issue, an ADO Feature, an ADO PBI. `#<n>` / `<issue#>` is its identifier in
 >   whatever form the binding gives it.
@@ -200,6 +209,27 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
      (`git rev-parse --abbrev-ref HEAD`) and restore exactly it before EMIT — never `<PROD_BRANCH>`
      (release, off-limits) and never a guessed default. Never stash, discard, or overwrite
      uncommitted files you didn't create (human WIP); if they genuinely block the work, PARK.
+   - **Discoveries (build, verify, audit).** An unrelated defect you notice is neither fixed in
+     this change nor dropped. While you still own the claim, before EMIT, file it with `discover`:
+     write the entries (title, a one-paragraph body naming the evidence — path, command,
+     observation — and an optional `duplicate_of`), run it once without applying to see the
+     dup-search candidates, set `duplicate_of` for a real duplicate, then apply. Each entry
+     becomes a new `stage:intake` issue on `sdlc:hold`, linked to this one (filed held in one
+     write, so it is never eligible before a human releases it by removing the hold), or a note
+     on the duplicate; at most the binding's cap is filed per pass and the rest is reported as
+     overflow. A discovery never changes this item's outcome, stage or lock. Where the binding
+     has no `discover` op, list the discoveries in the emit body only (gh-issue:
+     `sdlc discover <issue> <run-id> <file>`, then again with `--apply`).
+
+     **A security-sensitive finding is not a discovery.** An exploitable weakness you notice
+     outside this change never goes to `discover` and never into the emit body's
+     `### Discoveries` list, because both are tracker text and the tracker may be public. PARK
+     this item instead, with a comment that names no detail of the finding (no path, command,
+     symptom or weakness class), only that a finding is held for the owner. Give the detail only
+     in your reply to the dispatcher, in the result block's `held_finding` field (STOP), never in
+     tracker text: not a comment, the emit body, a filed issue, a commit message or a branch
+     name. The dispatcher writes it to a private, untracked local sink (`held-finding`;
+     `dispatch.md` per-lane step 4), and its digest names only where the finding is held.
 3. **EMIT exactly one outcome** — ADVANCE, BOUNCE, or PARK (build also defines CONTINUE, intake
    CLOSE) — never silent. **Every outcome releases the lock** (`sdlc:wip` off) on the way out.
 
@@ -222,8 +252,15 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
    bounce for a *different* failure class (e.g. earlier bounces were red tests, this one is a
    merge conflict) starts its own count.
 
-   **The outcome is one operation — `emit <issue> <run-id> <OUTCOME> [--to <stage>]` with your
-   judgment body.** The op must (a) record a **machine-parseable outcome marker** (`sdlc:emit
+   **Name the failure class.** Where the binding's `emit` records one, a BOUNCE or CONTINUE
+   whose lane names a failure class (red tests, a merge conflict, missing red evidence, …)
+   passes it as the outcome's class: the lane's name for it, kebab-cased (`red-tests`,
+   `merge-conflict`). A class is a category name only. It never carries finding detail, and
+   never a security-sensitive specific. The dispatcher's progress check (`dispatch.md` step 4)
+   reads it to spot one failure recurring across passes.
+
+   **The outcome is one operation — `emit <issue> <run-id> <OUTCOME> [--to <stage>]
+   [--class <slug>]` with your judgment body.** The op must (a) record a **machine-parseable outcome marker** (`sdlc:emit
    <run-id> <OUTCOME>` as the first line of the outcome record — the signal claim-verify and the
    reaper use to tell a settled claim from a live one), (b) do the marker math atomically — stage
    swap for ADVANCE/BOUNCE, **validated against the stage graph** so illegal jumps and hand-typed
@@ -234,6 +271,9 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
    race to your ghost (the phantom-lock bug). CLI-less forks perform the same three steps by hand,
    marker line first — except that ship's terminal ADVANCE first adds the shipped marker on its
    own and stops, with nothing else written, if that fails.
+
+   A pass that recorded discoveries lists them in the emit body under `### Discoveries`, one
+   line each: the title, and the issue it was filed as or noted on, or `overflow` / `unfiled`.
 
    Leave the worktree in place (dispatcher maintenance prunes worktrees for merged/dead branches,
    and build's CONTINUE resumption depends on reaped issues keeping theirs).
@@ -249,6 +289,20 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
      ADVANCE, `"build"` after a build CONTINUE or a bounce to build, unchanged lane for PARK);
      `null` for IDLE and CLOSE.
    - Idle pass: `{"issue": null, "outcome": "IDLE", "next_stage": null, "notes": ""}`.
+   - `discoveries` *(optional)*: an array with one object per discovery this pass recorded
+     (WORK, *Discoveries*): `{"title": "…", "body": "…", "issue": 12, "result": "filed"}`, where
+     `issue` is the filed, noted or already-existing issue (`null` when none) and `result` is
+     `filed` | `noted` | `existing` | `overflow` | `unfiled` (`filed`: filed on `sdlc:hold`,
+     awaiting a human to remove it; `unfiled`: no `discover` op in this binding). Absent or
+     empty means no discoveries and is a no-op for the dispatcher; the field never changes how
+     `outcome` or `next_stage` is read.
+   - `head` *(optional)*: the 7 to 40 hex SHA of the issue branch head this pass pushed (build,
+     verify and ship set it whenever they push). The dispatcher's post-pass check compares it with the
+     remote (`dispatch.md` per-lane step 4). Absent means no push to check.
+   - `held_finding` *(optional)*: the detail of a held security-sensitive finding, set only on
+     the PARK that holds one (WORK, *Discoveries*). Only the dispatcher reads it: it writes the
+     detail to its private sink and never repeats it. Absent means none.
+   - Neither optional field changes how `outcome` or `next_stage` is read.
    - The block is always the **last** element of the reply, exactly one per reply. A lane a project
      configures to process multiple items in one pass returns an **array** of result objects, one
      per item.
@@ -338,7 +392,7 @@ literal prefix `[NEEDS CLARIFICATION:` **in plain prose**, not a judgment each l
 
 | File | Stage | Notes |
 |---|---|---|
-| [`PROFILE.md`](PROFILE.md) | — | **the one file adoption fills**: binding choice, every `<KEY>`, variation points, deviations |
+| [`PROFILE.md`](PROFILE.md) | — | the profile template — **the one file adoption fills**, in place or as `.sdlc/PROFILE.md` at the repository root (which then takes precedence): binding choice, every `<KEY>`, variation points, deviations |
 | [`bindings/`](bindings/README.md) | — | the operation contract + one directory per substrate (`gh-issue`, `ado-feature`, `ado-pbi`) |
 | [`dispatch.md`](dispatch.md) | *(dispatcher — runs every lane)* | scheduled task; git/worktree maintenance + per-lane fan-out |
 | [`focus.md`](focus.md) | *(dispatcher — one cycle filtered to one issue)* | manual, on request; a thin delta over `dispatch.md` |

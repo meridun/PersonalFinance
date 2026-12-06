@@ -14,9 +14,9 @@ The `gh-issue` binding's marker substrate: every `stage:*` / `sdlc:*` / `priorit
 | `stage:audit` | `#b60205` | Awaiting read-only security/invariant review. |
 | `stage:ship` | `#0052cc` | Awaiting docs fan-out + PR. |
 | `sdlc:wip` | `#d93f0b` | Per-issue lock. Machine-owned, volatile. Paired with an `sdlc:claim` comment. |
-| `sdlc:needs-human` | `#e99695` | Parked — a worker needs a human decision. Automation never advances it. |
-| `sdlc:hold` | `#000000` | Human keep-off. No worker touches it. |
-| `sdlc:vouched` | `#0e8a16` | Human-set: work this issue although its author is not trusted (`BINDING.md` §3). Vouches for the issue, never its comments. Automation never sets it. |
+| `sdlc:needs-human` | `#e99695` | Parked — a worker needs a human decision. Automation never advances it. Also the **trust park**: `sdlc trust-park` adds it (with one fixed comment) to an open issue by an untrusted author that has no `stage:*` label, no `sdlc:wip` and no `sdlc:shipped` and is not `sdlc:vouched` or `sdlc:hold`, so the wait for approval is visible (`BINDING.md` §3). Only an issue with no stage label, no live lock and no `sdlc:shipped` is parked this way. |
+| `sdlc:hold` | `#000000` | Human keep-off. No worker touches it. `sdlc discover` sets it on each issue it files; a human removes it to release the issue into its lane. |
+| `sdlc:vouched` | `#0e8a16` | Human-set: work this issue although its author is not trusted (`BINDING.md` §3). Vouches for the issue, never its comments. Set by a human with `sdlc vouch <n>` (which also lifts the trust park) or by hand. Automation never sets it. |
 | `sdlc:shipped` | `#8250df` | Shipped, awaiting merge: ship's terminal ADVANCE (`sdlc emit`) adds it first, then removes `stage:ship` (if the label does not exist, the emit refuses before writing anything); Step 0b enrolment and `stage-repair` leave the issue alone. The merge closes the issue with the label on; a reopened issue keeps it and is not enrolled until a human removes it. A CLI transition that adds a stage label drops it; otherwise a human removes it (PR closed unmerged or needing rework). |
 | `priority:critical` | `#b60205` | Claimed first within a lane. |
 | `priority:medium` | `#fbca04` | Default priority. |
@@ -60,8 +60,9 @@ enforces (`sdlc/dispatch.md` Step 0b). **Zero** stage labels makes an issue invi
 forever (a triage escapee that will never be built or closed): the dispatcher auto-repairs it to
 `stage:intake` (`sdlc stage-repair`, verify-before-write) — intake is the safe re-entry, re-routing
 or reconciling from there. Only a trusted or vouched issue not on `sdlc:hold` and not
-`sdlc:shipped` is repaired; an untrusted, unvouched issue with no stage label is left alone and is
-not an integrity fault. The post-ship window is the shipped case: ship's terminal ADVANCE adds
+`sdlc:shipped` is repaired. An untrusted, unvouched issue with no stage label is not enrolled
+and is not an integrity fault; `sdlc trust-park` parks it visibly (`sdlc:needs-human`) until a
+human approves it with `sdlc vouch`. The post-ship window is the shipped case: ship's terminal ADVANCE adds
 `sdlc:shipped` before it removes `stage:ship` (a missing label makes the emit refuse with
 nothing written), and the merge closes the issue. A shipped issue is never enrolled, however
 long its PR waits. Nothing clears a stale `sdlc:shipped` automatically: if the PR is closed
@@ -74,7 +75,13 @@ make an issue eligible in two lanes at once — two workers could claim it in on
 dispatcher parks it (`sdlc:needs-human`) for a human to pick: a snapshot can't adjudicate the
 right stage. `sdlc:wip` or `sdlc:needs-human` on a zero-stage issue means a worker died
 mid-transition; the same repair applies, unless the issue carries `sdlc:shipped` (then it stays
-on the integrity list for a human).
+on the integrity list for a human). One exception: `sdlc:shipped` + `sdlc:needs-human` without
+`sdlc:wip` on a zero-stage issue is a failed post-pass ship check's park (`sdlc post-check`,
+`sdlc/dispatch.md` per-lane step 4). It is not an integrity fault and stays off the list; the
+human answers the park before merging. The trust park is the other exception: `sdlc:needs-human`
+without `sdlc:wip` on a zero-stage issue whose author is untrusted and that is not `sdlc:vouched`
+is waiting for a human's `sdlc vouch`, not a fault; once vouched (the park lifted) the next cycle
+enrols it at `stage:intake`.
 
 The runtime check is a **hand-edit backstop**: the reference CLI's transition validation never
 creates a zero/dual-stage state, but labels edited by hand or by tooling outside the CLI still

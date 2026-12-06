@@ -58,7 +58,8 @@ Two different delegation regimes, deliberately kept separate:
   worker that yields mid-task strands its issue under `sdlc:wip`. There, role names mean "apply
   this stance inline", and cost-tiering happens one level up: the **dispatcher** sets each lane
   worker's `model` (see `sdlc/dispatch.md`). The verify and audit lanes inline the
-  `verifier` / `security-executor` stances respectively.
+  `verifier` / `security-executor` stances respectively, bound as `VERIFY_STANCE` /
+  `AUDIT_STANCE` in this repo's profile (`.sdlc/PROFILE.md`).
 
 **Dispatcher sizing:** keep the dispatcher itself sonnet-class even though its steps are mostly
 CLI-scripted (`sdlc cycle-prep`, i.e. `mint/maint-lock/lanes/gate/git-maint/…`, then `digest`) — a dispatch failure is systemic (it

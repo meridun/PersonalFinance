@@ -2,8 +2,9 @@
 
 The minimal shape most forks start from: one GitHub repository, issues as the tracker, the
 reference CLI installed, the collapsed spine tail. Distilled from a live single-repo adoption;
-the project name is genericized to `acme`. A filled copy of [`sdlc/PROFILE.md`](../sdlc/PROFILE.md);
-bindings per [Development_SdlcComposability.md](Development_SdlcComposability.md).
+the project name is genericized to `acme`. A filled profile, like this repository's own
+[`.sdlc/PROFILE.md`](../.sdlc/PROFILE.md); bindings per
+[Development_SdlcComposability.md](Development_SdlcComposability.md).
 
 Spec version: `model-repo v0.1.0`
 
@@ -12,7 +13,7 @@ Spec version: `model-repo v0.1.0`
 | Key | Value |
 |---|---|
 | `BINDING` | `gh-issue` |
-| `SDLC_CLI` | `node sdlc/bindings/gh-issue/sdlc.mjs` |
+| `SDLC_CLI` | `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` |
 | `SPEC_VERSION` | `model-repo v0.1.0` |
 | `PROJECT` | `acme` |
 | `REPO_PATH` | `C:\work\acme` |
@@ -42,6 +43,8 @@ Spec version: `model-repo v0.1.0`
 | `LESSONS_DIR` | `docs/lessons` |
 | `PASS_TOKEN_CAP` · `PASS_DURATION_CAP_MIN` · `CYCLE_TOKEN_CAP` | *(none)* |
 | `TOKEN_TOOL` | *(none)* |
+| `VERIFY_STANCE` · `AUDIT_STANCE` | *(none)* |
+| `TELEMETRY_ENV` | *(none)* |
 
 ## Variation points
 
