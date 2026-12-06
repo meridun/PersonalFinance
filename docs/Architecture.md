@@ -191,9 +191,13 @@ stay out of the primary user's income and spending.
   output says so (`merged_boundary` in `--json`, beside `removed`). `pf txn set-owner`
   likewise refuses setting the override a transaction already has, and clearing one it does not
   have.
-- **Carried balance (decided; deferred to issue #25; reports state it is not included).** The account balance
-  carried across an owner-change boundary is treated as a cross-owner transfer from the old
-  owner to the new owner, unless it is zero. It is derived in reports, never stored as a row.
+- **Carried balance.** The account balance carried across an owner-change boundary is treated
+  as a cross-owner transfer from the old owner to the new owner, unless it is zero. It is
+  derived in reports, never stored as a row: `pf report owner-ledger` shows it as a `carried`
+  row dated on the boundary (see "Reports"). The amount is the sum of every transaction posted
+  before the boundary, whatever its owner override; an override moves only its own transaction
+  and never changes the carried amount. No opening balance is stored, so when an account's
+  history starts after it was opened the carried amount omits that unknown opening balance.
 - **Owners are never created implicitly.** `pf account add --owner NAME` and every `--owner`
   filter require an existing owner; an unknown name is an error (it lists no other owners), so
   a typo cannot start a new owner. Omitting `--owner` on `account add` means the default owner.
@@ -263,7 +267,10 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
   owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
   period; positive means the first-named owner is owed. `--owner` keeps the pairs involving
-  that owner. The carried balance at owner changes is not included yet (issue #25).
+  that owner. Rows are labelled `kind`: `transfer` for a linked transfer, `carried` for the
+  balance carried at an owner change (one row per boundary and currency, dated on the boundary,
+  naming the account, with no transaction ids; a negative balance runs from the new owner to
+  the old). Spending and cash flow are flows and have no carried rows.
 
 ## Categories and rules
 

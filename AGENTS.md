@@ -32,7 +32,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
 | `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded (`pf report spending`) |
 | `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's, excluding linked transfers (`pf report cashflow`) |
-| `report_owner_ledger` | read | linked transfers between different derived owners, with a running balance per owner pair and currency; the carried balance at owner changes (#25) is not included (`pf report owner-ledger`) |
+| `report_owner_ledger` | read | linked transfers between different derived owners (`kind: transfer`) and the balance carried at each owner change (`kind: carried`), with a running balance per owner pair and currency (`pf report owner-ledger`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
