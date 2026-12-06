@@ -120,7 +120,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
 `migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
-`migrations/006_account_rebind.sql`, `migrations/007_tag.sql`:
+`migrations/006_account_rebind.sql`, `migrations/007_tag.sql`,
+`migrations/008_balance.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -136,12 +137,35 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
+| `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
-Deliberately absent for now: balances/snapshots, holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
+Deliberately absent for now: holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
 not in the database at all: they live in the owner's private rules file.
+
+## Balance snapshots
+
+A snapshot records what an account held at the end of a date. It is a stored fact, never derived
+from transactions, and it never creates or changes one.
+
+- **Sources.** `statement`: the ledger balance an import stated (OFX/QFX `LEDGERBAL`, or the
+  closing balance and period end of an agent extraction passed to `import_extraction`), recorded
+  inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
+  record none. `manual`: `pf balance add --account --date --amount` (amount in the account's
+  currency, ledger sign, date not in the future). `backfill` is reserved for a later historical
+  balance import.
+- **Never overwritten.** At most one row per account, date and source, and the first one wins.
+  A different balance for a taken key is refused (hand entry) or kept with a warning (import);
+  the same value is a no-op. Triggers refuse every update and every replace.
+- **Removal.** `pf balance remove --account --date [--source manual|backfill]` removes a
+  hand-entered or backfilled row so it can be entered again. A `statement` row can never be
+  removed or changed (a trigger enforces it), so a wrong balance from an agent extraction can
+  only be corrected by restoring a backup. Removal is CLI-only: there is no MCP tool for it.
+- **Reading.** `pf balance list [--account]` (read-only connection). The import result carries a
+  `balance_snapshot` key (also through the MCP import tools) with the account id, date, minor
+  units, source and snapshot id, never an account number.
 
 ## Owners
 

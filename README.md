@@ -51,10 +51,10 @@ app follow [AGENTS.md](AGENTS.md).
 ## Status
 
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
-`004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`), config
+`004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`), config
 resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
-`pf category add|list|rename`, `pf tag add|list|rename`, `pf categorize`, `pf backup`,
+`pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category|set-tags`, `pf batch list`,
 `pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger`; MCP
@@ -116,6 +116,9 @@ pf txn set-category --txn 12 --txn 15 --category "Food:Coffee"
 pf tag add --name "reimbursable"
 pf txn set-tags --txn 12 --add "reimbursable"
 pf report spending --by tag
+# balance snapshots: statement imports record one; add or remove hand entries
+pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
+pf balance list
 ```
 
 `pf migrate` snapshots an existing database before applying pending migrations (and refuses
