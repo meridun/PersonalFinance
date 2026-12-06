@@ -17,6 +17,7 @@ Hub doc for PersonalFinance. Subsystem pages:
 | Integrations | one generic `external_ref` table, not a schema change per app |
 | Owners | first-class `owner` table; every account has one owner at a time, which can change on a date; totals are per owner (see "Owners") |
 | Categories | hierarchical, addressed by `:` paths; assigned by hand or by the owner's private rules file (first match wins), never stored in the repo (see "Categories and rules") |
+| Tags | flat labels orthogonal to the category tree: a transaction keeps one category and may carry any number of tags, set by hand or added by every matching rule; grouping by tag is non-additive (see "Categories and rules") |
 
 ## Layout
 
@@ -103,14 +104,15 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
+  `pf category list`, `pf tag list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
-  `pf account add|set-owner|unset-owner-change`, `pf category add|rename`, `pf categorize`,
-  `pf txn set-owner|set-category`, `pf transfer confirm|unlink`, `pf import`,
-  `pf batch record-filed`) and the MCP write tools (`import_file`, `categorize`,
-  `txn_set_category`, `import_batch_record_filed`) run the same checks read-only first, then open read-write.
+  `pf account add|set-owner|unset-owner-change`, `pf category add|rename`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags`,
+  `pf transfer confirm|unlink`, `pf import`, `pf batch record-filed`) and the MCP write tools
+  (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
+  `txn_set_tags`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
@@ -118,7 +120,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
 `migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
-`migrations/006_account_rebind.sql`:
+`migrations/006_account_rebind.sql`, `migrations/007_tag.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -132,6 +134,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `external_ref` | the integration seam (below) |
 | `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
 | `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
+| `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
+| `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
@@ -257,13 +261,21 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   per-transaction overrides count) and needs an existing owner.
 - **Linked transfers are excluded** (both legs) from spending and cash flow. An unlinked
   one-sided transfer stays an ordinary row.
-- **`pf report spending --by category`** (the only grouping): per exact category path (no
+- **`--tag NAME`** (spending and cash flow; MCP `tag`) keeps only the transactions carrying
+  that existing tag (any case); the inclusion rules are otherwise unchanged.
+- **`pf report spending --by category`** (the default): per exact category path (no
   roll-up to parents), the negated sum of unlinked transactions in expense-kind categories (a
   refund reduces its category, which may go to zero or below) plus uncategorized outflows as an
   explicit `(uncategorized)` row, with a share of the total. Excluded: income-kind categories
   (even an outflow), transfer-kind categories and uncategorized inflows (cash-flow income).
 - **`pf report cashflow`**: per currency and month, income (positive amounts), expenses
   (negative, kept signed) and net, over every unlinked transaction of every category kind.
+- **`--by tag`** (spending and cash flow): the same inclusion rules, one row per tag plus
+  `(untagged)` last; cash flow then lists `tags` instead of `months`. Grouping by tag is
+  **non-additive**: a transaction with several tags is in each of their rows, so the rows may
+  sum to more than the total. The total (`total_minor`, `totals`) is always the de-duplicated
+  total of the ungrouped report with the same filters, and a note says so. Without `--by tag`
+  category totals are unchanged and still sum to 100%.
 - **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
   dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
   owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
@@ -354,6 +366,32 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   (exact; `--include-children` adds its descendants).
 - **MCP.** `category_list` (read), `categorize` and `txn_set_category` (write). Adding and
   renaming categories stay CLI-only, and no tool edits the rules file.
+- **Tags** (migration `007_tag`) are a second, independent dimension: a transaction keeps one
+  category and may carry any number of flat tags, for questions that cut across the tree
+  (eligibility, who owes whom, a trip). Tags are not hierarchical; a `:` in a name is an
+  ordinary character (`for:alex` is one name, never parsed). Names are unique regardless of
+  case, and every lookup ignores case. `pf tag add --name N`, `pf tag rename --tag N --to M`
+  (links are kept; a case-only rename is allowed) and `pf tag list [--json]` (`tag_id`,
+  `name`, `txn_count`) are CLI-only owner verbs; there is no delete.
+- **Rule tags.** A rule may have `tags = ["..."]` (existing tag names) as well as, or instead
+  of, `category`; a rule needs at least one of the two. The category is still decided by the
+  first matching rule *that has a category*, so a tag-only rule never blocks a category rule
+  below it. Tags are additive: every matching rule with `tags` adds them, each labelled by the
+  first rule that supplies it (`txn_tag.rule`). Rule tag links are derived like rule
+  categories: on each run a link no matching rule still produces is removed, a missing one
+  added and a changed label updated (`tag_counts`: `added`, `removed`, `relabelled`,
+  `unchanged`, `manual_kept`; the CLI prints the line only when a count is non-zero). Tags are
+  derived on manually categorized transactions too: a manual category protects the category,
+  not the tags. Imports tag their new rows the same way.
+- **Manual tags win.** `pf txn set-tags --txn ID [--txn ID ...] [--add NAME]... [--remove
+  NAME]...` (MCP `txn_set_tags`; up to 500 ids, all or nothing, never changes the category)
+  makes an added link `manual`, converting a rule link; rules never add over, remove or
+  relabel a manual link. Removing deletes the link whatever its source, so a rule that still
+  matches adds it back on the next `pf categorize` (the CLI says so); suppressing a rule tag
+  on one transaction is not supported. A call that changes nothing, or names a tag in both
+  lists, is refused. `pf txn list --tag NAME` (MCP `txn_list` `tag`) filters, combined with
+  every other filter, and each row carries `tags` (`name`, `source`, `rule`). MCP has
+  `tag_list` (read) and `txn_set_tags` (write); no tool creates or renames a tag.
 
 ## Conventions (enforced in the schema where SQLite can)
 

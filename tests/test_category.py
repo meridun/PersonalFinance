@@ -146,7 +146,7 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
         objects_before = _objects(conn)
 
         assert db.migrate(conn) == ["004_category_source.sql", "005_transfer_link.sql",
-                                    "006_account_rebind.sql"]
+                                    "006_account_rebind.sql", "007_tag.sql"]
 
         for t in tables:
             after = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]
@@ -1070,7 +1070,7 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     commands = [line[len("#   pf "):] for line in EXAMPLE.read_text("utf-8").splitlines()
                 if line.startswith("#   pf ")]
-    assert len(commands) == 9
+    assert len(commands) == 10
     conn = db.connect(db_path)
     try:
         with pytest.raises(rules.RulesError):  # nothing it names exists yet
@@ -1082,7 +1082,8 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
     finally:
         conn.close()
     assert [r.label for r in loaded] == ["coffee", "groceries", "alex payroll",
-                                         "corner fuel pump", "corner fuel shop"]
+                                         "corner fuel pump", "corner fuel shop",
+                                         "paid-for-a-friend"]
     assert (loaded[3].min_amount, loaded[3].max_amount) == (20000, None)
     assert (loaded[4].min_amount, loaded[4].max_amount) == (None, 20000)
 

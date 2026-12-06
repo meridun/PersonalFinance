@@ -18,6 +18,8 @@ re-inventing the logic on every request.
 - **Categories and rules** — hierarchical categories addressed by path (`Food:Groceries`),
   assigned by hand or by substring rules from the owner's private rules file (first match
   wins; outside this repo, see `rules.example.toml`); hand-set categories are never overwritten.
+  Flat **tags** cut across the tree (a transaction keeps one category and may carry any number
+  of tags), set by hand or by every matching rule, and filter or group the reports.
 - **Owners** — every account belongs to one owner (default `Primary`) at a time, and can change
   hands on a date (earlier transactions stay with the earlier owner), so money held for someone
   else is tracked separately and listings can be filtered by owner.
@@ -49,16 +51,20 @@ app follow [AGENTS.md](AGENTS.md).
 ## Status
 
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
-`004_category_source`, `005_transfer_link`), config resolution, CLI `pf migrate`, `pf status`,
+`004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`), config
+resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
-`pf category add|list|rename`, `pf categorize`, `pf backup`, `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`,
+`pf category add|list|rename`, `pf tag add|list|rename`, `pf categorize`, `pf backup`,
+`pf restore`, `pf import`
+(OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category|set-tags`, `pf batch list`,
 `pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger`; MCP
 read tools
-`status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
+`status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `tag_list`,
+`txn_list`,
 `import_batch_list`, `paths`, `transfer_candidates`, `transfer_list`, `report_spending`,
 `report_cashflow`, `report_owner_ledger` and write tools
-`import_file` (inbox-confined), `categorize` and `txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
+`import_file` (inbox-confined), `categorize`, `txn_set_category` and `txn_set_tags`; the
+`pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting, an undo verb, and all
 sibling-app integration code.
 
@@ -106,6 +112,10 @@ pf categorize --dry-run
 pf categorize
 pf txn list --uncategorized
 pf txn set-category --txn 12 --txn 15 --category "Food:Coffee"
+# tags: flat labels across the category tree (owner-created; rules may add them too)
+pf tag add --name "reimbursable"
+pf txn set-tags --txn 12 --add "reimbursable"
+pf report spending --by tag
 ```
 
 `pf migrate` snapshots an existing database before applying pending migrations (and refuses

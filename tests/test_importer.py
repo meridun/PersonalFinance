@@ -510,7 +510,7 @@ def test_list_transactions_order_filters_and_paging(books, fx):
     assert len(rows) == 8
     assert set(rows[0]) == {"txn_id", "account", "owner", "owner_overridden", "posted_on",
                             "amount_minor", "currency", "payee", "description", "category",
-                            "category_source", "category_rule", "import_batch_id"}
+                            "category_source", "category_rule", "import_batch_id", "tags"}
     assert [r["account"] for r in ledger.list_transactions(books, account="Card")] == ["Card"] * 3
     window = ledger.list_transactions(books, since="2026-01-10", until="2026-02-03")
     assert [r["posted_on"] for r in window] == ["2026-02-03", "2026-01-15", "2026-01-10"]

@@ -8,11 +8,12 @@ currency, never summed across currencies or converted.
 (inclusive ISO dates on ``posted_on``; either bound alone is open-ended; neither means all
 time), never both. ``owner`` names an existing owner and filters by each transaction's derived
 owner (the ``txn_owner`` view: its override, else the account's owner on ``posted_on``).
+``tag`` names an existing tag (any case) and keeps only the transactions carrying it.
 
 **Linked transfers** (both legs of a ``transfer_link``) are excluded from spending and cash
 flow. An unlinked one-sided transfer stays an ordinary row.
 
-**Spending** (``by="category"`` only) includes, in the period, the unlinked transactions in
+**Spending** (``by="category"`` or ``"tag"``) includes, in the period, the unlinked transactions in
 expense-kind categories (every sign, so a refund reduces its category's spend) plus the
 uncategorized outflows, shown as an explicit ``(uncategorized)`` row. Excluded: income-kind
 categories (even an outflow, such as a reversed paycheck), transfer-kind categories (an
@@ -20,6 +21,11 @@ unlinked one-sided transfer categorized as a transfer is not spending; it stays 
 and uncategorized inflows (they count as cash-flow income). Each row is its exact category
 path, with no roll-up to parents; ``spend_minor`` is the negated sum, so it may be zero or
 negative when refunds exceed outflows.
+
+**Grouping by tag** (spending and cash flow, ``by="tag"``) applies the same inclusion rules and
+gives one row per tag, plus ``(untagged)`` last. It is non-additive: a transaction with several
+tags is in each of their rows, so the rows may sum to more than the total, which is always the
+de-duplicated total of the ungrouped report with the same filters.
 
 **Cash flow** covers every unlinked transaction in the period, of every category kind: per
 currency and month, income (the positive amounts), expenses (the negative amounts, kept signed)
@@ -46,9 +52,10 @@ import calendar
 import re
 import sqlite3
 
-from . import accounts, db
+from . import accounts, db, tags
 
 UNCATEGORIZED = "(uncategorized)"
+UNTAGGED = "(untagged)"
 
 _MONTH = re.compile(r"\d{4}-\d{2}")
 
@@ -57,6 +64,9 @@ _NOT_LINKED = ("NOT EXISTS (SELECT 1 FROM transfer_link l "
 
 _NOTE_LINKED = ("linked transfers (both legs) are excluded; an unlinked one-sided transfer "
                 "remains an ordinary transaction")
+_NOTE_TAG_GROUPING = ("grouping by tag is non-additive: a transaction with several tags is in "
+                      "each of their rows, so the rows may sum to more than the total, which "
+                      "counts every transaction once; (untagged) holds the rest")
 _NOTE_CARRIED_FLOWS = ("the carried balance at an owner change is a balance, not a flow, so it "
                        "is not a row here; the owner ledger reports it")
 
@@ -97,6 +107,26 @@ def _where(period: dict, oid: int | None, column: str = "t.posted_on",
     return where, params
 
 
+def _tag(conn: sqlite3.Connection, tag: str | None, where: list[str],
+         params: list) -> str | None:
+    """Add the ``tag`` filter to ``where`` / ``params``; returns the tag's stored name."""
+    if tag is None:
+        return None
+    tid = tags.tag_id(conn, tag)
+    where.append("EXISTS (SELECT 1 FROM txn_tag xf WHERE xf.txn_id = t.txn_id "
+                 "AND xf.tag_id = ?)")
+    params.append(tid)
+    return conn.execute("SELECT name FROM tag WHERE tag_id = ?", (tid,)).fetchone()["name"]
+
+
+_TAG_JOIN = ("LEFT JOIN txn_tag x ON x.txn_id = t.txn_id "
+             "LEFT JOIN tag g ON g.tag_id = x.tag_id ")
+
+
+def _tag_sort(name: str | None) -> tuple:
+    return (name is None, (name or "").casefold(), name or "")
+
+
 def _owner_name(conn: sqlite3.Connection, oid: int | None) -> str | None:
     if oid is None:
         return None
@@ -105,76 +135,97 @@ def _owner_name(conn: sqlite3.Connection, oid: int | None) -> str | None:
 
 def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | None = None,
              from_date: str | None = None, to_date: str | None = None,
-             owner: str | None = None) -> dict:
-    """Spending per category path and currency (see the module docstring).
+             owner: str | None = None, tag: str | None = None) -> dict:
+    """Spending per category path (or tag) and currency (see the module docstring).
 
-    Returns ``{"report": "spending", "by", "period", "owner", "currencies": [{"currency",
-    "total_minor", "rows": [{"category", "spend_minor", "txn_count", "share_pct"}]}],
-    "notes"}``. Rows are by spend (descending), then path, with ``(uncategorized)`` last;
-    ``share_pct`` is a display ratio (None when the total is not positive).
+    Returns ``{"report": "spending", "by", "period", "owner", "tag", "currencies":
+    [{"currency", "total_minor", "rows": [{"category", "spend_minor", "txn_count",
+    "share_pct"}]}], "notes"}``. Rows are by spend (descending), then path, with
+    ``(uncategorized)`` last; ``share_pct`` is a display ratio (None when the total is not
+    positive). With ``by="tag"`` each row has ``tag`` instead of ``category`` (``(untagged)``
+    last), and ``total_minor`` stays the ungrouped total.
     """
     db.require_migrated(conn)
-    if by != "category":
-        raise ValueError(f"spending can only be grouped by category, got {by!r}")
+    if by not in ("category", "tag"):
+        raise ValueError(f"spending can be grouped by category or tag, got {by!r}")
     period, oid = _filters(conn, month=month, from_date=from_date, to_date=to_date,
                            owner=owner)
     where, params = _where(period, oid)
+    tag_name = _tag(conn, tag, where, params)
     where += [_NOT_LINKED,
               "(c.kind = 'expense' OR (t.category_id IS NULL AND t.amount_minor < 0))"]
-    sql = ("SELECT t.currency, c.path, -SUM(t.amount_minor) AS spend_minor, "
-           "COUNT(*) AS txn_count FROM txn t "
-           "JOIN txn_owner tw ON tw.txn_id = t.txn_id "
-           "LEFT JOIN category_path c ON c.category_id = t.category_id "
+    base = ("FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id "
+            "LEFT JOIN category_path c ON c.category_id = t.category_id ")
+    sql = ("SELECT t.currency, c.path AS label, -SUM(t.amount_minor) AS spend_minor, "
+           "COUNT(*) AS txn_count " + base +
            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, c.path")
+    if by == "tag":
+        sql = ("SELECT t.currency, g.name AS label, -SUM(t.amount_minor) AS spend_minor, "
+               "COUNT(*) AS txn_count " + base + _TAG_JOIN +
+               "WHERE " + " AND ".join(where) + " GROUP BY t.currency, g.tag_id")
+    key, empty = ("tag", UNTAGGED) if by == "tag" else ("category", UNCATEGORIZED)
     groups: dict[str, list[dict]] = {}
     for row in conn.execute(sql, params):
         groups.setdefault(row["currency"], []).append({
-            "category": row["path"] if row["path"] is not None else UNCATEGORIZED,
+            key: row["label"] if row["label"] is not None else empty,
             "spend_minor": row["spend_minor"],
             "txn_count": row["txn_count"],
         })
+    totals = {}
+    if by == "tag":  # the de-duplicated total: every transaction once
+        totals = {row["currency"]: row["total"] for row in conn.execute(
+            "SELECT t.currency, -SUM(t.amount_minor) AS total " + base +
+            "WHERE " + " AND ".join(where) + " GROUP BY t.currency", params)}
     currencies = []
     for currency in sorted(groups):
         rows = groups[currency]
-        rows.sort(key=lambda r: (r["category"] == UNCATEGORIZED, -r["spend_minor"],
-                                 r["category"]))
-        total = sum(r["spend_minor"] for r in rows)
+        rows.sort(key=lambda r: (r[key] == empty, -r["spend_minor"], r[key]))
+        total = totals[currency] if by == "tag" else sum(r["spend_minor"] for r in rows)
         for r in rows:
             r["share_pct"] = round(100 * r["spend_minor"] / total, 1) if total > 0 else None
         currencies.append({"currency": currency, "total_minor": total, "rows": rows})
+    notes = [
+        _NOTE_LINKED,
+        "income-kind categories are excluded, even an outflow in one",
+        "transfer-kind categories are excluded (they stay in cash flow)",
+        "uncategorized inflows are excluded (they count as cash-flow income); "
+        "uncategorized outflows are shown as (uncategorized)",
+        "refunds (positive amounts) in an expense category reduce that category's spend",
+        _NOTE_CARRIED_FLOWS,
+    ]
+    if by == "tag":
+        notes.append(_NOTE_TAG_GROUPING)
     return {
-        "report": "spending", "by": "category", "period": period,
-        "owner": _owner_name(conn, oid), "currencies": currencies,
-        "notes": [
-            _NOTE_LINKED,
-            "income-kind categories are excluded, even an outflow in one",
-            "transfer-kind categories are excluded (they stay in cash flow)",
-            "uncategorized inflows are excluded (they count as cash-flow income); "
-            "uncategorized outflows are shown as (uncategorized)",
-            "refunds (positive amounts) in an expense category reduce that category's spend",
-            _NOTE_CARRIED_FLOWS,
-        ],
+        "report": "spending", "by": by, "period": period,
+        "owner": _owner_name(conn, oid), "tag": tag_name, "currencies": currencies,
+        "notes": notes,
     }
 
 
 def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
              from_date: str | None = None, to_date: str | None = None,
-             owner: str | None = None) -> dict:
-    """Income, expenses and net per currency and month (see the module docstring).
+             owner: str | None = None, by: str = "month", tag: str | None = None) -> dict:
+    """Income, expenses and net per currency and month, or per tag (see the module docstring).
 
-    Returns ``{"report": "cashflow", "period", "owner", "currencies": [{"currency", "months":
-    [{"month", "income_minor", "expenses_minor", "net_minor"}], "totals": {"income_minor",
-    "expenses_minor", "net_minor"}}], "notes"}``. ``expenses_minor`` is signed (<= 0); only
-    months with transactions are listed, ascending.
+    Returns ``{"report": "cashflow", "by", "period", "owner", "tag", "currencies":
+    [{"currency", "months": [{"month", "income_minor", "expenses_minor", "net_minor"}],
+    "totals": {"income_minor", "expenses_minor", "net_minor"}}], "notes"}``.
+    ``expenses_minor`` is signed (<= 0); only months with transactions are listed, ascending.
+    With ``by="tag"`` each currency has ``tags`` (``[{"tag", "income_minor",
+    "expenses_minor", "net_minor", "txn_count"}]`` by name, ``(untagged)`` last) instead of
+    ``months``, and ``totals`` stays the ungrouped total.
     """
     db.require_migrated(conn)
+    if by not in ("month", "tag"):
+        raise ValueError(f"cash flow can be grouped by month or tag, got {by!r}")
     period, oid = _filters(conn, month=month, from_date=from_date, to_date=to_date,
                            owner=owner)
     where, params = _where(period, oid)
+    tag_name = _tag(conn, tag, where, params)
     where.append(_NOT_LINKED)
-    sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, "
-           "SUM(CASE WHEN t.amount_minor > 0 THEN t.amount_minor ELSE 0 END) AS income_minor, "
-           "SUM(CASE WHEN t.amount_minor < 0 THEN t.amount_minor ELSE 0 END) AS expenses_minor "
+    sums = ("SUM(CASE WHEN t.amount_minor > 0 THEN t.amount_minor ELSE 0 END) AS income_minor, "
+            "SUM(CASE WHEN t.amount_minor < 0 THEN t.amount_minor ELSE 0 END) AS expenses_minor ")
+    sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, " + sums +
            "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id "
            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, month "
            "ORDER BY t.currency, month")
@@ -185,17 +236,38 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
             "expenses_minor": row["expenses_minor"],
             "net_minor": row["income_minor"] + row["expenses_minor"],
         })
+    by_tag: dict[str, list[dict]] = {}
+    if by == "tag":
+        for row in conn.execute(
+            "SELECT t.currency, g.name, COUNT(*) AS txn_count, " + sums +
+            "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _TAG_JOIN +
+            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, g.tag_id", params,
+        ):
+            by_tag.setdefault(row["currency"], []).append({
+                "tag": row["name"], "income_minor": row["income_minor"],
+                "expenses_minor": row["expenses_minor"],
+                "net_minor": row["income_minor"] + row["expenses_minor"],
+                "txn_count": row["txn_count"],
+            })
     currencies = []
     for currency in sorted(groups):
         months = groups[currency]
         totals = {key: sum(m[key] for m in months)
                   for key in ("income_minor", "expenses_minor", "net_minor")}
-        currencies.append({"currency": currency, "months": months, "totals": totals})
+        if by == "tag":
+            rows = sorted(by_tag.get(currency, []), key=lambda r: _tag_sort(r["tag"]))
+            for r in rows:
+                r["tag"] = r["tag"] if r["tag"] is not None else UNTAGGED
+            currencies.append({"currency": currency, "tags": rows, "totals": totals})
+        else:
+            currencies.append({"currency": currency, "months": months, "totals": totals})
+    notes = [_NOTE_LINKED, "every category kind counts, and uncategorized rows too",
+             _NOTE_CARRIED_FLOWS]
+    if by == "tag":
+        notes.append(_NOTE_TAG_GROUPING)
     return {
-        "report": "cashflow", "period": period, "owner": _owner_name(conn, oid),
-        "currencies": currencies,
-        "notes": [_NOTE_LINKED, "every category kind counts, and uncategorized rows too",
-                  _NOTE_CARRIED_FLOWS],
+        "report": "cashflow", "by": by, "period": period, "owner": _owner_name(conn, oid),
+        "tag": tag_name, "currencies": currencies, "notes": notes,
     }
 
 

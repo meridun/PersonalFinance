@@ -553,4 +553,4 @@ def test_mcp_server_registers_report_tools_read_only():
     for name in ("report_spending", "report_cashflow", "report_owner_ledger"):
         assert tools[name].annotations.readOnlyHint is True
     assert set(tools["report_spending"].inputSchema["properties"]) == {
-        "by", "month", "from_date", "to_date", "owner"}
+        "by", "month", "from_date", "to_date", "owner", "tag"}
