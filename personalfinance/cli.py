@@ -966,18 +966,20 @@ def _never_fail_on_output() -> None:
 
 
 class _OutputGuard:
-    """Stand-in for stdout that never raises on writing or flushing.
+    """Stand-in for stdout or stderr that never raises on writing or flushing.
 
     After the first failure (a closed pipe, a full disk, ...) it discards all further output
     and points the stream's file descriptor at the null device, so neither a later print nor
-    the interpreter's exit-time flush can fail (the documented BrokenPipe pattern). A committed
-    write (import, account add, migrate, backup, restore) is therefore never reported as a
-    failure because its report could not be printed; read commands just stop quietly.
+    the interpreter's exit-time flush can fail (the documented BrokenPipe pattern). A stream
+    that is None (its descriptor was closed before the interpreter started) counts as failed
+    from the start: everything is discarded and no descriptor is touched. A committed write
+    (import, account add, migrate, backup, restore) is therefore never reported as a failure
+    because its report could not be printed; read commands just stop quietly.
     """
 
     def __init__(self, stream):
         self._stream = stream
-        self.failed = False
+        self.failed = stream is None
 
     def write(self, text: str) -> int:
         if not self.failed:
@@ -1006,13 +1008,16 @@ class _OutputGuard:
             pass  # no real descriptor (e.g. a captured stream): discarding is enough
 
     def __getattr__(self, name):
+        if self._stream is None:
+            raise AttributeError(name)
         return getattr(self._stream, name)
 
 
 def main(argv: list[str] | None = None) -> int:
     _never_fail_on_output()
-    original = sys.stdout
+    original, original_err = sys.stdout, sys.stderr
     guard = sys.stdout = _OutputGuard(original)
+    err_guard = sys.stderr = _OutputGuard(original_err)
     try:
         args = build_parser().parse_args(argv)
         try:
@@ -1022,10 +1027,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)
             rc = 1
         guard.flush()
-        return rc
+        err_guard.flush()
+        return rc  # the command's outcome only: an unwritable stream never changes it
     finally:
-        if not guard.failed:  # after a failure the guard stays, so exit-time flushes are safe
+        # After a failure a guard stays in place, so exit-time flushes are safe.
+        if not guard.failed:
             sys.stdout = original
+        if not err_guard.failed:
+            sys.stderr = original_err
 
 
 if __name__ == "__main__":
