@@ -292,3 +292,35 @@ def test_paths_bad_config_is_tool_error(tmp_path, monkeypatch):
     monkeypatch.setenv("PF_CONFIG", str(cfg))
     with pytest.raises(mcp_server.ToolError, match="malformed"):
         mcp_server.paths()
+
+
+# --- import_file: CSV through a named profile -----------------------------------------------
+
+def test_import_file_reads_csv_through_a_configured_profile(live, tmp_path, monkeypatch):
+    db_path, inbox = live
+    shutil.copyfile(FIXTURES / "csv_bank_v1.csv", inbox / "jan.csv")
+    profiles = tmp_path / "private" / "profiles.toml"
+    profiles.parent.mkdir()
+    profiles.write_text('[profile.bank]\ndate = "Date"\ndate_format = "%Y-%m-%d"\n'
+                        'description = "Description"\namount = "Amount"\n'
+                        'positive_means = "in"\n', encoding="utf-8")
+    monkeypatch.setenv("PF_PROFILES_FILE", str(profiles))
+    with pytest.raises(mcp_server.ToolError, match="needs a mapping profile"):
+        mcp_server.import_file("jan.csv", "Checking")
+    with pytest.raises(mcp_server.ToolError, match="no profile 'other'"):
+        mcp_server.import_file("jan.csv", "Checking", profile="other")
+    result = mcp_server.import_file("jan.csv", "Checking", profile="bank")
+    assert result["status"] == "imported" and result["format"] == "csv"
+    assert result["counts"]["new"] == 3 and result["binding"] == "unbound"
+    assert any("--account was the only guard" in w for w in result["warnings"])
+    assert _txn_count(db_path) == 3
+
+
+def test_import_file_csv_profile_needs_a_configured_profiles_file(live):
+    db_path, inbox = live
+    shutil.copyfile(FIXTURES / "csv_bank_v1.csv", inbox / "jan.csv")
+    with pytest.raises(mcp_server.ToolError, match="PF_PROFILES_FILE"):
+        mcp_server.import_file("jan.csv", "Checking", profile="bank")
+    params = inspect.signature(mcp_server.import_file).parameters
+    assert "rebind_account" not in params and "profiles_file" not in params
+    assert _txn_count(db_path) == 0
