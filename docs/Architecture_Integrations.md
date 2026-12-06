@@ -1,8 +1,8 @@
 # Architecture — Integrations
 
-How PersonalFinance relates to sibling local-first apps. **No integration code is built yet**;
-this page records the seam and the facts it was designed against (verified against the sibling
-repos on 2026-12-03).
+How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet reference on
+import batches is built; this page records the seam and the facts it was designed against
+(verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
 
@@ -30,7 +30,22 @@ Design: PersonalFinance stores the document's sha256 in `external_ref`
 (`system='filingcabinet'`, `ref_kind='sha256'`) — on an `import_batch` for a PDF statement, or on
 a `txn` for a receipt — and never copies document bytes. sha256 is preferred over `document_id`
 because it is content identity and survives a FilingCabinet re-index; `ref_kind='document_id'`
-remains available as a secondary pointer. Status: **not built**.
+remains available as a secondary pointer.
+
+Status: **built for import batches**; receipts on `txn` are not built.
+
+- **Filing is agent-driven.** The engine never calls FilingCabinet: the agent files the
+  statement file with FilingCabinet's own tools, then records the reference here. This keeps the
+  engine stdlib-only, with no coupling to a sibling app.
+- **Record:** `pf batch record-filed --batch N --sha256 HEX` (MCP `import_batch_record_filed`).
+  The sha256 must equal the batch's `source_sha256`, so both sides hold the same bytes; a
+  repeat is a no-op.
+- **Lookup:** `pf batch lookup --batch N | --sha256 HEX` (MCP `import_batch_lookup`) traces a
+  batch to its document and a document to its batch. A sha256 matches only a recorded
+  reference, never the bare file hash.
+- **Order:** confirm filed by hash in FilingCabinet, record the reference, and only then clear
+  the file from the inbox ([AGENTS.md](../AGENTS.md#filing-imported-statement-files)). The app
+  never reads, moves or deletes inbox files for this.
 
 ## pemr (medical records)
 
