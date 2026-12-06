@@ -40,7 +40,8 @@ personalfinance/        Python package (the engine)
                         | account add|list|set-owner|owner-history|unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|set-owner|set-category
-                        | transfer candidates|confirm|unlink|list | batch list
+                        | transfer candidates|confirm|unlink|list
+                        | batch list|lookup|record-filed
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -102,14 +103,14 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list` and the MCP
+  `pf category list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|unset-owner-change`, `pf category add|rename`, `pf categorize`,
-  `pf txn set-owner|set-category`, `pf transfer confirm|unlink`, `pf import`) and the MCP write
-  tools (`import_file`,
-  `categorize`, `txn_set_category`) run the same checks read-only first, then open read-write.
+  `pf txn set-owner|set-category`, `pf transfer confirm|unlink`, `pf import`,
+  `pf batch record-filed`) and the MCP write tools (`import_file`, `categorize`,
+  `txn_set_category`, `import_batch_record_filed`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 

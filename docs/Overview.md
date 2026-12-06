@@ -16,7 +16,8 @@ records), and later others whose costs or income it tracks.
   database path resolution), `db.py` (connection, pragmas, forward-only migrations),
   `accounts.py`, `categories.py` / `rules.py` (categories and the private categorization
   rules), `ofx.py` / `csvfile.py` / `importer.py` (statement import), `ledger.py`, and `mcp_server.py` (read
-  tools plus an inbox-confined import tool and categorization tools; see
+  tools plus an inbox-confined import tool, categorization tools and FilingCabinet
+  filing-reference tools; see
   [AGENTS.md](../AGENTS.md)).
 - **Schema** (`migrations/*.sql`) — `owner`, `institution`, `account`,
   `account_owner_period` (an account's owners over time), `category`, `import_batch`, `txn`,

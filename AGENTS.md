@@ -28,6 +28,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`) and category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), newest first, filter by account, owner, dates, `uncategorized`, or `category` (plus `include_children`); filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
+| `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference (`pf batch lookup`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
 | `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded (`pf report spending`) |
@@ -38,6 +39,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download; the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
+| `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
@@ -88,6 +90,24 @@ files from either platform keep importing; `pf account binding-history --account
 the bindings and their notes, never the account numbers. History before the conversion date
 usually exists only on the old platform; record the change, its date and what history is
 where in the institution's playbook, without any identifiers.
+
+## Filing imported statement files
+
+PersonalFinance never stores, moves or deletes statement files, and this step reads none;
+FilingCabinet keeps the originals. Filing is a separate agent step, in this order, and each
+step runs only after the one before it succeeded:
+
+1. The import succeeded: `imported` or `already_imported` gives the `import_batch_id`, and
+   `import_batch_list` gives its `source_sha256`.
+2. Hand the inbox file to FilingCabinet with FilingCabinet's own CLI or MCP tools.
+3. Confirm with FilingCabinet (`find` / `status`) that it holds a document with exactly that
+   sha256.
+4. Call `import_batch_record_filed(batch_id, sha256)`.
+5. Call `import_batch_lookup(batch_id)` and check that `filingcabinet_sha256` is set.
+6. Only then remove the file from the inbox.
+
+If any step fails, stop and leave the file in the inbox. To find the batch for a filed
+document later, call `import_batch_lookup(sha256=...)`.
 
 ## Extraction procedure
 

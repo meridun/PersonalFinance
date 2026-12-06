@@ -102,6 +102,13 @@ it as a fault.
 - Record the platform change in the playbook's "Platform changes" section: the date, which
   history the old and new platform each hold, and where the old documents are. No identifiers.
 
+### 7a. File the imported statement file
+
+After a successful import, file the original with FilingCabinet and record the reference, in the
+order the [AGENTS.md](../../../AGENTS.md#filing-imported-statement-files) procedure gives:
+confirm filed by hash, `import_batch_record_filed`, check with `import_batch_lookup`, and only
+then remove the file from the inbox. If any step fails, leave the file where it is.
+
 ### 8. Documents
 
 Statement PDFs and other account documents (tax forms, notices, agreements) are worth keeping
@@ -127,8 +134,9 @@ configured (step 1.1).
 - **Place files in `documents_dir`**, never in the inbox and never in the repository.
 - **Never import a PDF as transactions**: do not pass it to `import_file`. Turning statement
   content into rows is a separate extraction path (#9).
-- The document archive stays the system of record; this application stores no document bytes,
-  hashes or pointers (linking documents is #10).
+- The document archive stays the system of record; this application stores no document bytes.
+  Imported statement files are linked by sha256 once filed in FilingCabinet (step 7a);
+  `documents_dir` PDFs are not linked.
 - Record where documents live on the site, how far back they go and their default file names
   in the playbook's "Documents" section.
 

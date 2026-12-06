@@ -660,7 +660,7 @@ def test_mcp_owner_history_and_derived_txn_owner(changed):
 def test_mcp_has_no_owner_period_or_override_write_tool():
     assert "account_owner_history" in mcp_server.READ_ONLY_TOOLS
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category")
+                                      "txn_set_category", "import_batch_record_filed")
     for verb in ("account_set_owner", "set_account_owner", "unset_owner_change",
                  "account_unset_owner_change", "txn_set_owner", "set_txn_owner"):
         assert verb not in mcp_server.TOOL_NAMES and not hasattr(mcp_server, verb)
