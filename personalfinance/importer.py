@@ -8,11 +8,12 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 1. **File identity.** The sha256 of the file's bytes; a hash already in
    ``import_batch.source_sha256`` returns ``already_imported`` and writes nothing.
 2. **Parse** with :mod:`personalfinance.ofx` (untrusted input; bounded and strict). The file
-   must hold exactly one statement.
+   must hold exactly one statement: bank, credit card or investment.
 3. **Guards, all before any write:** the statement currency equals the account's; a
    credit-card statement goes only into a ``credit_card`` account and a bank statement never
-   into one; no FITID repeats inside the file; every amount converts exactly
-   (:func:`money.parse_amount`).
+   into one; an investment statement goes only into an ``investment`` or ``retirement``
+   account and a bank or credit-card statement never into one; no FITID repeats inside the
+   file; every amount converts exactly (:func:`money.parse_amount`).
 4. **Account binding.** ``HMAC-SHA256(key, BANKID + "|" + ACCTID)`` is stored as an
    ``external_ref`` (``account`` / ``ofx`` / ``acct_fingerprint``) on the first import into an
    account. Later files must carry the same fingerprint, and a fingerprint bound to one account
@@ -45,10 +46,16 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 8. **Categories.** With a rules file (:mod:`personalfinance.rules`), the new rows are
    categorized inside that same transaction. A rules file that is missing or invalid does not
    stop the import: the rows stay uncategorized and ``warnings`` says why.
-9. **Statement balance.** A ledger balance with an amount and a date is recorded as a
+9. **Statement balance.** A ledger balance with an amount and a date (for an investment
+   statement, its market value: :func:`_market_value`) is recorded as a
    ``statement`` balance snapshot (:mod:`personalfinance.balances`) in that same transaction.
    A different balance already stored for the account and date is kept (first wins) and
    ``warnings`` says so; the same balance is a silent no-op.
+
+**Investment statements** import at cash level: each entry is a row with its ``TOTAL`` (an
+``INVBANKTRAN`` its ``TRNAMT``), plus one ``txn_investment`` row (action, the internal flag
+reports use to leave buys, sells and reinvestments out, and units and unit price as text). A
+reinvestment becomes two rows, income and the internal reinvestment (:func:`_investment_rows`).
 
 Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the account (a
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
@@ -537,7 +544,9 @@ def import_ofx(
     ``account``, ``format``, ``original_filename``, ``source_sha256``, ``currency``,
     ``binding`` (``new`` | ``match`` | ``added``), ``counts`` {new, duplicate, conflict},
     ``conflicts`` [{ordinal, txn_id, existing {posted_on, amount_minor}, incoming {...}}],
-    ``date_range`` {start, end} or None, ``ledger_balance`` {amount_minor, as_of} or None,
+    ``date_range`` {start, end} or None, ``ledger_balance`` {amount_minor, as_of} or None
+    (for an investment statement, its total market value; when it has none usable,
+    ``warnings`` says why),
     ``first_posted_on`` and ``last_posted_on``, ``batch_accounts`` (sorted names of the
     accounts holding rows of this batch; for ``already_imported`` this is where the earlier
     import went, possibly empty) and ``account_matches`` (False when an ``already_imported``
