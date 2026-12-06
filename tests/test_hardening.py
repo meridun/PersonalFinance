@@ -322,13 +322,19 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert "paths" in mcp_server.READ_ONLY_TOOLS
     assert tools["paths"].annotations.readOnlyHint is True
     assert tools["paths"].inputSchema.get("properties", {}) == {}
-    assert mcp_server.WRITE_TOOLS == ("import_file", "categorize", "txn_set_category")
+    assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
+                                      "txn_set_category")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile
     # is chosen by name only, never by file path.
     assert set(tools["import_file"].inputSchema["properties"]) == {
         "file", "account", "dry_run", "profile"}
+    # An agent extraction names its document (inbox-confined, only hashed) and carries the
+    # rows and totals as arguments: no path, rebind, rules or key parameter.
+    assert set(tools["import_extraction"].inputSchema["properties"]) == {
+        "document", "account", "rows", "dry_run", "currency", "period_start", "period_end",
+        "opening_balance", "closing_balance", "period_total"}
     # Owners are read-only over MCP: listing, owner history, filtering and read-only owner
     # reporting, never adding, renaming, reassigning, owner changes or overrides (those stay
     # CLI-only, like account add).

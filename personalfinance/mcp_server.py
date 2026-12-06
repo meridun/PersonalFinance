@@ -3,8 +3,8 @@
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
 ``category_list``, ``txn_list``, ``import_batch_list``, ``transfer_candidates``,
 ``transfer_list``, ``report_spending``, ``report_cashflow``, ``report_owner_ledger``, ``paths``
-(no database needed). Write tools: ``import_file``, ``categorize``
-and ``txn_set_category``. Migrate, backup, restore, account add / set-owner /
+(no database needed). Write tools: ``import_file``, ``import_extraction``,
+``categorize`` and ``txn_set_category``. Migrate, backup, restore, account add / set-owner /
 unset-owner-change, txn set-owner, owner add / rename, category add / rename, transfer confirm /
 unlink and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
@@ -18,7 +18,9 @@ unlink and ``--rebind-account`` stay CLI-only, and nothing here edits the rules 
   database read-write only after the same "exists and fully migrated" gate, never rebinds an
   account, and snapshots after an import that inserted rows, as ``pf import`` does (warnings
   are returned in the payload). A ``.csv`` file needs a ``profile`` name, looked up in the
-  configured profiles file only (never a path from the caller). ``categorize`` only reads the
+  configured profiles file only (never a path from the caller). ``import_extraction`` reads
+  only the statement document, confined to the inbox in the same way, and only hashes it; the
+  extracted rows and totals arrive as arguments, never as a path. ``categorize`` only reads the
   configured rules file; ``txn_set_category`` takes at most 500 ids and is all or nothing.
 * **The ``mcp`` SDK is optional** (``pip install personalfinance[mcp]``). The tool functions
   take a caller-managed connection and import nothing from ``mcp``, so most tests run without
@@ -51,7 +53,7 @@ READ_ONLY_TOOLS = (
     "txn_list", "import_batch_list", "transfer_candidates", "transfer_list",
     "report_spending", "report_cashflow", "report_owner_ledger", "paths",
 )
-WRITE_TOOLS = ("import_file", "categorize", "txn_set_category")
+WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -290,7 +292,51 @@ def import_file(file: str, account: str, dry_run: bool = False,
         result["snapshot"], warnings = importer.snapshot_after_import(db_path)
         result["warnings"].extend(warnings)
     if result["binding"] == "unbound":
-        result["warnings"].append(importer.UNBOUND_NOTICE)
+        result["warnings"].append(importer.unbound_notice(result["format"]))
+    return result
+
+
+def import_extraction(document: str, account: str, rows: list, dry_run: bool = False,
+                      currency: str | None = None, period_start: str | None = None,
+                      period_end: str | None = None, opening_balance: str | None = None,
+                      closing_balance: str | None = None,
+                      period_total: str | None = None) -> dict[str, Any]:
+    """[write] Import the rows an agent extracted from one statement document in the inbox.
+    Mirrors ``pf import-extraction --json``.
+
+    ``document`` is only hashed (the batch identity); the rows and the optional statement
+    totals are the submission (:mod:`personalfinance.extraction`), passed as arguments. After
+    an import that inserted rows it snapshots like the CLI; the unbound notice, a
+    not-reconciled warning and snapshot problems are listed in ``warnings``.
+    """
+    dry_run = _flag(dry_run, "dry_run")
+    try:
+        inbox_dir = config.resolve_inbox_dir()
+    except config.NoInboxDir as exc:
+        raise ToolError(f"{exc} - {_INBOX_HINT}") from exc
+    except config.ConfigError as exc:
+        raise ToolError(str(exc)) from exc
+    path = inbox_file(document, inbox_dir)
+    submission = {"rows": rows, "currency": currency, "period_start": period_start,
+                  "period_end": period_end, "opening_balance": opening_balance,
+                  "closing_balance": closing_balance, "period_total": period_total}
+    submission = {k: v for k, v in submission.items() if v is not None}
+    rules_file = _rules_file(required=False)
+    db_path = _db_path()
+    conn = _connect(readonly=False)
+    try:
+        result = importer.import_extraction(conn, path, account=account, submission=submission,
+                                            dry_run=dry_run, rules_file=rules_file)
+    except (ValueError, OSError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+    result["snapshot"] = None
+    if result["status"] == "imported" and result["counts"]["new"] > 0:
+        result["snapshot"], warnings = importer.snapshot_after_import(db_path)
+        result["warnings"].extend(warnings)
+    if result["binding"] == "unbound":
+        result["warnings"].append(importer.unbound_notice(result["format"]))
     return result
 
 
@@ -501,6 +547,29 @@ def build_server():
         """
         return import_file(file, account, dry_run, profile)
 
+    @server.tool(name="import_extraction", annotations={"readOnlyHint": False,
+                                                        "destructiveHint": False,
+                                                        "idempotentHint": True})
+    def import_extraction_tool(document: StrictStr, account: StrictStr, rows: list[dict],
+                               dry_run: StrictBool = False, currency: StrictStr | None = None,
+                               period_start: StrictStr | None = None,
+                               period_end: StrictStr | None = None,
+                               opening_balance: StrictStr | None = None,
+                               closing_balance: StrictStr | None = None,
+                               period_total: StrictStr | None = None) -> dict:
+        """Import the transactions you read from one statement document (a PDF in the inbox
+        directory) for an account with no OFX/QFX or CSV download. The document is only
+        hashed, never read by the engine. Each row: posted_on (YYYY-MM-DD), amount (decimal
+        text, account-relative: positive into the account, negative out), description, and
+        optional payee and currency. Give the statement's totals whenever it shows them:
+        opening_balance and closing_balance (both, ledger sign: a debt owed is negative)
+        and/or period_total; rows that do not sum to them are refused. Mask any account or
+        card number to its last 4 digits. Run with dry_run=true first, show the owner the
+        counts, the reconciliation and any warnings, and commit only after the owner
+        agrees."""
+        return import_extraction(document, account, rows, dry_run, currency, period_start,
+                                 period_end, opening_balance, closing_balance, period_total)
+
     @server.tool(name="categorize", annotations={"readOnlyHint": False,
                                                  "destructiveHint": False,
                                                  "idempotentHint": True})
@@ -530,3 +599,4 @@ def main() -> None:  # pragma: no cover - stdio entry point
 
 if __name__ == "__main__":  # pragma: no cover
     main()
+

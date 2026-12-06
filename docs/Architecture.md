@@ -614,6 +614,51 @@ The pipeline is the OFX one with these differences:
 - (e) Rows imported once from OFX and once from CSV get `ofx:` and `csv:` keys that never
   match; import an account from one format.
 
+### Agent extraction
+
+Some accounts (commonly loans and credit lines) offer no OFX/QFX or CSV export, only a
+statement document. For those, `pf import-extraction <document> --account <name> --submission
+<file.json>` (and the MCP tool `import_extraction`) imports rows an agent read from the
+document (`importer.import_extraction`, validated by `extraction.py`). The engine never parses
+the document: it is only read and hashed (same 20 MB cap, inbox lookup and, for MCP, inbox
+confinement as `import_file`), and its sha256 is the batch identity, so re-submitting the same
+document is `already_imported`. The pipeline is the CSV one with these differences:
+
+- **The submission** is one JSON object (the CLI reads it from a file of at most 1 MB; the MCP
+  tool takes the same fields as arguments): `rows` (1 to 50,000), each `posted_on`
+  (`YYYY-MM-DD`), `amount` (decimal **text**, account-relative; a JSON number is refused, so no
+  float reaches the engine), `description`, optional `payee` and `currency`; and optional
+  `currency`, `period_start`/`period_end`, `opening_balance`/`closing_balance` (both or
+  neither, ledger sign: a debt owed is negative) and `period_total`. Unknown keys, a bad date,
+  an amount `money.parse_amount` refuses, a currency other than the account's, a blank
+  description, a field over 1,000 characters, a row outside the stated period or a start after
+  the end refuse the whole submission with nothing written. Messages name the row and field,
+  never a description, payee, amount or date.
+- **Account numbers.** There is no account-number field, and a description or payee holding a
+  run of 9 or more ASCII digits (longer than any date or amount) is refused: the agent masks
+  account and card numbers to their last 4 digits. The guard is a heuristic: a number written
+  with separators (`1234-5678-9012`) or in non-ASCII digits is not caught, so the masking rule
+  is the primary control.
+- **Reconciliation.** The row sum in minor units must equal `closing - opening` and/or
+  `period_total`, whichever are given; a mismatch is refused, with the expected and actual
+  totals in the message, and there is no override. With no stated totals the import proceeds,
+  `reconciliation.status` is `not_reconciled`, and `warnings` says so (the CLI prints it). The
+  result's `date_range` is the stated period and `ledger_balance` the closing balance as of
+  the period end.
+- **Dedup key.** `ext:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`,
+  exactly the CSV no-id key under its own prefix, so it can only be `new` or `duplicate`, an
+  overlapping statement re-imports without duplicates, and the CSV limits (a), (b) and (c)
+  above apply (a changed description and a shifted occurrence count are pinned by
+  `tests/test_import_extraction.py`). An `ext:` key never matches a
+  `csv:` or `ofx:` key: import an account from one source kind.
+- **Provenance** is batch-level: the batch's `format` is `extraction`, so every row of such a
+  batch is agent-extracted, and `pf batch list` / `import_batch_list` tell it from `ofx` and
+  `csv`. No migration was needed (`import_batch.format` has no CHECK).
+- **Unbound.** A submission carries no account identifier, so no fingerprint is bound and no
+  key file is read; `--account` is the only guard, which the CLI prints and the MCP result
+  lists in `warnings`. The owner reviews a dry run before any commit (`AGENTS.md`, Extraction
+  procedure).
+
 Not built yet: other formats (XLSX, QIF), an undo verb (recovery from a wrong import is
 `pf restore`), and PDFs, which are stored in FilingCabinet with the batch pointing at them
 through `external_ref` (by sha256) rather than copying bytes.
