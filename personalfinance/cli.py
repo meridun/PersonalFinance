@@ -2,7 +2,7 @@
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
 unset-owner-change, category add|list|rename, categorize, backup, restore, import, paths,
-txn list|set-owner|set-category, batch list.
+txn list|set-owner|set-category, transfer candidates|confirm|unlink|list, batch list.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -46,6 +46,7 @@ from . import (
     ledger,
     money,
     rules,
+    transfers,
 )
 from .text import sanitize_text
 
@@ -564,6 +565,102 @@ def _cmd_categorize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _leg_text(t: dict) -> str:
+    amount = money.format_minor(t["amount_minor"], t["currency"])
+    text = " - ".join(x for x in (t["payee"], t["description"]) if x)
+    return sanitize_text(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
+                         f"{t['account']}  {text}".rstrip())
+
+
+def _print_pair(p: dict, verb: str = "") -> None:
+    owners = "  (cross-owner)" if p["cross_owner"] else ""
+    head = f"{verb}#{p['transfer_link_id']}  " if "transfer_link_id" in p else ""
+    print(f"{head}{p['days_apart']} day(s) apart{owners}")
+    print(f"  out {_leg_text(p['out'])}")
+    print(f"  in  {_leg_text(p['in'])}")
+
+
+def _cmd_transfer_candidates(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        result = transfers.find_candidates(conn, window_days=args.window_days)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    if not result["unambiguous"] and not result["ambiguous"]:
+        print(f"no transfer candidates within {result['window_days']} day(s)")
+        return 0
+    for p in result["unambiguous"]:
+        _print_pair(p)
+    for g in result["ambiguous"]:
+        print(f"ambiguous: {len(g['pairs'])} possible pair(s) - confirm one with "
+              "`pf transfer confirm --txn OUT --txn IN`, or leave them")
+        for leg in g["legs"]:
+            print(f"  leg {_leg_text(leg)}")
+        for pair in g["pairs"]:
+            print(f"  option: out #{pair['out_txn_id']} -> in #{pair['in_txn_id']} "
+                  f"({pair['days_apart']} day(s) apart)")
+    return 0
+
+
+def _cmd_transfer_confirm(args: argparse.Namespace) -> int:
+    if args.txn is not None and args.window_days is not None:
+        raise CliError("--window-days applies only to --all-unambiguous")
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        if args.txn is not None:
+            result = transfers.link_pair(conn, txn_ids=args.txn)
+        else:
+            window = (transfers.DEFAULT_WINDOW_DAYS if args.window_days is None
+                      else args.window_days)
+            result = transfers.link_unambiguous(conn, window_days=window)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    if args.txn is not None:
+        _print_pair(result, "linked ")
+        return 0
+    for link in result["linked"]:
+        _print_pair(link, "linked ")
+    print(f"linked {len(result['linked'])}, ambiguous groups left for you "
+          f"{result['ambiguous_skipped']} (see `pf transfer candidates`)")
+    return 0
+
+
+def _cmd_transfer_unlink(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        link = transfers.unlink(conn, txn_id=args.txn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(link, indent=2))
+        return 0
+    _print_pair(link, "unlinked ")
+    return 0
+
+
+def _cmd_transfer_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        links = transfers.list_links(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(links, indent=2))
+        return 0
+    if not links:
+        print("no transfer links - see `pf transfer candidates`")
+        return 0
+    for link in links:
+        _print_pair(link)
+    return 0
+
+
 def _cmd_batch_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
@@ -811,6 +908,36 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--clear", action="store_true",
                       help="make them uncategorized again (rules may then assign one)")
     p.set_defaults(func=_cmd_txn_set_category)
+
+    p_transfer = sub.add_parser("transfer",
+                                help="link the two legs of a transfer between your accounts")
+    transfer_sub = p_transfer.add_subparsers(dest="transfer_command", required=True)
+    window_help = (f"days the two posting dates may differ, 0..{transfers.MAX_WINDOW_DAYS} "
+                   f"(default {transfers.DEFAULT_WINDOW_DAYS})")
+    p = transfer_sub.add_parser("candidates",
+                                help="suggest pairs: opposite amounts, same currency, two "
+                                "accounts, close dates; ambiguous ones are listed, not guessed")
+    p.add_argument("--window-days", type=int, default=transfers.DEFAULT_WINDOW_DAYS,
+                   help=window_help)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_transfer_candidates)
+    p = transfer_sub.add_parser("confirm", help="link one pair, or every unambiguous candidate")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--txn", type=int, action="append",
+                       help="transaction id of one leg (see `pf transfer candidates`); give "
+                       "exactly two")
+    which.add_argument("--all-unambiguous", action="store_true",
+                       help="link every unambiguous candidate; ambiguous ones are skipped")
+    p.add_argument("--window-days", type=int, help=f"with --all-unambiguous: {window_help}")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_transfer_confirm)
+    p = transfer_sub.add_parser("unlink", help="remove the link a transaction belongs to")
+    p.add_argument("--txn", required=True, type=int, help="transaction id of either leg")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_transfer_unlink)
+    p = transfer_sub.add_parser("list", help="list linked transfers, newest first")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_transfer_list)
 
     p_batch = sub.add_parser("batch", help="import batches")
     batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)

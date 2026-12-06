@@ -1,10 +1,11 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
-``category_list``, ``txn_list``, ``import_batch_list``, ``paths`` (no database needed). Write
-tools: ``import_file``, ``categorize`` and ``txn_set_category``. Migrate, backup, restore,
-account add / set-owner / unset-owner-change, txn set-owner, owner add / rename, category add /
-rename and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
+``category_list``, ``txn_list``, ``import_batch_list``, ``transfer_candidates``,
+``transfer_list``, ``paths`` (no database needed). Write tools: ``import_file``, ``categorize``
+and ``txn_set_category``. Migrate, backup, restore, account add / set-owner /
+unset-owner-change, txn set-owner, owner add / rename, category add / rename, transfer confirm /
+unlink and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -41,10 +42,11 @@ from . import accounts as _accounts
 from . import categories as _categories
 from . import ledger as _ledger
 from . import rules as _rules
+from . import transfers as _transfers
 
 READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
-    "txn_list", "import_batch_list", "paths",
+    "txn_list", "import_batch_list", "transfer_candidates", "transfer_list", "paths",
 )
 WRITE_TOOLS = ("import_file", "categorize", "txn_set_category")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
@@ -149,6 +151,24 @@ def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """[read] Import batches, newest first. Mirrors ``pf batch list --json``."""
     try:
         return _ledger.list_import_batches(conn)
+    except db.DbError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def transfer_candidates(conn: sqlite3.Connection,
+                        window_days: int = _transfers.DEFAULT_WINDOW_DAYS) -> dict[str, Any]:
+    """[read] Candidate transfer pairs, unambiguous and ambiguous. Mirrors
+    ``pf transfer candidates --json``."""
+    try:
+        return _transfers.find_candidates(conn, window_days=window_days)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def transfer_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """[read] Confirmed transfer links, newest first. Mirrors ``pf transfer list --json``."""
+    try:
+        return _transfers.list_links(conn)
     except db.DbError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -374,6 +394,21 @@ def build_server():
     def import_batch_list_tool() -> list[dict]:
         """Imported statement files, newest first, with their transaction counts."""
         return _run(import_batch_list)
+
+    @server.tool(name="transfer_candidates", annotations=ro)
+    def transfer_candidates_tool(window_days: StrictInt = 3) -> dict:
+        """Suggested transfers between the owner's own accounts: an out leg and an in leg
+        with opposite amounts (integer minor units), the same currency, different accounts
+        and posting dates at most window_days (0..31) apart. Unambiguous pairs and ambiguous
+        groups (every option listed) are reported, never linked: only the owner confirms a
+        transfer, with the CLI."""
+        return _run(lambda conn: transfer_candidates(conn, window_days))
+
+    @server.tool(name="transfer_list", annotations=ro)
+    def transfer_list_tool() -> list[dict]:
+        """Transfers the owner confirmed, newest first: each link's out and in legs,
+        days_apart and cross_owner (the legs belong to different owners)."""
+        return _run(transfer_list)
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:

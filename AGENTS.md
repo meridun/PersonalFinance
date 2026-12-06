@@ -28,6 +28,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`) and category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), newest first, filter by account, owner, dates, `uncategorized`, or `category` (plus `include_children`); filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
+| `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
+| `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
 | `paths` | read | where the database, inbox, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX file from the inbox directory into a named account; categorizes the new rows when a rules file is configured (`pf import`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
@@ -36,7 +38,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
-`pf category add`, `pf category rename`, and `pf import --rebind-account`. If a task needs one
+`pf category add`, `pf category rename`, `pf transfer confirm`, `pf transfer unlink`, and
+`pf import --rebind-account`. If a task needs one
 of them, stop and ask the owner to run it.
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a

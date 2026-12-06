@@ -49,13 +49,14 @@ app follow [AGENTS.md](AGENTS.md).
 ## Status
 
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
-`004_category_source`), config resolution, CLI `pf migrate`, `pf status`,
+`004_category_source`, `005_transfer_link`), config resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf categorize`, `pf backup`, `pf restore`, `pf import`
-(OFX/QFX), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`; MCP read tools
+(OFX/QFX), `pf paths`, `pf txn list|set-owner|set-category`, `pf batch list`,
+`pf transfer candidates|confirm|unlink|list`; MCP read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
-`import_batch_list`, `paths` and write tools `import_file` (inbox-confined), `categorize` and
-`txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
+`import_batch_list`, `paths`, `transfer_candidates`, `transfer_list` and write tools
+`import_file` (inbox-confined), `categorize` and `txn_set_category`; the `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: CSV import, budgeting, reports, an undo verb, and all
 sibling-app integration code.
 

@@ -111,6 +111,19 @@ def _txn_row(row: sqlite3.Row) -> dict:
     return txn
 
 
+def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, dict]:
+    """The rows of the existing transactions among ``txn_ids``, keyed by id, in the
+    :func:`list_transactions` shape (including the derived ``owner``). Missing ids are absent."""
+    ids = list(dict.fromkeys(txn_ids))
+    rows: dict[int, dict] = {}
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute(_TXN_SELECT + f" WHERE t.txn_id IN ({marks})", chunk):
+            rows[row["txn_id"]] = _txn_row(row)
+    return rows
+
+
 def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -> dict:
     """Set (``owner`` names an existing owner) or clear (``owner`` None) the owner override of
     transaction ``txn_id``; returns the transaction row as :func:`list_transactions` does.
