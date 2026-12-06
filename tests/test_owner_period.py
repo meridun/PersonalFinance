@@ -379,6 +379,37 @@ def test_override_wins_and_clearing_restores_the_derived_owner(changed):
         ledger.set_txn_owner(changed, txn_id=2, owner=None)
 
 
+def test_unset_owner_change_merges_equal_neighbours(changed):
+    # Primary, Alex from 2025-03-01, Primary from 2025-06-01 (A, B, A).
+    accounts.unset_owner_change(changed, account="Checking", effective_from="2025-06-01")
+    accounts.set_account_owner(changed, account="Checking", owner="Primary",
+                               effective_from="2025-06-01")
+    result = accounts.unset_owner_change(changed, account="Checking",
+                                         effective_from="2025-03-01")
+    assert accounts.owner_history(changed, account="Checking") == [
+        {"effective_from": None, "owner": "Primary"}]
+    assert result["removed"] == "2025-03-01"
+    assert result["merged_boundary"] == "2025-06-01"
+    assert result["owner"] == "Primary"
+    assert set(_owners_by_txn(changed).values()) == {"Primary"}
+    _assert_invariants(changed)
+
+
+@pytest.mark.parametrize("removed,history", [
+    # A, B, C: removing the middle leaves A, C (different neighbours).
+    ("2025-03-01", [(None, "Primary"), ("2025-06-01", "Sam")]),
+    # A, B, C: removing the last leaves A, B.
+    ("2025-06-01", [(None, "Primary"), ("2025-03-01", "Alex")]),
+], ids=["middle_differs", "last"])
+def test_unset_owner_change_without_merge(changed, removed, history):
+    result = accounts.unset_owner_change(changed, account="Checking", effective_from=removed)
+    assert [(h["effective_from"], h["owner"]) for h in
+            accounts.owner_history(changed, account="Checking")] == history
+    assert result["removed"] == removed
+    assert result["merged_boundary"] is None
+    _assert_invariants(changed)
+
+
 def test_set_owner_replaces_the_period_starting_on_that_date(changed):
     accounts.set_account_owner(changed, account="Checking", owner="Primary",
                                effective_from="2025-06-01")
@@ -436,6 +467,34 @@ def test_cli_set_owner_from_history_and_unset(capsys, cli_db):
                                "(current owner Alex)\n")
     rc, out, _ = run(capsys, "--db", p, "account", "list", "--owner", "Alex", "--json")
     assert [r["name"] for r in json.loads(out)] == ["Checking"]
+
+
+def test_cli_unset_owner_change_reports_merge(capsys, cli_db):
+    p = cli_db
+
+    def build():
+        for owner, on in (("Alex", "2025-06-01"), ("Primary", "2025-06-03")):
+            assert run(capsys, "--db", p, "account", "set-owner", "--account", "Checking",
+                       "--owner", owner, "--from", on)[0] == 0
+
+    build()
+    rc, out, _ = run(capsys, "--db", p, "account", "unset-owner-change", "--account",
+                     "Checking", "--from", "2025-06-01")
+    assert rc == 0 and out == ("account #1: Checking - owner change on 2025-06-01 removed; "
+                               "the change on 2025-06-03 was removed too, since the owner "
+                               "before and after was the same (current owner Primary)\n")
+    rc, out, _ = run(capsys, "--db", p, "account", "owner-history", "--account", "Checking")
+    assert rc == 0 and out == "beginning   Primary\n"
+
+    build()
+    rc, out, _ = run(capsys, "--db", p, "account", "unset-owner-change", "--account",
+                     "Checking", "--from", "2025-06-01", "--json")
+    assert rc == 0
+    result = json.loads(out)
+    assert (result["removed"], result["merged_boundary"], result["owner"]) == (
+        "2025-06-01", "2025-06-03", "Primary")
+    rc, out, _ = run(capsys, "--db", p, "account", "owner-history", "--account", "Checking")
+    assert rc == 0 and out == "beginning   Primary\n"
 
 
 def test_cli_set_owner_without_from(capsys, cli_db):

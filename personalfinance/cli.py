@@ -235,8 +235,14 @@ def _cmd_account_unset_owner_change(args: argparse.Namespace) -> int:
                                               effective_from=args.from_date)
     finally:
         conn.close()
+    if args.json:
+        print(json.dumps(account, indent=2))
+        return 0
+    merged = account["merged_boundary"]
+    also = ("" if merged is None else f"; the change on {merged} was removed too, since the "
+            "owner before and after was the same")
     print(f"account #{account['account_id']}: {sanitize_text(account['name'])} - owner change on "
-          f"{args.from_date} removed (current owner {sanitize_text(account['owner'])})")
+          f"{args.from_date} removed{also} (current owner {sanitize_text(account['owner'])})")
     return 0
 
 
@@ -804,6 +810,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", required=True, help="name of the account")
     p.add_argument("--from", dest="from_date", metavar="YYYY-MM-DD", required=True,
                    help="ISO date of the owner change to remove")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_unset_owner_change)
 
     p_category = sub.add_parser("category", help="manage categories")

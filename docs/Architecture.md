@@ -179,8 +179,11 @@ stay out of the primary user's income and spending.
   redundant boundary (the same owner as the period just before or just after; the message
   names the `pf account unset-owner-change` to run instead). `pf account unset-owner-change
   --account A --from DATE` removes a mistaken change; the initial period cannot be removed.
-  `pf txn set-owner` likewise refuses setting the override a transaction already has, and
-  clearing one it does not have.
+  When the periods either side of the removed one name the same owner, the later boundary is
+  removed too, in the same transaction, so the history never holds a redundant boundary; the
+  output says so (`merged_boundary` in `--json`, beside `removed`). `pf txn set-owner`
+  likewise refuses setting the override a transaction already has, and clearing one it does not
+  have.
 - **Carried balance (decided; for reports, issue #12, to implement).** The account balance
   carried across an owner-change boundary is treated as a cross-owner transfer from the old
   owner to the new owner, unless it is zero. It is derived in reports, never stored as a row.
