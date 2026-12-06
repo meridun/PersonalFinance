@@ -157,7 +157,12 @@ nothing, removing nothing outside `<root>/<N>`.
 `sdlc worktree <N>` takes only a canonical issue number (positive, no leading zeros) and creates
 `<WORKTREE_ROOT>/<N>`; `sdlc worktree-sweep` considers a worktree only when its resolved path is
 exactly `<WORKTREE_ROOT>/<N>` with `<N>` canonical (parent is the root itself, never the main
-checkout), compared case-insensitively on Windows and exactly elsewhere.
+checkout), compared case-insensitively on Windows and exactly elsewhere. It reads each candidate's
+issue (`gh issue view <N> --json state,labels`) and prints `LEAVE <path> (#<N>) — <reason>` without
+removing when the issue is open with `sdlc:wip` (a live claim), when the issue state cannot be
+read, or when the tree is dirty. A clean tree is removed only when its branch ref is gone, its
+branch has a merged PR, or its issue is closed. A branch that is merely an ancestor of
+`<DEFAULT_BRANCH>` is not treated as merged: a freshly cut branch has no commits of its own.
 
 ## 9. Operation table
 

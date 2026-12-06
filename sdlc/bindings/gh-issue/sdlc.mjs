@@ -48,7 +48,7 @@
  *                                     branches, PR state (dry run unless --apply)
  *   sdlc node-modules [--apply]       sync the main checkout's shared node_modules to package-lock.json
  *                                     (drift-gated by a lockfile hash stamp; never inside a worktree, never npm ci)
- *   sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/merged or issue closed
+ *   sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/PR-merged or issue closed (never a live sdlc:wip claim)
  *   sdlc conflict-scan [--apply]      comment + bounce-to-build issues whose open PR conflicts with the default branch
  *   sdlc deps     [--apply]           readiness labels (blocked/ready) DERIVED from native dependency edges, + lint;
  *                                     `--migrate` proposes edges from prose `Depends on #n` lines (dry run unless --apply)
@@ -1223,23 +1223,46 @@ export function linkWorktreeNodeModules(root, target, log = () => {}) {
 
 /**
  * Decide which issue-scoped worktrees to remove. A tree is removable ONLY when
- * it is clean AND done — done meaning its branch is gone/merged OR its issue is
- * closed. Dirty-but-done trees and still-active trees are left with a reason, so
+ * it is clean AND done — done meaning its branch is gone or PR-merged OR its
+ * issue is closed. Dirty-but-done trees and still-active trees are left with a reason, so
  * uncommitted work is never destroyed. Pure — the caller gathers each tree's
- * `clean` / `branchGone` / `issueClosed` status and executes the plan.
+ * status and executes the plan.
  *
- * @param {Array<{path,branch,issue,clean,branchGone,issueClosed}>} trees
+ * Two guards run before the done test, because a worktree can look done while a
+ * worker is inside it:
+ *   `issueWip`      the issue is open and carries `sdlc:wip` — a live claim, so
+ *                   the tree is in use whatever its branch looks like.
+ *   `issueUnknown`  the issue state could not be read — fail closed.
+ * `unlanded` only sharpens the LEAVE reason: the branch has nothing beyond the
+ * default branch (freshly cut, zero commits) and no merged PR. The caller must
+ * NOT report that as `branchGone`: a zero-commit branch is an ancestor of the
+ * default branch without ever having been merged.
+ *
+ * @param {Array<{path,branch,issue,clean,branchGone,issueClosed,issueWip?,issueUnknown?,unlanded?}>} trees
  * @returns {{ remove: Array, leave: Array }} each entry carries a `reason`
  */
 export function planWorktreeSweep(trees) {
   const remove = [];
   const leave = [];
   for (const t of trees ?? []) {
+    if (t.issueWip) {
+      leave.push({ ...t, reason: `in use (issue open with ${WIP_LABEL} — live claim)` });
+      continue;
+    }
+    if (t.issueUnknown) {
+      leave.push({ ...t, reason: 'issue state unreadable — not provably done' });
+      continue;
+    }
     const done = [];
     if (t.branchGone) done.push('branch gone/merged');
     if (t.issueClosed) done.push('issue closed');
     if (done.length === 0) {
-      leave.push({ ...t, reason: 'active (branch present, issue open)' });
+      leave.push({
+        ...t,
+        reason: t.unlanded
+          ? `active (branch has no commits beyond ${DEFAULT_BRANCH} and no merged PR, issue open)`
+          : 'active (branch present, issue open)',
+      });
     } else if (!t.clean) {
       leave.push({ ...t, reason: `dirty — ${done.join(', ')} but uncommitted changes present` });
     } else {
@@ -3095,8 +3118,12 @@ function readInstallStamp(mainRoot) {
 /** Record the installed lockfile hash; a failure to stamp is reported, never fatal. */
 function writeInstallStamp(mainRoot, lockHash) {
   try {
+    // A zero-dependency project's `npm install` creates no node_modules, so
+    // make the stamp's directory: otherwise every cycle reinstalls.
+    const stampPath = path.join(mainRoot, ...INSTALL_STAMP_PATH);
+    fs.mkdirSync(path.dirname(stampPath), { recursive: true });
     fs.writeFileSync(
-      path.join(mainRoot, ...INSTALL_STAMP_PATH),
+      stampPath,
       `${JSON.stringify({ lockHash, installedAt: new Date().toISOString() }, null, 2)}\n`,
     );
     return true;
@@ -3393,48 +3420,59 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
       strays = [];
     }
 
-    // branchGone/merged: no branch ref, OR the branch is ancestry-merged into
-    // origin/<DEFAULT_BRANCH>, OR its PR is MERGED. All are positive "landed"
-    // signals — none fires on a fresh never-pushed branch, so in-progress work
-    // is safe.
+    // branchGone: no branch ref, OR the branch's PR is MERGED. Ancestry alone is
+    // NOT a landed signal: a branch just cut from <DEFAULT_BRANCH> has zero
+    // commits, so its tip is an ancestor of origin/<DEFAULT_BRANCH> while a
+    // worker is still inside the tree. Ancestry with no merged PR is reported as
+    // `unlanded` and removes nothing by itself — the issue must be closed.
     let branchGone = false;
+    let unlanded = false;
     if (!t.branch) {
       branchGone = true; // detached worktree with no branch
     } else {
+      let refExists = true;
       try {
         git(['show-ref', '--verify', '--quiet', `refs/heads/${t.branch}`]);
-        // branch exists locally — check merged / PR state
-        let merged = false;
+      } catch {
+        refExists = false; // branch ref no longer exists
+      }
+      if (!refExists) {
+        branchGone = true;
+      } else {
         try {
-          git(['merge-base', '--is-ancestor', t.branch, `origin/${DEFAULT_BRANCH}`]);
-          merged = true;
+          const prs = JSON.parse(gh(['pr', 'list', '--head', t.branch, '--state', 'merged', '--json', 'number']));
+          branchGone = Array.isArray(prs) && prs.length > 0;
         } catch {
-          merged = false;
+          branchGone = false;
         }
-        if (!merged) {
+        if (!branchGone) {
           try {
-            const prs = JSON.parse(gh(['pr', 'list', '--head', t.branch, '--state', 'merged', '--json', 'number']));
-            merged = Array.isArray(prs) && prs.length > 0;
+            git(['merge-base', '--is-ancestor', t.branch, `origin/${DEFAULT_BRANCH}`]);
+            unlanded = true;
           } catch {
-            merged = false;
+            unlanded = false;
           }
         }
-        branchGone = merged;
-      } catch {
-        branchGone = true; // branch ref no longer exists
       }
     }
 
-    // issueClosed: the owning issue is CLOSED. Ambiguous/unreadable → false.
+    // Issue state and labels in one read. CLOSED is a done signal; OPEN with
+    // sdlc:wip is a live claim (never swept); unreadable fails closed.
     let issueClosed = false;
+    let issueWip = false;
+    let issueUnknown = true;
     try {
-      const state = JSON.parse(gh(['issue', 'view', String(t.issue), '--json', 'state'])).state;
-      issueClosed = state === 'CLOSED';
+      const issue = JSON.parse(gh(['issue', 'view', String(t.issue), '--json', 'state,labels']));
+      if (issue.state === 'CLOSED' || issue.state === 'OPEN') {
+        issueUnknown = false;
+        issueClosed = issue.state === 'CLOSED';
+        issueWip = !issueClosed && (issue.labels ?? []).some((l) => (l?.name ?? l) === WIP_LABEL);
+      }
     } catch {
-      issueClosed = false;
+      issueUnknown = true;
     }
 
-    return { ...t, clean, strays, branchGone, issueClosed };
+    return { ...t, clean, strays, branchGone, unlanded, issueClosed, issueWip, issueUnknown };
   });
 
   const plan = planWorktreeSweep(enriched);
@@ -3959,7 +3997,7 @@ const USAGE = `sdlc — deterministic SDLC pipeline one-shots (reference impleme
                                     each STALLED line ends "owner <run-id>" or "owner unknown"
   sdlc git-maint [--apply]          fetch --prune (always), ff ${DEFAULT_BRANCH}, prune ancestry/squash-merged branches, PR state (dry run unless --apply)
   sdlc node-modules [--apply]       sync the main checkout's shared node_modules to package-lock.json (drift-gated)
-  sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/merged or issue closed
+  sdlc worktree-sweep [--apply]     remove clean issue-scoped worktrees whose branch is gone/PR-merged or issue closed (never a live sdlc:wip claim)
   sdlc conflict-scan [--apply]      nudge + bounce-to-build issues whose open PR conflicts with ${DEFAULT_BRANCH}
   sdlc deps     [--apply]           readiness labels (blocked/ready) derived from native issue dependencies + lint (label-only blocked, cycles)
   sdlc deps --migrate [--apply]     prose "Depends on #n" lines → native blocked_by edges (dry run unless --apply)
