@@ -1,11 +1,11 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
-per-transaction owner override and manual transaction categories."""
+per-transaction owner override, manual transaction categories and transaction tags."""
 
 from __future__ import annotations
 
 import sqlite3
 
-from . import accounts, categories, db
+from . import accounts, categories, db, tags
 
 MAX_LIMIT = 1000
 MAX_SET_CATEGORY = 500  # transaction ids per set-category call
@@ -33,6 +33,7 @@ def list_transactions(
     uncategorized: bool = False,
     category: str | None = None,
     include_children: bool = False,
+    tag: str | None = None,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -46,6 +47,8 @@ def list_transactions(
     ``category_rule`` (the label of the rule that assigned it, or None) and ``import_batch_id``.
     ``uncategorized`` keeps only rows without a category; ``category`` (an existing path) keeps
     only rows in exactly that category, or with ``include_children`` also in its descendants.
+    ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
+    every other filter. Each row also has ``tags``: ``[{"name", "source", "rule"}]`` by name.
     """
     db.require_migrated(conn)
     since = accounts.clean_date(since, "since")
@@ -80,12 +83,20 @@ def list_transactions(
     if category is not None:
         where.append(_IN_SUBTREE if include_children else "t.category_id = ?")
         params.append(categories.category_id(conn, category))
+    if tag is not None:
+        where.append(_HAS_TAG)
+        params.append(tags.tag_id(conn, tag))
     sql = (
         _TXN_SELECT
         + (" WHERE " + " AND ".join(where) if where else "")
         + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
     )
-    return [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
+    rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
+    return _attach_tags(conn, rows)
+
+
+# The transaction carries the tag (one bound parameter: the tag id).
+_HAS_TAG = "EXISTS (SELECT 1 FROM txn_tag x WHERE x.txn_id = t.txn_id AND x.tag_id = ?)"
 
 
 # The category and its descendants.
@@ -111,6 +122,31 @@ def _txn_row(row: sqlite3.Row) -> dict:
     return txn
 
 
+def _attach_tags(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """Set each row's ``tags`` (``[{"name", "source", "rule"}]``, by name) in place; returns
+    ``rows``. One query per 500 ids, not a join in the main select."""
+    found: dict[int, list[dict]] = {}
+    ids = list(dict.fromkeys(r["txn_id"] for r in rows))
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute(
+            "SELECT x.txn_id, g.name, x.source, x.rule FROM txn_tag x "
+            f"JOIN tag g ON g.tag_id = x.tag_id WHERE x.txn_id IN ({marks}) "
+            "ORDER BY g.name_key, g.tag_id", chunk,
+        ):
+            found.setdefault(row["txn_id"], []).append(
+                {"name": row["name"], "source": row["source"], "rule": row["rule"]})
+    for r in rows:
+        r["tags"] = found.get(r["txn_id"], [])
+    return rows
+
+
+def _row(conn: sqlite3.Connection, txn_id: int) -> dict:
+    return _attach_tags(conn, [_txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?",
+                                                     (txn_id,)).fetchone())])[0]
+
+
 def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, dict]:
     """The rows of the existing transactions among ``txn_ids``, keyed by id, in the
     :func:`list_transactions` shape (including the derived ``owner``). Missing ids are absent."""
@@ -121,6 +157,7 @@ def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, 
         marks = ", ".join("?" * len(chunk))
         for row in conn.execute(_TXN_SELECT + f" WHERE t.txn_id IN ({marks})", chunk):
             rows[row["txn_id"]] = _txn_row(row)
+    _attach_tags(conn, list(rows.values()))
     return rows
 
 
@@ -144,7 +181,7 @@ def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -
         raise ValueError(f"transaction #{txn_id} is already overridden to that owner")
     with conn:
         conn.execute("UPDATE txn SET owner_override_id = ? WHERE txn_id = ?", (oid, txn_id))
-    return _txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())
+    return _row(conn, txn_id)
 
 
 def set_txn_category(conn: sqlite3.Connection, *, txn_ids: list[int],
@@ -157,15 +194,7 @@ def set_txn_category(conn: sqlite3.Connection, *, txn_ids: list[int],
     clearing an uncategorized transaction, and setting the manual category it already has.
     """
     db.require_migrated(conn)
-    if isinstance(txn_ids, (str, bytes)) or not isinstance(txn_ids, (list, tuple)):
-        raise ValueError("txn ids must be a list of integers")
-    if not txn_ids:
-        raise ValueError("pass at least one txn id")
-    if len(txn_ids) > MAX_SET_CATEGORY:
-        raise ValueError(f"at most {MAX_SET_CATEGORY} txn ids at once, got {len(txn_ids)}")
-    ids = [_bounded_int(i, "txn id", 1, MAX_SQLITE_INT) for i in txn_ids]
-    if len(set(ids)) != len(ids):
-        raise ValueError("each txn id may be given only once")
+    ids = _txn_ids(txn_ids)
     cid = categories.category_id(conn, category) if category is not None else None
     for txn_id in ids:
         row = conn.execute("SELECT category_id, category_source FROM txn WHERE txn_id = ?",
@@ -181,8 +210,63 @@ def set_txn_category(conn: sqlite3.Connection, *, txn_ids: list[int],
         conn.executemany(
             "UPDATE txn SET category_id = ?, category_source = ?, category_rule = NULL "
             "WHERE txn_id = ?", [(cid, source, txn_id) for txn_id in ids])
-    return [_txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())
-            for txn_id in ids]
+    return [_row(conn, txn_id) for txn_id in ids]
+
+
+def _txn_ids(txn_ids: list[int]) -> list[int]:
+    """1..MAX_SET_CATEGORY distinct transaction ids (existence is checked by the caller)."""
+    if isinstance(txn_ids, (str, bytes)) or not isinstance(txn_ids, (list, tuple)):
+        raise ValueError("txn ids must be a list of integers")
+    if not txn_ids:
+        raise ValueError("pass at least one txn id")
+    if len(txn_ids) > MAX_SET_CATEGORY:
+        raise ValueError(f"at most {MAX_SET_CATEGORY} txn ids at once, got {len(txn_ids)}")
+    ids = [_bounded_int(i, "txn id", 1, MAX_SQLITE_INT) for i in txn_ids]
+    if len(set(ids)) != len(ids):
+        raise ValueError("each txn id may be given only once")
+    return ids
+
+
+def set_txn_tags(conn: sqlite3.Connection, *, txn_ids: list[int], add: list[str] | None = None,
+                 remove: list[str] | None = None) -> list[dict]:
+    """Add and/or remove existing tags on every transaction in ``txn_ids`` (1..500 distinct
+    ids), all or nothing; returns their rows in that order.
+
+    An added tag is a manual link (``source = 'manual'``), which rules never add over, remove
+    or relabel; adding a tag a rule had set makes that link manual. Removing deletes the link
+    whatever its source, so a rule that still matches adds it back on the next categorize. The
+    category is never touched. Refused: a tag in both ``add`` and ``remove``, and a call that
+    would change nothing at all.
+    """
+    db.require_migrated(conn)
+    if add is None and remove is None:
+        raise ValueError("pass tags to add or remove")
+    ids = _txn_ids(txn_ids)
+    add_ids = tags.tag_ids(conn, add, "tags to add") if add is not None else []
+    remove_ids = tags.tag_ids(conn, remove, "tags to remove") if remove is not None else []
+    if set(add_ids) & set(remove_ids):
+        raise ValueError("a tag cannot be both added and removed")
+    changes = 0
+    for txn_id in ids:
+        if conn.execute("SELECT 1 FROM txn WHERE txn_id = ?", (txn_id,)).fetchone() is None:
+            raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+        have = {r["tag_id"]: r["source"] for r in conn.execute(
+            "SELECT tag_id, source FROM txn_tag WHERE txn_id = ?", (txn_id,))}
+        changes += sum(1 for t in add_ids if have.get(t) != "manual")
+        changes += sum(1 for t in remove_ids if t in have)
+    if not changes:
+        raise ValueError("nothing to change: the transactions already have the tags to add "
+                         "(set manually) and none of the tags to remove")
+    now = db.utc_now()
+    with conn:
+        conn.executemany(
+            "INSERT INTO txn_tag (txn_id, tag_id, source, rule, created_at) "
+            "VALUES (?, ?, 'manual', NULL, ?) "
+            "ON CONFLICT(txn_id, tag_id) DO UPDATE SET source = 'manual', rule = NULL",
+            [(txn_id, t, now) for txn_id in ids for t in add_ids])
+        conn.executemany("DELETE FROM txn_tag WHERE txn_id = ? AND tag_id = ?",
+                         [(txn_id, t) for txn_id in ids for t in remove_ids])
+    return [_row(conn, txn_id) for txn_id in ids]
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
@@ -303,3 +387,4 @@ def lookup_import_batch(conn: sqlite3.Connection, *, batch_id: int | None = None
                         "FilingCabinet reference yet")
         raise ValueError(message)
     return row
+

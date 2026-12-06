@@ -1,4 +1,5 @@
-"""Categorization rules: the owner's private TOML file, validated whole, applied first-match-wins.
+"""Categorization rules: the owner's private TOML file, validated whole. A rule sets a category
+(first match wins), tags (every match adds), or both.
 
 The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
 ``[paths].rules_file``) and holds an ordered array of tables::
@@ -7,7 +8,8 @@ The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
     label = "coffee"           # required, unique in the file; stored as the provenance
     match = "corner coffee"    # required; case-insensitive substring of payee or description,
                                # exactly as written (leading/trailing spaces count)
-    category = "Food:Coffee"   # required; an existing category path
+    category = "Food:Coffee"   # an existing category path (a rule needs category, tags or both)
+    tags = ["reimbursable"]    # optional: existing tag names, added to every matching transaction
     account = "Checking"       # optional: only this account
     owner = "Alex"             # optional: only transactions whose derived owner is this
     direction = "out"          # optional: "in" (amount > 0) or "out" (amount < 0)
@@ -18,9 +20,18 @@ Amount bounds are major units, a TOML string or integer (never a float), parsed 
 :func:`money.parse_scaled` at :data:`AMOUNT_SCALE` and compared as integers.
 
 The whole file is validated before anything is applied; an error names the rule by position
-and label and never echoes unsanitised text. The FIRST matching rule wins. Rule-assigned
-categories (``category_source = 'rule'``) are derived: re-applying the rules updates them when
-another rule now wins and clears them when none matches. Manual categories are never touched.
+and label and never echoes unsanitised text.
+
+**Categories.** The FIRST matching rule that has a ``category`` wins; a tag-only rule never
+blocks a category rule below it. Rule-assigned categories (``category_source = 'rule'``) are
+derived: re-applying the rules updates them when another rule now wins and clears them when
+none matches. Manual categories are never touched.
+
+**Tags** are additive: EVERY matching rule that has ``tags`` adds them, each tag labelled by the
+first rule that supplies it. Rule-sourced tag links (``txn_tag.source = 'rule'``) are derived
+the same way: a link no matching rule still produces is removed, a missing one added, a label
+updated. Manual tag links are never added over, removed or relabelled. Tags are derived on
+manually categorized transactions too: a manual category protects the category, not the tags.
 """
 
 from __future__ import annotations
@@ -32,13 +43,14 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import accounts, categories, db, money
+from . import accounts, categories, db, money, tags
 from .text import sanitize_text
 
 TEXT_KEYS = ("label", "match", "category", "account", "owner", "direction")
 AMOUNT_KEYS = ("min_amount", "max_amount")
-RULE_KEYS = TEXT_KEYS + AMOUNT_KEYS
-REQUIRED_KEYS = ("label", "match", "category")
+LIST_KEYS = ("tags",)
+RULE_KEYS = TEXT_KEYS + AMOUNT_KEYS + LIST_KEYS
+REQUIRED_KEYS = ("label", "match")
 DIRECTIONS = ("in", "out")
 MAX_RULES_BYTES = 1024 * 1024
 # Amount bounds are held in units of 10**-AMOUNT_SCALE of a major unit: the most decimal
@@ -55,12 +67,13 @@ class Rule:
     position: int
     label: str
     needle: str  # the casefolded match text
-    category_id: int
+    category_id: int | None
     account_id: int | None = None
     owner_id: int | None = None
     direction: str | None = None
     min_amount: int | None = None  # in 10**-AMOUNT_SCALE major units, inclusive
     max_amount: int | None = None  # in 10**-AMOUNT_SCALE major units, exclusive
+    tags: tuple[int, ...] = ()  # tag ids, in file order
 
 
 def _keys(names) -> str:
@@ -131,6 +144,13 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     for key in REQUIRED_KEYS:
         if key not in entry:
             raise fail(f"missing required key {key!r}")
+    if "category" not in entry and "tags" not in entry:
+        raise fail("missing required key 'category' (a rule needs 'category', 'tags' or both)")
+    if "tags" in entry:
+        value = entry["tags"]
+        if not isinstance(value, list) or not value or not all(
+                isinstance(v, str) and v.strip() for v in value):
+            raise fail("'tags' must be an array of tag names, such as [\"reimbursable\"]")
     for key in TEXT_KEYS:
         if key not in entry:
             continue
@@ -164,14 +184,16 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     if len(bounds) == 2 and bounds["min_amount"] >= bounds["max_amount"]:
         raise fail("'min_amount' must be less than 'max_amount'")
     try:
-        category_id = categories.category_id(conn, entry["category"])
+        category_id = (categories.category_id(conn, entry["category"])
+                       if "category" in entry else None)
+        tag_ids = tuple(tags.tag_ids(conn, entry["tags"], "'tags'")) if "tags" in entry else ()
         account_id = (accounts._account_id(conn, entry["account"])
                       if "account" in entry else None)
         owner_id = accounts.owner_id(conn, entry["owner"]) if "owner" in entry else None
     except ValueError as exc:
         raise fail(str(exc)) from None
     return Rule(position, label, match.casefold(), category_id, account_id, owner_id,
-                direction, bounds.get("min_amount"), bounds.get("max_amount"))
+                direction, bounds.get("min_amount"), bounds.get("max_amount"), tag_ids)
 
 
 def _amount(value) -> int:
@@ -192,29 +214,32 @@ def _amount(value) -> int:
         raise ValueError(f"is invalid: {sanitize_text(str(exc))}") from None
 
 
-def first_match(rules: list[Rule], row) -> Rule | None:
-    """The first rule matching ``row`` (txn_id, account_id, owner_id, amount_minor, currency,
-    payee, description), or None."""
-    texts = [(row["payee"] or "").casefold(), (row["description"] or "").casefold()]
+def matches(rule: Rule, row) -> bool:
+    """Whether ``rule`` matches ``row`` (txn_id, account_id, owner_id, amount_minor, currency,
+    payee, description)."""
     amount = row["amount_minor"]
-    size = None  # abs(amount) in 10**-AMOUNT_SCALE major units, computed when first needed
+    if rule.min_amount is not None or rule.max_amount is not None:
+        size = abs(amount) * 10 ** (AMOUNT_SCALE - money.exponent(row["currency"]))
+        if rule.min_amount is not None and size < rule.min_amount:
+            return False
+        if rule.max_amount is not None and size >= rule.max_amount:
+            return False
+    if rule.account_id is not None and row["account_id"] != rule.account_id:
+        return False
+    if rule.owner_id is not None and row["owner_id"] != rule.owner_id:
+        return False
+    if rule.direction == "in" and not amount > 0:
+        return False
+    if rule.direction == "out" and not amount < 0:
+        return False
+    texts = ((row["payee"] or "").casefold(), (row["description"] or "").casefold())
+    return any(rule.needle in text for text in texts)
+
+
+def first_match(rules: list[Rule], row) -> Rule | None:
+    """The first rule with a category that matches ``row`` (see :func:`matches`), or None."""
     for rule in rules:
-        if rule.min_amount is not None or rule.max_amount is not None:
-            if size is None:
-                size = abs(amount) * 10 ** (AMOUNT_SCALE - money.exponent(row["currency"]))
-            if rule.min_amount is not None and size < rule.min_amount:
-                continue
-            if rule.max_amount is not None and size >= rule.max_amount:
-                continue
-        if rule.account_id is not None and row["account_id"] != rule.account_id:
-            continue
-        if rule.owner_id is not None and row["owner_id"] != rule.owner_id:
-            continue
-        if rule.direction == "in" and not amount > 0:
-            continue
-        if rule.direction == "out" and not amount < 0:
-            continue
-        if any(rule.needle in text for text in texts):
+        if rule.category_id is not None and matches(rule, row):
             return rule
     return None
 
@@ -229,40 +254,88 @@ _SCOPE_SELECT = (
 
 def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
                 params: list) -> dict:
-    """Re-derive the rule-assigned category of every transaction matching ``where`` (fixed SQL
-    fragments, ANDed) inside the caller's transaction; returns ``counts`` and per-rule
-    ``rules`` ({label, matched}, in file order).
+    """Re-derive the rule-assigned category and rule tags of every transaction matching
+    ``where`` (fixed SQL fragments, ANDed) inside the caller's transaction; returns ``counts``,
+    ``tag_counts`` and per-rule ``rules`` ({label, matched}, in file order).
 
     ``counts``: ``assigned`` (was uncategorized), ``changed`` (another rule or category now),
     ``cleared`` (no rule matches any more), ``unchanged`` (including rows that stay
     uncategorized), ``manual_skipped`` and ``uncategorized_remaining`` (in scope, after this).
+    ``tag_counts`` (tag links): ``added``, ``removed`` (no matching rule supplies it any more),
+    ``relabelled`` (another rule supplies it now), ``unchanged`` and ``manual_kept`` (a rule
+    would add it, but a manual link exists). ``matched`` counts the rows where the rule won
+    the category of a non-manual row, or matched and has tags.
     """
     counts = dict.fromkeys(("assigned", "changed", "cleared", "unchanged", "manual_skipped",
                             "uncategorized_remaining"), 0)
     matched = dict.fromkeys((r.label for r in rules), 0)
     sql = _SCOPE_SELECT + (" WHERE " + " AND ".join(where) if where else "")
-    updates = []
+    tag_counts = dict.fromkeys(("added", "removed", "relabelled", "unchanged", "manual_kept"), 0)
+    tag_rules = [r for r in rules if r.tags]
+    # The in-scope links to diff against; with no tagging rule only rule links can change.
+    link_where = where if tag_rules else ["x.source = 'rule'", *where]
+    link_sql = ("SELECT x.txn_id, x.tag_id, x.source, x.rule FROM txn_tag x "
+                "JOIN txn t ON t.txn_id = x.txn_id JOIN txn_owner tw ON tw.txn_id = t.txn_id"
+                + (" WHERE " + " AND ".join(link_where) if link_where else ""))
+    links: dict[int, dict[int, tuple[str, str | None]]] = {}
+    for link in conn.execute(link_sql, params):
+        links.setdefault(link["txn_id"], {})[link["tag_id"]] = (link["source"], link["rule"])
+    updates, inserts, deletes, relabels = [], [], [], []
     for row in conn.execute(sql, params).fetchall():
+        txn_id = row["txn_id"]
+        winner = None
         if row["category_source"] == "manual":
             counts["manual_skipped"] += 1
-            continue
-        rule = first_match(rules, row)
-        new = (rule.category_id, rule.label) if rule else None
-        old = ((row["category_id"], row["category_rule"])
-               if row["category_source"] == "rule" else None)
-        if rule:
-            matched[rule.label] += 1
         else:
-            counts["uncategorized_remaining"] += 1
-        if new == old:
-            counts["unchanged"] += 1
-            continue
-        counts["assigned" if old is None else "cleared" if new is None else "changed"] += 1
-        updates.append((new[0], "rule", new[1], row["txn_id"]) if new
-                       else (None, None, None, row["txn_id"]))
+            winner = first_match(rules, row)
+            new = (winner.category_id, winner.label) if winner else None
+            old = ((row["category_id"], row["category_rule"])
+                   if row["category_source"] == "rule" else None)
+            if not winner:
+                counts["uncategorized_remaining"] += 1
+            if new == old:
+                counts["unchanged"] += 1
+            else:
+                counts["assigned" if old is None else "cleared" if new is None
+                       else "changed"] += 1
+                updates.append((new[0], "rule", new[1], txn_id) if new
+                               else (None, None, None, txn_id))
+        desired: dict[int, str] = {}
+        for rule in tag_rules:
+            if matches(rule, row):
+                if rule is not winner:
+                    matched[rule.label] += 1
+                for tag in rule.tags:
+                    desired.setdefault(tag, rule.label)
+        if winner:
+            matched[winner.label] += 1
+        have = links.get(txn_id, {})
+        for tag, label in desired.items():
+            source, current = have.get(tag, (None, None))
+            if source == "manual":
+                tag_counts["manual_kept"] += 1
+            elif source is None:
+                tag_counts["added"] += 1
+                inserts.append((txn_id, tag, label))
+            elif current != label:
+                tag_counts["relabelled"] += 1
+                relabels.append((label, txn_id, tag))
+            else:
+                tag_counts["unchanged"] += 1
+        for tag, (source, _) in have.items():
+            if source == "rule" and tag not in desired:
+                tag_counts["removed"] += 1
+                deletes.append((txn_id, tag))
     conn.executemany("UPDATE txn SET category_id = ?, category_source = ?, category_rule = ? "
                      "WHERE txn_id = ?", updates)
-    return {"counts": counts,
+    conn.executemany("DELETE FROM txn_tag WHERE txn_id = ? AND tag_id = ? AND source = 'rule'",
+                     deletes)
+    conn.executemany("UPDATE txn_tag SET rule = ? WHERE txn_id = ? AND tag_id = ? "
+                     "AND source = 'rule'", relabels)
+    now = db.utc_now()
+    conn.executemany("INSERT INTO txn_tag (txn_id, tag_id, source, rule, created_at) "
+                     "VALUES (?, ?, 'rule', ?, ?)", [(*i, now) for i in inserts])
+    return {"counts": counts, "tag_counts": tag_counts,
             "rules": [{"label": r.label, "matched": matched[r.label]} for r in rules]}
 
 

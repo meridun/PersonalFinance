@@ -26,13 +26,14 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `account_list` | read | all accounts with their current owner, optionally one owner's (`pf account list`) |
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
-| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`) and category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), newest first, filter by account, owner, dates, `uncategorized`, or `category` (plus `include_children`); filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
+| `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label) and `tags` (`name`, `source`, `rule`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`) or `tag`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference (`pf batch lookup`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
-| `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded (`pf report spending`) |
-| `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's, excluding linked transfers (`pf report cashflow`) |
+| `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's or one `tag`'s, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded; `by` is `category` or `tag` (non-additive: a transaction with several tags is in each row, `total_minor` counts it once) (`pf report spending`) |
+| `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's or one `tag`'s, excluding linked transfers; `by` is `month` or `tag` (non-additive; `totals` count each transaction once) (`pf report cashflow`) |
 | `report_owner_ledger` | read | linked transfers between different derived owners (`kind: transfer`) and the balance carried at each owner change (`kind: carried`), with a running balance per owner pair and currency (`pf report owner-ledger`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
@@ -40,11 +41,12 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
+| `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
-`pf category add`, `pf category rename`, `pf transfer confirm`, `pf transfer unlink`, and
+`pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`, and
 `pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note). If a
 task needs one of them, stop and ask the owner to run it.
 
@@ -162,7 +164,10 @@ changed by rules.
 4. Propose new rules as text for the owner to add to their rules file. Edit that file only when
    the owner tells you to; the MCP tools never edit it.
 5. Never invent categories: use paths from `category_list`, and if one is missing ask the
-   owner to run `pf category add`.
+   owner to run `pf category add`. Tags work the same way: they must already exist
+   (`tag_list`), and only the owner creates them (`pf tag add`). A rule may set `tags` as well
+   as, or instead of, a category; every matching rule adds its tags, and `txn_set_tags` (only
+   for changes the owner approved) makes a tag manual, which rules never remove.
 6. Never put the owner's real rules or categories in this repository, an issue, a pull request
    or a commit message.
 

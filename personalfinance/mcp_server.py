@@ -47,15 +47,17 @@ from . import categories as _categories
 from . import ledger as _ledger
 from . import reports as _reports
 from . import rules as _rules
+from . import tags as _tags
 from . import transfers as _transfers
 
 READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
     "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
+    "tag_list",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
-               "import_batch_record_filed")
+               "import_batch_record_filed", "txn_set_tags")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -131,6 +133,14 @@ def category_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         raise ToolError(str(exc)) from exc
 
 
+def tag_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """[read] Tags by name. Mirrors ``pf tag list --json``."""
+    try:
+        return _tags.list_tags(conn)
+    except db.DbError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def txn_list(
     conn: sqlite3.Connection,
     account: str | None = None,
@@ -142,6 +152,7 @@ def txn_list(
     uncategorized: bool = False,
     category: str | None = None,
     include_children: bool = False,
+    tag: str | None = None,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
@@ -149,6 +160,7 @@ def txn_list(
             conn, account=account, owner=owner, since=since, until=until, limit=limit,
             offset=offset, uncategorized=_flag(uncategorized, "uncategorized"),
             category=category, include_children=_flag(include_children, "include_children"),
+            tag=tag,
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -192,22 +204,24 @@ def transfer_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def report_spending(conn: sqlite3.Connection, by: str = "category", month: str | None = None,
                     from_date: str | None = None, to_date: str | None = None,
-                    owner: str | None = None) -> dict[str, Any]:
+                    owner: str | None = None, tag: str | None = None) -> dict[str, Any]:
     """[read] Spending per category and currency. Mirrors ``pf report spending --json``."""
     try:
         return _reports.spending(conn, by=by, month=month, from_date=from_date,
-                                 to_date=to_date, owner=owner)
+                                 to_date=to_date, owner=owner, tag=tag)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
 
 def report_cashflow(conn: sqlite3.Connection, month: str | None = None,
                     from_date: str | None = None, to_date: str | None = None,
-                    owner: str | None = None) -> dict[str, Any]:
-    """[read] Income, expenses and net per month. Mirrors ``pf report cashflow --json``."""
+                    owner: str | None = None, by: str = "month",
+                    tag: str | None = None) -> dict[str, Any]:
+    """[read] Income, expenses and net per month (or per tag). Mirrors
+    ``pf report cashflow --json``."""
     try:
         return _reports.cashflow(conn, month=month, from_date=from_date, to_date=to_date,
-                                 owner=owner)
+                                 owner=owner, by=by, tag=tag)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -414,6 +428,19 @@ def txn_set_category(txn_ids: list[int], category: str | None = None) -> list[di
         conn.close()
 
 
+def txn_set_tags(txn_ids: list[int], add: list[str] | None = None,
+                 remove: list[str] | None = None) -> list[dict[str, Any]]:
+    """[write] Add (manual) and/or remove existing tags on up to 500 transactions, all or
+    nothing; never creates a tag. Mirrors ``pf txn set-tags --json``."""
+    conn = _connect(readonly=False)
+    try:
+        return _ledger.set_txn_tags(conn, txn_ids=txn_ids, add=add, remove=remove)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def import_batch_record_filed(batch_id: int, sha256: str) -> dict[str, Any]:
     """[write] Record that a batch's source file is filed in FilingCabinet; the sha256 must
     be the batch's own file hash. Idempotent. Mirrors ``pf batch record-filed --json``.
@@ -490,14 +517,22 @@ def build_server():
         uncategorized: StrictBool = False,
         category: str | None = None,
         include_children: StrictBool = False,
+        tag: str | None = None,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
         Each row names its account and its owner (the account's owner on the posting date,
-        unless owner_overridden is true), and its category path with category_source
-        (manual, rule or null) and category_rule. Filter by account, owner, dates,
-        uncategorized, or a category path (include_children for its subcategories)."""
+        unless owner_overridden is true), its category path with category_source
+        (manual, rule or null) and category_rule, and its tags (name, source, rule).
+        Filter by account, owner, dates, uncategorized, a category path (include_children
+        for its subcategories) or a tag name."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
-                                          uncategorized, category, include_children))
+                                          uncategorized, category, include_children, tag))
+
+    @server.tool(name="tag_list", annotations=ro)
+    def tag_list_tool() -> list[dict]:
+        """Tags by name with the number of transactions carrying each. Tags are flat
+        labels across the category tree; only the owner adds or renames them."""
+        return _run(tag_list)
 
     @server.tool(name="import_batch_list", annotations=ro)
     def import_batch_list_tool() -> list[dict]:
@@ -531,23 +566,29 @@ def build_server():
                   "may be omitted), never both; owner filters by each transaction's derived "
                   "owner. Amounts are integer minor units (cents), grouped by currency and "
                   "never summed across currencies; notes state what is excluded.")
+    tag_doc = "tag keeps only the transactions with that tag (an existing name, any case). "
 
     @server.tool(name="report_spending", annotations=ro, description=(
         "Spending per category path and currency: expense-kind categories net of refunds, "
         "plus uncategorized outflows as (uncategorized). Linked transfers, income- and "
-        "transfer-kind categories and uncategorized inflows are excluded. by is 'category'. "
-        + period_doc))
+        "transfer-kind categories and uncategorized inflows are excluded. by is 'category' "
+        "or 'tag'; grouping by tag is non-additive (a transaction with several tags is in "
+        "each of their rows; total_minor counts it once). " + tag_doc + period_doc))
     def report_spending_tool(by: StrictStr = "category", month: str | None = None,
                              from_date: str | None = None, to_date: str | None = None,
-                             owner: str | None = None) -> dict:
-        return _run(lambda conn: report_spending(conn, by, month, from_date, to_date, owner))
+                             owner: str | None = None, tag: str | None = None) -> dict:
+        return _run(lambda conn: report_spending(conn, by, month, from_date, to_date, owner,
+                                                 tag))
 
     @server.tool(name="report_cashflow", annotations=ro, description=(
         "Income, expenses (signed) and net per currency and month, over every transaction "
-        "except linked transfers (both legs). " + period_doc))
+        "except linked transfers (both legs). by is 'month' or 'tag'; grouping by tag is "
+        "non-additive (totals count each transaction once). " + tag_doc + period_doc))
     def report_cashflow_tool(month: str | None = None, from_date: str | None = None,
-                             to_date: str | None = None, owner: str | None = None) -> dict:
-        return _run(lambda conn: report_cashflow(conn, month, from_date, to_date, owner))
+                             to_date: str | None = None, owner: str | None = None,
+                             by: StrictStr = "month", tag: str | None = None) -> dict:
+        return _run(lambda conn: report_cashflow(conn, month, from_date, to_date, owner, by,
+                                                 tag))
 
     @server.tool(name="report_owner_ledger", annotations=ro, description=(
         "Money moved between owners: linked transfers whose legs have different derived "
@@ -636,6 +677,17 @@ def build_server():
         succeeds and import_batch_lookup shows the reference."""
         return import_batch_record_filed(batch_id, sha256)
 
+    @server.tool(name="txn_set_tags", annotations={"readOnlyHint": False,
+                                                   "destructiveHint": True,
+                                                   "idempotentHint": False})
+    def txn_set_tags_tool(txn_ids: list[StrictInt], add: list[StrictStr] | None = None,
+                          remove: list[StrictStr] | None = None) -> list[dict]:
+        """Add existing tags to (as a manual choice) and/or remove tags from up to 500
+        transactions; all or nothing, and the category is never changed. Never creates a
+        tag: only the owner adds tags, with the CLI. A removed tag that a rule still
+        matches comes back on the next categorize. Only for changes the owner approved."""
+        return txn_set_tags(txn_ids, add, remove)
+
     return server
 
 
@@ -645,4 +697,5 @@ def main() -> None:  # pragma: no cover - stdio entry point
 
 if __name__ == "__main__":  # pragma: no cover
     main()
+
 

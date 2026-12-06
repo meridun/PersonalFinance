@@ -323,7 +323,8 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["paths"].annotations.readOnlyHint is True
     assert tools["paths"].inputSchema.get("properties", {}) == {}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category", "import_batch_record_filed")
+                                      "txn_set_category", "import_batch_record_filed",
+                                      "txn_set_tags")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile
@@ -348,7 +349,7 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "limit", "offset", "uncategorized", "category",
-        "include_children"}
+        "include_children", "tag"}
     assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
     assert not any("owner" in name and name not in (
         "owner_list", "account_owner_history", "report_owner_ledger") for name in tools)
@@ -356,8 +357,10 @@ def test_build_server_registers_exactly_the_declared_tools():
     # cannot grow a write path unnoticed.
     report_params = {"owner", "month", "from_date", "to_date"}
     assert set(tools["report_owner_ledger"].inputSchema["properties"]) == report_params
-    assert set(tools["report_cashflow"].inputSchema["properties"]) == report_params
-    assert set(tools["report_spending"].inputSchema["properties"]) == report_params | {"by"}
+    assert set(tools["report_cashflow"].inputSchema["properties"]) == report_params | {
+        "by", "tag"}
+    assert set(tools["report_spending"].inputSchema["properties"]) == report_params | {
+        "by", "tag"}
     assert {"report_spending", "report_cashflow", "report_owner_ledger"} <= set(
         mcp_server.READ_ONLY_TOOLS)
     # Categories: listing, filtering, applying the owner's rules and per-transaction
@@ -369,5 +372,12 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["txn_set_category"].inputSchema["required"] == ["txn_ids"]
     assert not any("categor" in name and name not in (
         "category_list", "categorize", "txn_set_category") for name in tools)
+    # Tags: listing, filtering and per-transaction set/clear; adding and renaming tags stays
+    # CLI-only, so no tag-creating tool can appear unnoticed.
+    assert tools["tag_list"].inputSchema.get("properties", {}) == {}
+    assert set(tools["txn_set_tags"].inputSchema["properties"]) == {"txn_ids", "add", "remove"}
+    assert tools["txn_set_tags"].inputSchema["required"] == ["txn_ids"]
+    assert not any("tag" in name and name not in ("tag_list", "txn_set_tags")
+                   for name in tools)
     assert not any("rule" in prop for tool in tools.values()
                    for prop in tool.inputSchema.get("properties", {}))

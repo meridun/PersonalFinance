@@ -1,8 +1,8 @@
 """`pf` / `personalfinance` command-line entry point.
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
-unset-owner-change|binding-history, category add|list|rename, categorize, backup, restore,
-import, import-extraction, paths, txn list|set-owner|set-category,
+unset-owner-change|binding-history, category add|list|rename, tag add|list|rename, categorize,
+backup, restore, import, import-extraction, paths, txn list|set-owner|set-category|set-tags,
 transfer candidates|confirm|unlink|list, batch list|lookup|record-filed,
 report spending|cashflow|owner-ledger.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
@@ -54,6 +54,7 @@ from . import (
     money,
     reports,
     rules,
+    tags,
     transfers,
 )
 from .text import sanitize_text
@@ -522,7 +523,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
         rows = ledger.list_transactions(
             conn, account=args.account, owner=args.owner, since=args.since, until=args.until,
             limit=args.limit, offset=args.offset, uncategorized=args.uncategorized,
-            category=args.category, include_children=args.include_children,
+            category=args.category, include_children=args.include_children, tag=args.tag,
         )
     finally:
         conn.close()
@@ -537,8 +538,13 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
         text = " - ".join(x for x in (t["payee"], t["description"]) if x)
         category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
         print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
-              f"{t['account']}  {text}{category}")
+              f"{t['account']}  {text}{category}{_tags_text(t)}")
     return 0
+
+
+def _tags_text(t: dict) -> str:
+    names = ", ".join(sanitize_text(g["name"]) for g in t.get("tags", []))
+    return f"  {{{names}}}" if names else ""
 
 
 def _cmd_txn_set_owner(args: argparse.Namespace) -> int:
@@ -568,6 +574,72 @@ def _cmd_txn_set_category(args: argparse.Namespace) -> int:
             print(f"txn #{t['txn_id']}: category cleared (rules may assign one again)")
         else:
             print(f"txn #{t['txn_id']}: category {sanitize_text(t['category'])} (manual)")
+    return 0
+
+
+def _cmd_txn_set_tags(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        if args.remove:  # rule links among the removed ones: rules may add them back
+            before = ledger.transaction_rows(conn, args.txn)
+            removed = {tags.tag_key(tags.clean_tag_name(n)) for n in args.remove}
+            rule_removed = any(g["source"] == "rule" and tags.tag_key(g["name"]) in removed
+                               for t in before.values() for g in t["tags"])
+        else:
+            rule_removed = False
+        rows = ledger.set_txn_tags(conn, txn_ids=args.txn, add=args.add, remove=args.remove)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for t in rows:
+        names = _tags_text(t).strip()
+        print(f"txn #{t['txn_id']}: {'tags ' + names if names else 'no tags'}")
+    if rule_removed:
+        print("note: a removed tag was set by a rule; `pf categorize` (or an import) adds it "
+              "back while a rule still matches - rules may add it again")
+    return 0
+
+
+def _print_tag(g: dict) -> None:
+    print(f"#{g['tag_id']}  {sanitize_text(g['name'])}  {g['txn_count']} txn(s)")
+
+
+def _cmd_tag_add(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        g = tags.add_tag(conn, name=args.name)
+    finally:
+        conn.close()
+    print(f"added tag #{g['tag_id']}: {sanitize_text(g['name'])}")
+    return 0
+
+
+def _cmd_tag_list(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = tags.list_tags(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no tags yet - `pf tag add --name <name>`")
+        return 0
+    for g in rows:
+        _print_tag(g)
+    return 0
+
+
+def _cmd_tag_rename(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        g = tags.rename_tag(conn, tag=args.tag, to=args.to)
+    finally:
+        conn.close()
+    print(f"renamed tag #{g['tag_id']} to {sanitize_text(g['name'])}")
     return 0
 
 
@@ -633,6 +705,11 @@ def _cmd_categorize(args: argparse.Namespace) -> int:
     print(f"  assigned {n['assigned']}, changed {n['changed']}, cleared {n['cleared']}, "
           f"unchanged {n['unchanged']}, manual (skipped) {n['manual_skipped']}")
     print(f"  uncategorized remaining {n['uncategorized_remaining']}")
+    g = result["tag_counts"]
+    if any(g.values()):
+        print(f"  tags: added {g['added']}, removed {g['removed']}, relabelled "
+              f"{g['relabelled']}, unchanged {g['unchanged']}, manual (kept) "
+              f"{g['manual_kept']}")
     return 0
 
 
@@ -747,7 +824,8 @@ def _report_head(result: dict) -> str:
     when = (p["month"] if p["month"] else
             f"{p['from'] or 'beginning'} to {p['to'] or 'latest'}")
     who = f", owner {sanitize_text(result['owner'])}" if result["owner"] else ""
-    return f"{when}{who}"
+    tag = f", tag {sanitize_text(result['tag'])}" if result.get("tag") else ""
+    return f"{when}{who}{tag}"
 
 
 def _run_report(args: argparse.Namespace, fn, **kwargs) -> dict:
@@ -759,11 +837,11 @@ def _run_report(args: argparse.Namespace, fn, **kwargs) -> dict:
 
 
 def _cmd_report_spending(args: argparse.Namespace) -> int:
-    result = _run_report(args, reports.spending, by=args.by)
+    result = _run_report(args, reports.spending, by=args.by, tag=args.tag)
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
-    print(f"spending by category: {_report_head(result)}")
+    print(f"spending by {result['by']}: {_report_head(result)}")
     if not result["currencies"]:
         print("no transactions in the period")
     for g in result["currencies"]:
@@ -772,13 +850,13 @@ def _cmd_report_spending(args: argparse.Namespace) -> int:
         for r in g["rows"]:
             share = f"{r['share_pct']:5.1f}%" if r["share_pct"] is not None else "     -"
             print(f"  {money.format_minor(r['spend_minor'], cur):>12}  {share}  "
-                  f"{sanitize_text(r['category'])}  ({r['txn_count']} txn(s))")
+                  f"{sanitize_text(r[result['by']])}  ({r['txn_count']} txn(s))")
     _print_notes(result)
     return 0
 
 
 def _cmd_report_cashflow(args: argparse.Namespace) -> int:
-    result = _run_report(args, reports.cashflow)
+    result = _run_report(args, reports.cashflow, by=args.by, tag=args.tag)
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -787,6 +865,15 @@ def _cmd_report_cashflow(args: argparse.Namespace) -> int:
         print("no transactions in the period")
     for g in result["currencies"]:
         cur = g["currency"]
+        if result["by"] == "tag":
+            print(f"{cur}  {'income':>12}  {'expenses':>12}  {'net':>12}  tag")
+            for r in [*g["tags"], {"tag": "total", **g["totals"]}]:
+                count = f"  ({r['txn_count']} txn(s))" if "txn_count" in r else ""
+                print(f"     {money.format_minor(r['income_minor'], cur):>12}  "
+                      f"{money.format_minor(r['expenses_minor'], cur):>12}  "
+                      f"{money.format_minor(r['net_minor'], cur):>12}  "
+                      f"{sanitize_text(r['tag'])}{count}")
+            continue
         print(f"{cur}  {'month':<7}  {'income':>12}  {'expenses':>12}  {'net':>12}")
         for m in [*g["months"], {"month": "total", **g["totals"]}]:
             print(f"     {m['month']:<7}  {money.format_minor(m['income_minor'], cur):>12}  "
@@ -1033,6 +1120,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--to", required=True, help="the new name (no ':')")
     p.set_defaults(func=_cmd_category_rename)
 
+    p_tag = sub.add_parser("tag", help="manage tags (labels across the category tree)")
+    tag_sub = p_tag.add_subparsers(dest="tag_command", required=True)
+
+    p = tag_sub.add_parser("add", help="add a tag")
+    p.add_argument("--name", required=True, help="a flat name, e.g. 'reimbursable' (unique "
+                   "regardless of case)")
+    p.set_defaults(func=_cmd_tag_add)
+
+    p = tag_sub.add_parser("list", help="list tags by name")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_tag_list)
+
+    p = tag_sub.add_parser("rename", help="rename a tag (its transactions keep it)")
+    p.add_argument("--tag", required=True, help="the tag's current name (any case)")
+    p.add_argument("--to", required=True, help="the new name")
+    p.set_defaults(func=_cmd_tag_rename)
+
     p = sub.add_parser("categorize",
                        help="apply the rules file to uncategorized and rule-assigned "
                        "transactions (manual categories are never changed)")
@@ -1113,6 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--category", help="only transactions in this category (path)")
     p.add_argument("--include-children", action="store_true",
                    help="with --category, also its subcategories")
+    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_list)
     p = txn_sub.add_parser("set-owner",
@@ -1133,6 +1238,18 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--clear", action="store_true",
                       help="make them uncategorized again (rules may then assign one)")
     p.set_defaults(func=_cmd_txn_set_category)
+    p = txn_sub.add_parser("set-tags",
+                           help="add (manual) and/or remove existing tags on transactions, all "
+                           "or nothing; the category is never changed")
+    p.add_argument("--txn", required=True, type=int, action="append",
+                   help="transaction id (see `pf txn list`); repeat for several")
+    p.add_argument("--add", action="append", metavar="NAME",
+                   help="an existing tag to add; repeat for several")
+    p.add_argument("--remove", action="append", metavar="NAME",
+                   help="a tag to remove; repeat for several (a rule that still matches adds "
+                   "it back on the next categorize)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_set_tags)
 
     p_transfer = sub.add_parser("transfer",
                                 help="link the two legs of a transfer between your accounts")
@@ -1197,12 +1314,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = report_sub.add_parser("spending", help="spending per category; linked transfers, "
                               "income- and transfer-kind categories excluded")
-    p.add_argument("--by", choices=["category"], default="category",
-                   help="grouping (only category for now)")
+    p.add_argument("--by", choices=["category", "tag"], default="category",
+                   help="grouping (default category; by tag is non-additive)")
+    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
     period_options(p)
     p.set_defaults(func=_cmd_report_spending)
     p = report_sub.add_parser("cashflow", help="income, expenses and net per month; linked "
                               "transfers excluded")
+    p.add_argument("--by", choices=["month", "tag"], default="month",
+                   help="grouping (default month; by tag is non-additive)")
+    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
     period_options(p)
     p.set_defaults(func=_cmd_report_cashflow)
     p = report_sub.add_parser("owner-ledger", help="money moved between owners through "

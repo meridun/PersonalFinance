@@ -4,15 +4,17 @@
 # repository) and is never committed here. Point the engine at it with --rules-file,
 # PF_RULES_FILE or [paths].rules_file in config.toml; `pf paths` shows where it resolves.
 #
-# Rules are tried in file order and the FIRST matching rule wins, so put specific rules above
-# general ones. `match` is a case-insensitive substring of the transaction's payee or
+# A rule sets a category, tags, or both. For the category, rules are tried in file order and
+# the FIRST matching rule that has a category wins, so put specific rules above general ones; a
+# tag-only rule never blocks a category rule below it. Tags are additive: EVERY matching rule
+# that has tags adds them. `match` is a case-insensitive substring of the transaction's payee or
 # description, used exactly as written: leading and trailing spaces are part of it
 # ("merchant1 " does not match "merchant10"). Category paths are case-sensitive. The whole file
 # is checked before anything is applied, and an invalid file changes nothing.
 #
-# Every category, account and owner a rule names must already exist. For this example that
+# Every category, tag, account and owner a rule names must already exist. For this example that
 # is the categories Food, Food:Coffee, Food:Groceries, Income, Income:Salary, Transport and
-# Transport:Fuel, the account "Everyday checking" and the owner "Alex":
+# Transport:Fuel, the tag "reimbursable", the account "Everyday checking" and the owner "Alex":
 #
 #   pf owner add --name "Alex"
 #   pf account add --name "Everyday checking" --type checking
@@ -23,16 +25,19 @@
 #   pf category add --name "Salary" --parent "Income"
 #   pf category add --name "Transport" --kind expense
 #   pf category add --name "Fuel" --parent "Transport"
+#   pf tag add --name "reimbursable"
 #
 # `pf categorize --dry-run` shows what the rules would do; `pf categorize` applies them.
 # Categories set by hand (`pf txn set-category`) are never changed by rules. Categories set by
 # rules are re-derived on every run: changed when another rule now wins, cleared when none
-# matches any more.
+# matches any more. Tags set by rules are re-derived the same way; tags set by hand
+# (`pf txn set-tags`) are never added over, removed or relabelled by rules.
 
 [[rule]]
 label = "coffee"                  # required, unique in this file; shown as the provenance
 match = "corner coffee"           # required
-category = "Food:Coffee"          # required: an existing category path (levels split by ':')
+category = "Food:Coffee"          # an existing category path (levels split by ':'); a rule
+                                  # needs a category, tags or both
 
 [[rule]]
 label = "groceries"
@@ -63,3 +68,8 @@ label = "corner fuel shop"
 match = "corner fuel"
 category = "Food"
 max_amount = "20.00"              # optional: only when the absolute amount is < 20.00
+
+[[rule]]
+label = "paid-for-a-friend"       # a tag-only rule: the category is left to the other rules
+match = "example pharmacy"
+tags = ["reimbursable"]           # existing tag names
