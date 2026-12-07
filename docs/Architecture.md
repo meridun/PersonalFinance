@@ -860,9 +860,10 @@ The pipeline is the OFX one with these differences:
   unparseable date, an amount `money.parse_amount` refuses, a currency-formatted amount the
   profile's format keys do not allow (a misplaced grouping character, an unbalanced
   parenthesis, another symbol, a parenthesised value that also has a sign), debit and credit
-  both filled or both blank, a signed or parenthesised debit or credit, a blank required field, a repeated id, a field over
-  1,000 characters, malformed quoting or no data rows: nothing is written, and the message
-  names the data row, line and column but never echoes a description, id or account identifier.
+  both filled or both blank, a signed or parenthesised debit or credit, a blank required field,
+  a repeated id, a field over 1,000 characters, malformed quoting or no data rows: nothing is
+  written, and the message names the data row, line and column but never echoes a description,
+  id or account identifier.
 - **Dedup key.** With an id column, `csv:id:<id>`. Without one,
   `csv:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`, where `<n>` is the
   0-based occurrence of that triple in the file, in file order, and normalisation is Unicode
