@@ -141,10 +141,14 @@ def inv_entry(kind, fitid, total="-100.00", dt="20260110", *, units=None, price=
 
 def build_inv_ofx(entries, *, acctid=FAKE_INV_ACCTID, brokerid=FAKE_BROKERID, currency="USD",
                   dtasof="20260131", availcash="25.00", positions=("1000.00", "500.50"),
-                  seclist=SECLIST, start="20260101", end="20260131", header=None):
+                  seclist=SECLIST, start="20260101", end="20260131", header=None,
+                  unit_prices=None):
     """OFX 1.x SGML text for one investment statement. ``entries`` are :func:`inv_entry`
-    line lists; ``positions`` are MKTVAL texts (None: no INVPOSLIST); ``availcash`` None drops
-    INVBAL; ``seclist`` (uniqueid, name, ticker) triples (None: no SECLIST)."""
+    line lists; ``positions`` are MKTVAL texts (None: no INVPOSLIST), position n referring to
+    ``SECLIST[n % 2]``; ``unit_prices`` their UNITPRICE texts (default ``1.00`` each);
+    ``availcash`` None drops INVBAL; ``seclist`` (uniqueid, name, ticker) triples or
+    (uniqueid, name, ticker, asset_class) 4-tuples, a non-None asset class giving the MFINFO
+    an MFASSETCLASS with one 100% PORTION of it (None: no SECLIST)."""
     lines = header if header is not None else [
         "OFXHEADER:100", "DATA:OFXSGML", "VERSION:102", "SECURITY:NONE", "ENCODING:USASCII",
         "CHARSET:1252", "COMPRESSION:NONE", "OLDFILEUID:NONE", "NEWFILEUID:NONE", "",
@@ -164,10 +168,11 @@ def build_inv_ofx(entries, *, acctid=FAKE_INV_ACCTID, brokerid=FAKE_BROKERID, cu
     if positions is not None:
         lines.append("<INVPOSLIST>")
         for n, mktval in enumerate(positions):
+            price = unit_prices[n] if unit_prices is not None else "1.00"
             lines += ["<POSMF>", "<INVPOS>", "<SECID>",
                       f"<UNIQUEID>{SECLIST[n % len(SECLIST)][0]}", "<UNIQUEIDTYPE>CUSIP",
                       "</SECID>", "<HELDINACCT>CASH", "<POSTYPE>LONG", "<UNITS>10",
-                      "<UNITPRICE>1.00", f"<MKTVAL>{mktval}", "<DTPRICEASOF>20260131",
+                      f"<UNITPRICE>{price}", f"<MKTVAL>{mktval}", "<DTPRICEASOF>20260131",
                       "</INVPOS>", "</POSMF>"]
         lines.append("</INVPOSLIST>")
     if availcash is not None:
@@ -176,12 +181,17 @@ def build_inv_ofx(entries, *, acctid=FAKE_INV_ACCTID, brokerid=FAKE_BROKERID, cu
     lines += ["</INVSTMTRS>", "</INVSTMTTRNRS>", "</INVSTMTMSGSRSV1>"]
     if seclist is not None:
         lines += ["<SECLISTMSGSRSV1>", "<SECLIST>"]
-        for uid, name, ticker in seclist:
+        for uid, name, ticker, *rest in seclist:
+            asset_class = rest[0] if rest else None
             lines += ["<MFINFO>", "<SECINFO>", "<SECID>", f"<UNIQUEID>{uid}",
                       "<UNIQUEIDTYPE>CUSIP", "</SECID>", f"<SECNAME>{name}"]
             if ticker is not None:
                 lines.append(f"<TICKER>{ticker}")
-            lines += ["</SECINFO>", "</MFINFO>"]
+            lines.append("</SECINFO>")
+            if asset_class is not None:
+                lines += ["<MFASSETCLASS>", "<PORTION>", f"<ASSETCLASS>{asset_class}",
+                          "<PERCENT>100", "</PORTION>", "</MFASSETCLASS>"]
+            lines.append("</MFINFO>")
         lines += ["</SECLIST>", "</SECLISTMSGSRSV1>"]
     lines += ["</OFX>", ""]
     return "\n".join(lines)

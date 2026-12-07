@@ -306,7 +306,11 @@ def import_file(file: str, account: str, dry_run: bool = False,
     ``profile`` names the CSV mapping profile (required for a ``.csv`` file, refused for any
     other), read from the configured profiles file. Never rebinds an account (that is the
     CLI-only ``--rebind-account``). After an import that inserted rows it snapshots like the
-    CLI; problems with that, and an unbound CSV import, are listed in ``warnings``.
+    CLI; problems with that, and an unbound CSV import, are listed in ``warnings``. For an
+    investment statement ``balance_parts`` (cash, positions, total and the cash rule) must be
+    shown to the owner with the dry run. A file whose ``AVAILCASH`` may be counted twice is
+    refused on a real import: the owner resolves it with the CLI-only ``pf import
+    --avail-cash add|omit`` (no override here).
     """
     try:
         inbox_dir = config.resolve_inbox_dir()
@@ -659,7 +663,10 @@ def build_server():
 
         Run with dry_run=true first and show the owner the counts. Conflicts are reported,
         never resolved; report them to the owner verbatim, and report any warnings (such as
-        an unbound CSV import).
+        an unbound CSV import). For an investment statement also show balance_parts (cash,
+        positions, total, cash rule) so the owner can compare with the broker's site. When a
+        warning says the cash may be counted twice, a real import is refused here: the owner
+        runs `pf import <file> --account <name> --avail-cash add|omit` in the CLI.
         """
         return import_file(file, account, dry_run, profile)
 

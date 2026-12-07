@@ -48,8 +48,9 @@ CLI-only verbs, run by the owner and never by an agent on its own initiative: `p
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`, and
-`pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note). If a
-task needs one of them, stop and ask the owner to run it.
+`pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note), and
+`pf import --avail-cash add|omit`. If a task needs one of them, stop and ask the owner to run
+it.
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
@@ -64,7 +65,9 @@ not by its account's current owner.
    duplicate, conflict), the statement dates and the ledger balance. For a `.csv` file also
    pass `profile`, the name of the owner's mapping profile for that institution's export; if
    you do not know which one, ask the owner. A CSV result has no statement dates or ledger
-   balance.
+   balance. For an investment statement also show `balance_parts`: the positions, the cash
+   (`AVAILCASH`), the total and the cash rule applied (`added`, `omitted` or `none`), so the
+   owner can compare the total with the broker's site.
 3. Only after the owner agrees, run `import_file(file, account)` (with the same `profile`).
 4. If the result is `already_imported`, say so; if `account_matches` is false, tell the owner
    the file's rows are already in the account(s) listed in `batch_accounts`, not the one asked
@@ -83,6 +86,12 @@ not by its account's current owner.
    platform's exports may overlap. They were imported (a dry run would import them); the owner
    reviews them with the `pf txn list` command the warning gives. Never delete or merge them
    yourself.
+9. If a warning says the investment statement's cash may be counted twice (`AVAILCASH` equals
+   a position that is not a money-market fund at unit price 1), or the owner says the total
+   disagrees with the broker's site, stop and ask the owner. The real import of such a file is
+   refused; only the owner resolves it, by running `pf import <file> --account <name>
+   --avail-cash add` (the cash is separate) or `--avail-cash omit` (the cash is that
+   position). A statement snapshot can never be changed afterwards.
 
 **Institution change.** When an institution moves an account to another platform (a merger,
 an acquisition, a conversion), the new platform's files carry a different account identifier,

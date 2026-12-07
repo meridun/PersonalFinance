@@ -9,6 +9,7 @@ from conftest import (
     FAKE_BROKERID,
     FAKE_CARD,
     FAKE_CUSIP,
+    FAKE_CUSIP2,
     FAKE_INV_ACCTID,
     build_inv_ofx,
     build_ofx,
@@ -562,6 +563,62 @@ def test_investment_xml_fixture_parses():
     assert st.transactions[1].posted_on == "2026-01-06"  # DTTRADE, not DTSETTLE
     assert (st.as_of, st.cash_balance_text, st.position_values) == (
         "2026-01-31", "7.34", ("512.34", "100.00"))
+
+
+# --- positions: unit price and money-market flag (#54) ---------------------------------------
+
+MM_SECLIST = ((FAKE_CUSIP, "Synthetic Index Fund", "SYNIX", None),
+              (FAKE_CUSIP2, "Synthetic Cash Fund", None, "MONEYMRKT"))
+
+
+def test_positions_carry_type_value_unit_price_and_money_market_flag():
+    st = inv([], positions=("1000.00", "25.00"), unit_prices=("20.00", "1.00"),
+             seclist=MM_SECLIST)
+    assert st.positions == (
+        ofx.Position(ordinal=1, ofx_type="POSMF", market_value_text="1000.00",
+                     unit_price_text="20.00", money_market=False),
+        ofx.Position(ordinal=2, ofx_type="POSMF", market_value_text="25.00",
+                     unit_price_text="1.00", money_market=True))
+    assert st.position_values == ("1000.00", "25.00")
+
+
+def test_direct_assetclass_marks_a_money_market_security():
+    text = build_inv_ofx([], positions=("1.00", "25.00")).replace(
+        "<MFINFO>\n<SECINFO>\n<SECID>\n<UNIQUEID>000000BB2",
+        "<OTHERINFO>\n<SECINFO>\n<SECID>\n<UNIQUEID>000000BB2").replace(
+        "<SECNAME>Synthetic Bond Fund\n</SECINFO>\n</MFINFO>",
+        "<SECNAME>Synthetic Bond Fund\n</SECINFO>\n<ASSETCLASS>MONEYMRKT\n</OTHERINFO>")
+    assert "</OTHERINFO>" in text
+    st = only(parse_text(text))
+    assert [p.money_market for p in st.positions] == [False, True]
+
+
+@pytest.mark.parametrize("seclist", [
+    # another asset class
+    ((FAKE_CUSIP, "Index", None, None), (FAKE_CUSIP2, "Bonds", None, "INTLBOND")),
+    # no asset class at all
+    ((FAKE_CUSIP, "Index", None, None), (FAKE_CUSIP2, "Cash", None, None)),
+    # the position's security is not in the SECLIST
+    ((FAKE_CUSIP, "Index", None, "MONEYMRKT"),),
+])
+def test_positions_not_money_market(seclist):
+    st = inv([], positions=("1.00", "25.00"), seclist=seclist)
+    assert st.positions[1].money_market is False
+
+
+def test_a_portion_set_mixing_money_market_with_another_class_is_not_money_market():
+    text = build_inv_ofx([], positions=("1.00", "25.00"), seclist=MM_SECLIST).replace(
+        "<PERCENT>100\n</PORTION>",
+        "<PERCENT>50\n</PORTION>\n<PORTION>\n<ASSETCLASS>LARGESTOCK\n<PERCENT>50\n</PORTION>")
+    st = only(parse_text(text))
+    assert st.positions[1].money_market is False
+
+
+def test_malformed_position_unit_price_is_none_and_the_file_still_parses():
+    st = inv([], positions=("1000.00", "25.00"), unit_prices=("abc", "1.00.0"),
+             seclist=MM_SECLIST)
+    assert [p.unit_price_text for p in st.positions] == [None, None]
+    assert st.position_values == ("1000.00", "25.00")
 
 
 def inv_refused(entries, match, **kwargs):

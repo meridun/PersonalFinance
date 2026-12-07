@@ -14,6 +14,8 @@ from conftest import (
     FAKE_BANKID,
     FAKE_BROKERID,
     FAKE_CARD,
+    FAKE_CUSIP,
+    FAKE_CUSIP2,
     FAKE_INV_ACCTID,
     build_inv_ofx,
     build_ofx,
@@ -951,6 +953,138 @@ def test_investment_without_a_usable_value_records_no_snapshot(inv_books, write_
     assert "no balance snapshot recorded" in result["warnings"][0]
     assert why in result["warnings"][0]
     assert inv_books.execute("SELECT COUNT(*) FROM balance_snapshot").fetchone()[0] == 0
+
+
+# --- cash counted twice: AVAILCASH also listed as a cash-fund position (#54) ------------------
+
+MM_SECLIST = ((FAKE_CUSIP, "Synthetic Index Fund", "SYNIX", None),
+              (FAKE_CUSIP2, "Synthetic Cash Fund", None, "MONEYMRKT"))
+NO_CLASS_SECLIST = ((FAKE_CUSIP, "Synthetic Index Fund", "SYNIX", None),
+                    (FAKE_CUSIP2, "Synthetic Cash Fund", None, None))
+
+
+def cash_ofx(write_ofx, name="a.ofx", **kwargs):
+    """Position 1: 1000.00 index fund; position 2: a 25.00 holding at the given price/class."""
+    args = dict(availcash="25.00", positions=("1000.00", "25.00"), seclist=MM_SECLIST)
+    args.update(kwargs)
+    return write_ofx(name, build_inv_ofx([inv_entry("INCOME", "I1", "1.00")], **args))
+
+
+def parts(cash, positions, total, rule, source="auto", fund=()):
+    return {"cash_minor": cash, "positions_minor": positions, "total_minor": total,
+            "cash_rule": rule, "cash_rule_source": source, "cash_fund_positions": list(fund)}
+
+
+def test_cash_fund_position_equal_to_availcash_leaves_availcash_out(inv_books, write_ofx):
+    result = imp(inv_books, cash_ofx(write_ofx), account="Brokerage")
+    assert result["status"] == "imported"
+    assert result["ledger_balance"] == {"amount_minor": 102500, "as_of": "2026-01-31"}
+    assert result["balance_parts"] == parts(2500, 102500, 102500, "omitted", fund=[2])
+    assert len(result["warnings"]) == 1 and "left out of the balance" in result["warnings"][0]
+    assert "--avail-cash add" in result["warnings"][0]
+    assert [tuple(r) for r in inv_books.execute(
+        "SELECT as_of, balance_minor FROM balance_snapshot")] == [("2026-01-31", 102500)]
+
+
+def test_real_uninvested_cash_is_still_added(inv_books, write_ofx):
+    result = imp(inv_books, cash_ofx(write_ofx, availcash="40.00"), account="Brokerage")
+    assert result["ledger_balance"]["amount_minor"] == 106500
+    assert result["balance_parts"] == parts(4000, 102500, 106500, "added")
+    assert result["warnings"] == []
+
+
+def test_zero_or_absent_availcash_is_unchanged(inv_books, write_ofx):
+    zero = imp(inv_books, cash_ofx(write_ofx, availcash="0.00", positions=("1000.00", "0.00")),
+               account="Brokerage")
+    assert zero["balance_parts"] == parts(0, 100000, 100000, "added")
+    assert zero["warnings"] == []
+    none = imp(inv_books, cash_ofx(write_ofx, name="b.ofx", availcash=None, dtasof="20260228"),
+               account="Brokerage")
+    assert none["balance_parts"] == parts(None, 102500, 102500, "none")
+    assert none["ledger_balance"]["amount_minor"] == 102500
+
+
+def test_existing_investment_files_import_without_a_flag(inv_books, write_ofx, fx):
+    result = imp(inv_books, fx("invest_v2.qfx"), account="Brokerage")
+    assert result["status"] == "imported" and result["warnings"] == []
+    assert result["balance_parts"] == parts(734, 61234, 61968, "added")
+    plain = imp(inv_books, write_ofx("b.ofx", build_inv_ofx([], dtasof="20260228")),
+                account="Brokerage")
+    assert plain["status"] == "imported"
+    assert plain["balance_parts"] == parts(2500, 150050, 152550, "added")
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(seclist=NO_CLASS_SECLIST),  # equal amount, no asset class
+    dict(unit_prices=("20.00", "10.00")),  # equal amount, money market, unit price not 1
+], ids=["no-asset-class", "unit-price-10"])
+def test_coincidental_equal_amount_is_not_an_overlap(inv_books, write_ofx, kwargs):
+    path = cash_ofx(write_ofx, **kwargs)
+    dry = imp(inv_books, path, account="Brokerage", dry_run=True)
+    assert dry["status"] == "dry_run"
+    assert dry["balance_parts"] == parts(2500, 102500, 105000, "added")
+    assert dry["ledger_balance"]["amount_minor"] == 105000
+    assert len(dry["warnings"]) == 1
+    assert "position 2" in dry["warnings"][0] and "--avail-cash add" in dry["warnings"][0]
+    assert "--avail-cash omit" in dry["warnings"][0]
+    # A real import without a choice is refused with nothing written.
+    text = inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
+                       "nothing imported")
+    assert "position 2" in text and "--avail-cash add" in text and "--avail-cash omit" in text
+    assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text
+
+
+def test_ambiguous_file_imports_with_either_override(inv_books, write_ofx):
+    added = imp(inv_books, cash_ofx(write_ofx, seclist=NO_CLASS_SECLIST), account="Brokerage",
+                avail_cash="add")
+    assert added["status"] == "imported" and added["warnings"] == []
+    assert added["balance_parts"] == parts(2500, 102500, 105000, "added", "override")
+    omitted = imp(inv_books, cash_ofx(write_ofx, name="b.ofx", seclist=NO_CLASS_SECLIST,
+                                      dtasof="20260228"),
+                  account="Brokerage", avail_cash="omit")
+    assert omitted["balance_parts"] == parts(2500, 102500, 102500, "omitted", "override")
+    assert omitted["ledger_balance"]["amount_minor"] == 102500
+
+
+def test_money_market_at_one_but_another_amount_adds_cash(inv_books, write_ofx):
+    result = imp(inv_books, cash_ofx(write_ofx, positions=("1000.00", "30.00")),
+                 account="Brokerage")
+    assert result["balance_parts"] == parts(2500, 103000, 105500, "added")
+    assert result["warnings"] == []
+
+
+def test_overrides_force_either_treatment(inv_books, write_ofx):
+    added = imp(inv_books, cash_ofx(write_ofx), account="Brokerage", avail_cash="add",
+                dry_run=True)
+    assert added["balance_parts"] == parts(2500, 102500, 105000, "added", "override", [2])
+    assert added["warnings"] == []
+    omitted = imp(inv_books, cash_ofx(write_ofx, name="b.ofx", availcash="40.00"),
+                  account="Brokerage", avail_cash="omit", dry_run=True)
+    assert omitted["balance_parts"] == parts(4000, 102500, 102500, "omitted", "override")
+
+
+def test_dry_run_reports_the_parts_and_writes_nothing(inv_books, write_ofx):
+    before = inv_counts(inv_books)
+    result = imp(inv_books, cash_ofx(write_ofx), account="Brokerage", dry_run=True)
+    assert result["balance_parts"] == parts(2500, 102500, 102500, "omitted", fund=[2])
+    assert inv_counts(inv_books) == before
+
+
+def test_bad_or_misplaced_avail_cash_is_refused(inv_books, books, write_ofx, tmp_path):
+    path = cash_ofx(write_ofx)
+    inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage", avail_cash="drop"),
+                "avail-cash")
+    bank = write_ofx("bank.ofx", build_ofx([txn("F1")]))
+    inv_refused(inv_books, lambda: imp(inv_books, bank, account="Checking", avail_cash="add"),
+                "--avail-cash applies only to investment statements - nothing imported")
+    inv_refused(inv_books, lambda: importer.import_statement(
+        inv_books, tmp_path / "missing.csv", account="Checking", key_path=key_path(inv_books),
+        avail_cash="omit"), "--avail-cash applies only to investment statements")
+
+
+def test_non_investment_results_carry_no_balance_parts(inv_books, write_ofx):
+    bank = write_ofx("bank.ofx", build_ofx([txn("F1")]))
+    assert imp(inv_books, bank, account="Checking")["balance_parts"] is None
 
 
 def test_investment_position_without_market_value_records_no_snapshot(inv_books, write_ofx):

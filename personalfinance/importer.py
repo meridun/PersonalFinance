@@ -50,7 +50,10 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
    statement, its market value: :func:`_market_value`) is recorded as a
    ``statement`` balance snapshot (:mod:`personalfinance.balances`) in that same transaction.
    A different balance already stored for the account and date is kept (first wins) and
-   ``warnings`` says so; the same balance is a silent no-op.
+   ``warnings`` says so; the same balance is a silent no-op. An investment statement's
+   ``AVAILCASH`` is left out when a money-market position at unit price 1 holds the same
+   amount (the broker lists its cash twice); a position equal to it that is not such a fund
+   makes a real import refuse until the owner picks ``avail_cash`` (``balance_parts``).
 
 **Investment statements** import at cash level: each entry is a row with its ``TOTAL`` (an
 ``INVBANKTRAN`` its ``TRNAMT``), plus one ``txn_investment`` row (action, the internal flag
@@ -79,6 +82,7 @@ go through the same write transaction as ``format = 'extraction'`` with no accou
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import hmac
 import os
@@ -346,34 +350,113 @@ def _ledger_balance(statement: ofx.Statement) -> dict | None:
     return {"amount_minor": amount, "as_of": statement.ledger_as_of}
 
 
-def _market_value(statement: ofx.Statement) -> tuple[dict | None, str | None]:
-    """An investment statement's total market value as of ``DTASOF``: ``INVBAL`` ``AVAILCASH``
-    (0 when absent) plus every ``INVPOSLIST`` position's ``MKTVAL``. Returns
-    ``({"amount_minor", "as_of"}, None)``, or ``(None, warning)`` when there is no usable value.
-    The value is derived, so an amount that does not convert exactly records nothing (a partial
-    sum would be wrong) rather than refusing the file."""
-    def nothing(why: str) -> tuple[None, str]:
-        return None, f"no balance snapshot recorded for this investment statement: {why}"
+AVAIL_CASH_CHOICES = ("add", "omit")
+_AVAIL_CASH_ONLY_INVESTMENT = ("--avail-cash applies only to investment statements - nothing "
+                               "imported")
+
+
+def _unit_price_is_one(text: str | None) -> bool:
+    """``UNITPRICE`` text equals 1 exactly (decimal arithmetic, never float)."""
+    if text is None:
+        return False
+    try:
+        return decimal.Decimal(text.replace(",", ".")) == 1
+    except decimal.InvalidOperation:
+        return False
+
+
+def _cash_fund_positions(statement: ofx.Statement, cash_minor: int,
+                         position_minors: list[int]) -> list[int]:
+    """Ordinals of the positions that are the account's cash fund: a money-market security
+    (:attr:`ofx.Position.money_market`) at unit price 1 whose market value equals a non-zero
+    ``AVAILCASH``. Empty when ``cash_minor`` is 0."""
+    if cash_minor == 0:
+        return []
+    return [p.ordinal for p, minor in zip(statement.positions, position_minors, strict=True)
+            if minor == cash_minor and p.money_market and _unit_price_is_one(p.unit_price_text)]
+
+
+def _ordinals(found: list[int]) -> str:
+    return ("position " if len(found) == 1 else "positions ") + ", ".join(map(str, found))
+
+
+def _market_value(statement: ofx.Statement, avail_cash: str | None = None
+                  ) -> tuple[dict | None, dict | None, list[str], list[int]]:
+    """An investment statement's total market value as of ``DTASOF``: every ``INVPOSLIST``
+    position's ``MKTVAL`` plus ``INVBAL`` ``AVAILCASH`` (0 when absent), unless that cash is
+    also listed as a position. Returns ``(ledger_balance, balance_parts, warnings,
+    ambiguous)``: ``ledger_balance`` is ``{"amount_minor", "as_of"}`` or None with a warning
+    when there is no usable value (a derived value, so an amount that does not convert exactly
+    records nothing - a partial sum would be wrong - rather than refusing the file).
+
+    The cash rule: ``AVAILCASH`` is left out (``omitted``) when at least one position is the
+    account's cash fund (:func:`_cash_fund_positions`), else ``added`` (``none`` when the file
+    has no ``AVAILCASH``); ``avail_cash`` (``add`` | ``omit``) forces either treatment.
+    ``ambiguous`` lists, when no override is given and the rule added the cash, the positions
+    whose market value equals a non-zero ``AVAILCASH`` but that are not a cash fund: the file
+    does not say whether that cash is counted twice, so a real import is refused
+    (:func:`import_ofx`) and the dry run warns. ``balance_parts`` is ``{cash_minor,
+    positions_minor, total_minor, cash_rule, cash_rule_source (auto | override),
+    cash_fund_positions}``."""
+    def nothing(why: str) -> tuple[None, None, list[str], list[int]]:
+        return None, None, [f"no balance snapshot recorded for this investment statement: "
+                            f"{why}"], []
 
     if statement.as_of is None:
         return nothing("it states no DTASOF date")
-    if statement.cash_balance_text is None and not statement.position_values:
+    if statement.cash_balance_text is None and not statement.positions:
         return nothing("it lists no positions or cash balance")
     parts = [("INVBAL AVAILCASH", statement.cash_balance_text)] if \
         statement.cash_balance_text is not None else []
     parts += [(f"position {n} MKTVAL", text)
               for n, text in enumerate(statement.position_values, start=1)]
-    total = 0
+    minors = []
     for what, text in parts:
         if not text:
             return nothing(f"{what} is missing")
         try:
-            total += money.parse_amount(text, statement.currency)
+            minors.append(money.parse_amount(text, statement.currency))
         except money.MoneyError as exc:
             return nothing(f"{what} does not convert exactly ({exc})")
+    cash_minor = minors.pop(0) if statement.cash_balance_text is not None else None
+    positions_minor = sum(minors)
+    funds = _cash_fund_positions(statement, cash_minor or 0, minors)
+    if cash_minor is None:
+        rule = "none"
+    elif avail_cash is not None:
+        rule = "omitted" if avail_cash == "omit" else "added"
+    else:
+        rule = "omitted" if funds else "added"
+    total = positions_minor + (cash_minor if rule == "added" else 0)
     if abs(total) >= money.MAX_ABS_MINOR:
         return nothing("the total market value is out of range")
-    return {"amount_minor": total, "as_of": statement.as_of}, None
+    warnings: list[str] = []
+    ambiguous: list[int] = []
+    if avail_cash is None and cash_minor:
+        cash = f"{money.format_minor(cash_minor, statement.currency)} {statement.currency}"
+        if funds:
+            warnings.append(
+                f"INVBAL AVAILCASH {cash} is left out of the balance because {_ordinals(funds)} "
+                "is a money-market fund at unit price 1 with the same market value (the "
+                "broker lists its cash as a position); if the cash is separate, the owner can "
+                "import with `pf import <file> --account <name> --avail-cash add`")
+        else:
+            ambiguous = [p.ordinal for p, minor in zip(statement.positions, minors, strict=True)
+                         if minor == cash_minor]
+            if ambiguous:
+                warnings.append(
+                    f"INVBAL AVAILCASH {cash} equals the market value of "
+                    f"{_ordinals(ambiguous)}, which is not a money-market fund at unit price "
+                    "1, so the file does not say whether the broker already counts this cash "
+                    "as that position; AVAILCASH was added, and a real import is refused until "
+                    "the owner chooses: `pf import <file> --account <name> --avail-cash add` "
+                    "(the cash is separate) or `--avail-cash omit` (the cash is that position)")
+    balance_parts = {"cash_minor": cash_minor, "positions_minor": positions_minor,
+                     "total_minor": total, "cash_rule": rule,
+                     "cash_rule_source": "auto" if avail_cash is None else "override",
+                     "cash_fund_positions": funds}
+    return ({"amount_minor": total, "as_of": statement.as_of}, balance_parts, warnings,
+            ambiguous)
 
 
 def _bind_account(
@@ -534,6 +617,7 @@ def import_ofx(
     rules_file: str | Path | None = None,
     rebind_label: str | None = None,
     rebind_from: str | None = None,
+    avail_cash: str | None = None,
 ) -> dict:
     """Import one OFX/QFX statement file into the account named ``account``.
 
@@ -562,9 +646,18 @@ def import_ofx(
     that adds a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else
     None. ``balance_snapshot`` is :func:`balances.record_snapshot`'s result for the ledger
     balance (``status`` recorded | unchanged | conflict; on a dry run, what would happen), or
-    None when the statement states no balance with a date or for ``already_imported``. No
-    account numbers, only masked tails.
+    None when the statement states no balance with a date or for ``already_imported``.
+    ``balance_parts`` is, for an investment statement with a usable value, how its total was
+    made: {cash_minor (None without ``AVAILCASH``), positions_minor, total_minor, cash_rule
+    (``added`` | ``omitted`` | ``none``), cash_rule_source (``auto`` | ``override``),
+    cash_fund_positions} (:func:`_market_value`); None otherwise. ``avail_cash`` (``add`` |
+    ``omit``, an owner decision, CLI only) forces the cash rule; it is refused for any other
+    value and for a statement that is not an investment statement. When a position's market
+    value equals a non-zero ``AVAILCASH`` but it is not a money-market fund at unit price 1,
+    a real import without ``avail_cash`` is refused with nothing written (a dry run warns).
+    No account numbers, only masked tails.
     """
+    _check_avail_cash(avail_cash)
     note = _rebind_note(rebind_account, rebind_label, rebind_from)
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
     result = _new_result(acct, "qfx" if path.suffix.lower() == ".qfx" else "ofx", filename,
@@ -576,14 +669,27 @@ def import_ofx(
     key_path = Path(key_path)
     key = load_key(key_path)  # validated up front, even on a dry run
     statement = _only_statement(ofx.parse(data))
+    if avail_cash is not None and statement.kind != "investment":
+        raise ValueError(_AVAIL_CASH_ONLY_INVESTMENT)
     _check_account_matches(statement, acct)
     _check_unique_fitids(statement)
     rows = _rows(statement)
     dates = sorted(r["posted_on"] for r in rows)
     if statement.kind == "investment":
-        ledger_balance, warning = _market_value(statement)
-        if warning is not None:
-            result["warnings"].append(warning)
+        ledger_balance, balance_parts, warnings, ambiguous = _market_value(statement,
+                                                                           avail_cash)
+        if ambiguous and not dry_run:
+            cash = money.format_minor(balance_parts["cash_minor"], statement.currency)
+            raise ValueError(
+                f"INVBAL AVAILCASH {cash} {statement.currency} equals the market value of "
+                f"{_ordinals(ambiguous)}, which is not a money-market fund at unit price 1, so "
+                "the file does not say whether the broker already counts this cash as that "
+                "position - nothing imported. The owner must choose and rerun: `pf import "
+                "<file> --account <name> --avail-cash add` (the cash is separate) or "
+                "`--avail-cash omit` (the cash is that position); compare the dry run's "
+                "balance parts with the broker's site")
+        result["balance_parts"] = balance_parts
+        result["warnings"].extend(warnings)
     else:
         ledger_balance = _ledger_balance(statement)
     result.update(
@@ -609,6 +715,13 @@ def import_ofx(
 
 
 _PRIOR_SQL = "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ?"
+
+
+def _check_avail_cash(avail_cash: str | None) -> None:
+    """``avail_cash`` is None or one of :data:`AVAIL_CASH_CHOICES` (refused before any read)."""
+    if avail_cash is not None and avail_cash not in AVAIL_CASH_CHOICES:
+        raise ValueError(f"--avail-cash must be one of {', '.join(AVAIL_CASH_CHOICES)}, not "
+                         f"{ofx.sanitize_text(str(avail_cash))[:20]!r} - nothing imported")
 
 
 def _identify(conn: sqlite3.Connection, file_path: str | Path,
@@ -645,6 +758,7 @@ def _new_result(acct: sqlite3.Row, fmt: str, filename: str, sha256: str) -> dict
         "conflicts": [],
         "date_range": None,
         "ledger_balance": None,
+        "balance_parts": None,
         "balance_snapshot": None,
         "first_posted_on": None,
         "last_posted_on": None,
@@ -891,12 +1005,16 @@ def import_statement(
     rules_file: str | Path | None = None,
     rebind_label: str | None = None,
     rebind_from: str | None = None,
+    avail_cash: str | None = None,
 ) -> dict:
     """Import one statement file: ``.csv`` (any case) through ``profile`` with
     :func:`import_csv`, anything else with :func:`import_ofx`. A ``.csv`` without a profile,
-    or a profile for any other file, is refused before anything is read. ``rebind_label`` /
-    ``rebind_from`` are passed through (see :func:`import_ofx`)."""
+    or a profile for any other file, is refused before anything is read, as is ``avail_cash``
+    for a ``.csv``. ``rebind_label`` / ``rebind_from`` are passed through, and ``avail_cash``
+    to :func:`import_ofx` (see there)."""
     is_csv = Path(file_path).suffix.lower() == ".csv"
+    if is_csv and avail_cash is not None:
+        raise ValueError(_AVAIL_CASH_ONLY_INVESTMENT)
     if is_csv and profile is None:
         raise ValueError("a .csv file needs a mapping profile (--profile <name>) - nothing "
                          "imported")
@@ -907,7 +1025,7 @@ def import_statement(
                   rebind_label=rebind_label, rebind_from=rebind_from)
     if is_csv:
         return import_csv(conn, file_path, profile=profile, **common)
-    return import_ofx(conn, file_path, **common)
+    return import_ofx(conn, file_path, avail_cash=avail_cash, **common)
 
 
 EXTRACTION_UNBOUND_NOTICE = ("account binding: none - an agent extraction carries no account "
