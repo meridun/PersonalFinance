@@ -400,8 +400,10 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
     Returns ``{"report": "net_worth", "as_of", "every", "from", "owner", "household" (sorted
     names or None), "accounts": [{"account_id", "account", "type", "currency", "group",
     "valuation_only", "owner", "household", "balance_minor", "snapshot_as_of", "source",
-    "age_days", "stale"}] (at ``as_of``, by currency, group and name; the four before
-    ``stale`` None when there is no balance), "currencies": [{"currency", "groups":
+    "age_days", "stale", "documents"}] (at ``as_of``, by currency, group and name; the four
+    before ``stale`` None when there is no balance; ``documents`` the chosen balance's
+    FilingCabinet references ``[{"sha256", "note"}]``, ``[]`` with no balance or a statement
+    one, whose document is its import batch's), "currencies": [{"currency", "groups":
     [{"group", "subtotal_minor", "account_count"}], "total_minor", "outside_household":
     [{"owner", "subtotal_minor"}], "outside_household_minor"}] (each currency with at least
     one balance), "series": [{"as_of", "currencies"}], "notes", "stale_days",
@@ -442,13 +444,16 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
         owners.append(r["owner_id"])
     rank = {source: n for n, source in enumerate(balances.PRECEDENCE)}
     best: dict[int, dict[str, tuple[int, int, str]]] = {}
-    for r in conn.execute("SELECT account_id, as_of, balance_minor, source "
-                          "FROM balance_snapshot"):
+    snapshot_ids: dict[tuple[int, str, str], int] = {}
+    for r in conn.execute("SELECT balance_snapshot_id, account_id, as_of, balance_minor, "
+                          "source FROM balance_snapshot"):
+        snapshot_ids[(r["account_id"], r["as_of"], r["source"])] = r["balance_snapshot_id"]
         candidate = (rank.get(r["source"], len(rank)), r["balance_minor"], r["source"])
         kept = best.setdefault(r["account_id"], {})
         if r["as_of"] not in kept or candidate[0] < kept[r["as_of"]][0]:
             kept[r["as_of"]] = candidate
     snapshot_dates = {aid: sorted(by_date) for aid, by_date in best.items()}
+    documents = balances._documents(conn)
 
     def owner_on(aid: int, on: str) -> int | None:
         starts, owners = periods.get(aid, ([], []))
@@ -477,13 +482,14 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
                    "valuation_only": valuation_only, "owner": owner_names.get(who),
                    "household": household_ids is None or who in household_ids,
                    "balance_minor": None, "snapshot_as_of": None, "source": None,
-                   "age_days": None, "stale": False}
+                   "age_days": None, "stale": False, "documents": []}
             rows.append(row)
             if snapshot is None:
                 continue
             _, balance, source = best[aid][snapshot]
             row.update(balance_minor=balance, snapshot_as_of=snapshot, source=source,
-                       age_days=(date.fromisoformat(on) - date.fromisoformat(snapshot)).days)
+                       age_days=(date.fromisoformat(on) - date.fromisoformat(snapshot)).days,
+                       documents=documents.get(snapshot_ids[(aid, snapshot, source)], []))
             row["stale"] = row["age_days"] > stale_days
             entry = sums.setdefault(acct["currency"], ({}, {}))
             if row["household"]:

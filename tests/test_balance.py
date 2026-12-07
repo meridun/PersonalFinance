@@ -87,7 +87,7 @@ def test_table_is_strict_and_not_a_core_table(conn):
                        ).fetchone()[0]
     assert "STRICT" in sql
     assert "balance_snapshot" not in db.CORE_TABLES
-    assert db.applied_versions(conn)[-1] == "010_account_group.sql"
+    assert db.applied_versions(conn)[-1] == "011_balance_document.sql"
 
 
 def test_migration_008_on_a_populated_007_database(tmp_path, db_path):
@@ -417,7 +417,7 @@ def test_list_snapshots_order_fields_and_filter(books, fx):
     ]
     assert set(rows[0]) == {"balance_snapshot_id", "account_id", "account", "as_of",
                             "balance_minor", "currency", "source", "import_batch_id",
-                            "created_at"}
+                            "created_at", "documents"}
     assert rows[2]["import_batch_id"] == 1 and rows[2]["currency"] == "USD"
     only = balances.list_snapshots(books, account="Card")
     assert [r["account"] for r in only] == ["Card"]

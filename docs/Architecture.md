@@ -139,7 +139,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
-| `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status` |
+| `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status`. A `manual` or `backfill` row's FilingCabinet documents are `external_ref` rows (`entity_type='balance_snapshot'`, see "Balance snapshots") |
+| `balance_document_note` | the optional note on one balance document reference (011): `external_ref_id` (unique; a `balance_snapshot` reference), `note` (non-blank), `created_at`; never updated; deleted with its reference or its balance; not counted by `status` |
 | `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
@@ -160,26 +161,52 @@ from transactions, and it never creates or changes one.
   end of an agent extraction
   passed to `import_extraction`), recorded
   inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
-  record none. `manual`: `pf balance add --account --date --amount` (amount in the account's
-  currency, ledger sign, date not in the future). `backfill`: `pf balance backfill FILE
-  [--apply] [--json]` (below).
+  record none. `manual`: `pf balance add --account --date --amount [--filed SHA256 [--note
+  TEXT]]` (amount in the account's currency, ledger sign, date not in the future; `--filed`
+  under "Documents" below). `backfill`: `pf balance backfill FILE [--apply] [--json]` (below).
 - **Backfill.** A one-time, owner-run load of historical balances from a CSV file, CLI-only (no
   MCP tool) and a dry run unless `--apply`. The file is UTF-8 (a BOM allowed, undecodable bytes
   refused), at most 5 MB and 10 000 data rows, fields at most 1000 characters; its header is
-  exactly `account,date,balance` (any case, trimmed), blank lines are skipped and every other
-  row has exactly three fields. Each row names an existing account, a real ISO date not in the
-  future and a balance in the account's currency, parsed by `money.parse_amount` into minor
-  units (ledger sign, never REAL). The file is read and checked before any database work, then
-  every row is validated inside one `BEGIN IMMEDIATE` before the first write: any bad row (an
-  unknown account, a bad or future date, an amount the currency refuses, the same account and
-  date with a different balance on two lines) fails naming its line and records nothing, even
-  with `--apply`. An identical repeated line is collapsed and counted as a duplicate row. Rows
-  are recorded as `backfill` snapshots; a different balance for a stored (account, date,
-  `backfill`) key is reported as a conflict and the stored value is kept (it is not an error;
-  correct it with `pf balance remove --source backfill`, then run the file again), and the same
-  value is `unchanged`. A `statement` or `manual` row on the same date is not a conflict: the
-  report's same-date precedence decides. A dry run rolls back. The report (`--json`: the same
-  dict) lists what was (or would be) recorded, unchanged rows and conflicts.
+  `account,date,balance`, optionally followed by `sha256` and then `note` (any case, trimmed),
+  blank lines are skipped and every other row has exactly the header's number of fields. Each
+  row names an existing account, a real ISO date not in the future and a balance in the
+  account's currency, parsed by `money.parse_amount` into minor units (ledger sign, never REAL).
+  The file is read and checked before any database work, then every row is validated inside one
+  `BEGIN IMMEDIATE` before the first write: any bad row (an unknown account, a bad or future
+  date, an amount the currency refuses, the same account and date with a different balance on
+  two lines) fails naming its line and records nothing, even with `--apply`. An identical
+  repeated line is collapsed and counted as a duplicate row. Rows are recorded as `backfill`
+  snapshots; a different balance for a stored (account, date, `backfill`) key is reported as a
+  conflict and the stored value is kept (it is not an error; correct it with `pf balance remove
+  --source backfill`, then run the file again), and the same value is `unchanged`. A
+  `statement` or `manual` row on the same date is not a conflict: the report's same-date
+  precedence decides. The optional columns name a FilingCabinet document per row (an empty
+  cell: none; see "Documents"), so an owner's existing sidecar file loads once: a malformed
+  sha256, a note without a sha256 or one document given two different notes fails naming its
+  line; a collapsed repeat line keeps its document; documents are attached to recorded and
+  unchanged balances (never to a conflict) in the same transaction, and a different note than
+  a stored one fails naming its line. A dry run rolls back. The report (`--json`: the same
+  dict) lists what was (or would be) recorded, unchanged rows and conflicts, each with its
+  documents, and how many documents were (or would be) recorded.
+- **Documents.** A `manual` or `backfill` balance can name the FilingCabinet documents it was
+  read from (a tax notice, an appraisal, a lender statement), by sha256 only: one
+  `external_ref` row each (`entity_type='balance_snapshot'`, `system='filingcabinet'`,
+  `ref_kind='sha256'`, the lowercase hash) with an optional note in `balance_document_note`
+  (trimmed, at most 200 characters, no control or format characters). Several documents may back
+  one balance and one document several balances. The app never reads, moves or deletes a file
+  and never checks the hash against FilingCabinet (the agent confirms with FilingCabinet first,
+  `AGENTS.md`). `pf balance record-filed --account --date [--source manual|backfill] --sha256
+  [--note]` (also the MCP write tool `balance_record_filed`) attaches one to a stored balance
+  without changing it: attaching a stored reference again is a no-op, adding a note to one that
+  has none adds it, and a different note is refused, never overwritten. `pf balance detach
+  --account --date [--source] --sha256` (CLI-only) removes exactly that reference and its note
+  in one transaction, leaving the balance and its other documents; the same document can then
+  be attached again with another note, which is how a wrong reference or note is corrected.
+  `pf balance lookup --sha256` (and the MCP read tool `balance_lookup`) lists the balances a
+  document backs. A `statement` balance takes none (its document is its import batch's, `pf
+  batch record-filed`). Triggers (011) refuse a reference on a missing or `statement` balance,
+  a note on anything but a balance reference and every note update, and delete a balance's notes
+  and references with it (also covering a reused snapshot id).
 - **Never overwritten.** At most one row per account, date and source, and the first one wins.
   A different balance for a taken key is refused (hand entry) or kept with a warning (import);
   the same value is a no-op. Triggers refuse every update and every replace.
@@ -191,10 +218,14 @@ from transactions, and it never creates or changes one.
   account that already has transactions or statement balances. There is no verb to clear the
   flag.
 - **Removal.** `pf balance remove --account --date [--source manual|backfill]` removes a
-  hand-entered or backfilled row so it can be entered again. A `statement` row can never be
-  removed or changed (a trigger enforces it), so a wrong balance from an agent extraction can
-  only be corrected by restoring a backup. Removal is CLI-only: there is no MCP tool for it.
-- **Reading.** `pf balance list [--account]` (read-only connection). The import result carries a
+  hand-entered or backfilled row (and its documents) so it can be entered again. A `statement`
+  row can never be removed or changed (a trigger enforces it), so a wrong balance from an
+  agent extraction can only be corrected by restoring a backup. Removal is CLI-only: there is
+  no MCP tool for it.
+- **Reading.** `pf balance list [--account]` (read-only connection): each row's `documents`
+  (`[{"sha256", "note"}]`), and an `undocumented` marker on a manual or backfill balance with
+  none; `report_net_worth` carries the chosen balance's `documents` per account the same way.
+  The import result carries a
   `balance_snapshot` key (also through the MCP import tools) with the account id, date, minor
   units, source and snapshot id, never an account number.
 
@@ -853,5 +884,7 @@ through `external_ref` (by sha256) rather than copying bytes.
 `external_ref (entity_type, entity_id, system, ref_kind, ref_value)`, unique across all five,
 lets any local row reference a record in another app (`system` = `filingcabinet`, `pemr`, ...;
 `ref_kind` = `sha256`, `document_id`, ...) without a schema change per app. It is polymorphic,
-so it has no foreign key. Details and the verified facts about each sibling:
+so it has no foreign key. FilingCabinet references sit on import batches (the statement file)
+and on `manual` / `backfill` balance snapshots (the document a balance was read from; see
+"Balance snapshots"). Details and the verified facts about each sibling:
 [Architecture_Integrations.md](Architecture_Integrations.md).

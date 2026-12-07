@@ -3,12 +3,13 @@
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
 ``category_list``, ``txn_list``, ``import_batch_list``, ``import_batch_lookup``,
 ``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
-``report_owner_ledger``, ``report_net_worth``, ``paths`` (no database needed). Write tools:
-``import_file``, ``import_extraction``, ``categorize``, ``txn_set_category`` and
-``import_batch_record_filed``. Migrate, backup, restore, account add / set-owner / set-group /
+``report_owner_ledger``, ``report_net_worth``, ``balance_lookup``, ``paths`` (no database
+needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
+``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags`` and
+``balance_record_filed``. Migrate, backup, restore, account add / set-owner / set-group /
 unset-owner-change (and the valuation-only flag), txn set-owner, owner add / rename, category
-add / rename, transfer confirm / unlink, balance add / remove and ``--rebind-account`` stay
-CLI-only, and nothing here edits the rules file.
+add / rename, transfer confirm / unlink, balance add / remove / backfill / detach and
+``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -44,6 +45,7 @@ except ModuleNotFoundError:  # pragma: no cover - only the tool functions are us
 
 from . import __version__, config, csvfile, db, importer
 from . import accounts as _accounts
+from . import balances as _balances
 from . import categories as _categories
 from . import ledger as _ledger
 from . import reports as _reports
@@ -55,10 +57,10 @@ READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
     "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
-    "tag_list", "report_net_worth",
+    "tag_list", "report_net_worth", "balance_lookup",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
-               "import_batch_record_filed", "txn_set_tags")
+               "import_batch_record_filed", "txn_set_tags", "balance_record_filed")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -248,6 +250,15 @@ def report_net_worth(conn: sqlite3.Connection, as_of: str | None = None,
     try:
         return _reports.net_worth(conn, as_of=as_of, every=every, from_date=from_date,
                                   owner=owner, household=household, stale_days=stale_days)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def balance_lookup(conn: sqlite3.Connection, sha256: str) -> list[dict[str, Any]]:
+    """[read] The balances a FilingCabinet document backs, by its sha256. Mirrors
+    ``pf balance lookup --json``."""
+    try:
+        return _balances.lookup_documents(conn, sha256=sha256)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -475,6 +486,24 @@ def import_batch_record_filed(batch_id: int, sha256: str) -> dict[str, Any]:
         conn.close()
 
 
+def balance_record_filed(account: str, as_of: str, sha256: str, source: str = "manual",
+                         note: str | None = None) -> dict[str, Any]:
+    """[write] Attach a FilingCabinet document (by sha256, with an optional note) to a stored
+    manual or backfill balance; the amount never changes. Idempotent; a different note than
+    the stored one is refused. Mirrors ``pf balance record-filed --json``.
+
+    One reference row, so no snapshot is taken. Touches no file.
+    """
+    conn = _connect(readonly=False)
+    try:
+        return _balances.attach_document(conn, account=account, as_of=as_of, sha256=sha256,
+                                         source=source, note=note)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def build_server():
     """The FastMCP server with every tool registered under its public name."""
     try:
@@ -646,6 +675,14 @@ def build_server():
         return _run(lambda conn: report_net_worth(conn, as_of, every, from_date, owner,
                                                   household, stale_days))
 
+    @server.tool(name="balance_lookup", annotations=ro)
+    def balance_lookup_tool(sha256: StrictStr) -> list[dict]:
+        """The stored balances a FilingCabinet document backs, by the document's sha256:
+        account, date (as_of), source (manual or backfill), balance_minor and each balance's
+        documents (sha256 and note). An error when no balance holds the reference; a
+        statement file's reference is on its import batch (import_batch_lookup)."""
+        return _run(lambda conn: balance_lookup(conn, sha256))
+
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:
         """Resolved locations of the database, inbox, documents, backup and playbooks
@@ -734,6 +771,21 @@ def build_server():
         tag: only the owner adds tags, with the CLI. A removed tag that a rule still
         matches comes back on the next categorize. Only for changes the owner approved."""
         return txn_set_tags(txn_ids, add, remove)
+
+    @server.tool(name="balance_record_filed", annotations={"readOnlyHint": False,
+                                                           "destructiveHint": False,
+                                                           "idempotentHint": True})
+    def balance_record_filed_tool(account: StrictStr, as_of: StrictStr, sha256: StrictStr,
+                                  source: StrictStr = "manual",
+                                  note: StrictStr | None = None) -> dict:
+        """Record that a hand-entered (source manual) or backfilled (source backfill)
+        balance of an account on as_of (YYYY-MM-DD) was read from a FilingCabinet document.
+        Call it only after FilingCabinet confirms it holds a document with this exact
+        sha256. note is an optional short label (at most 200 characters). The balance never
+        changes; attaching the same sha256 again is a no-op, and a different note than the
+        stored one is refused (only the owner can detach, with the CLI). Records a reference
+        only: it never reads, moves or deletes a file."""
+        return balance_record_filed(account, as_of, sha256, source, note)
 
     return server
 

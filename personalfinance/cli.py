@@ -4,7 +4,7 @@ Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set
 owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|set-owner|set-category|set-tags, transfer candidates|confirm|unlink|list, batch
-list|lookup|record-filed, balance add|remove|list|backfill, report
+list|lookup|record-filed, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
@@ -1003,8 +1003,9 @@ def _cmd_report_net_worth(args: argparse.Namespace) -> int:
                     when = (f"snapshot {a['snapshot_as_of']} ({a['source']}, "
                             f"{a['age_days']} days)")
                 stale = "  stale" if a["stale"] else ""
-                print(f"    {amount:>14}  {sanitize_text(a['account'])}  {when}{outside}"
-                      f"{stale}")
+                print(f"    {amount:>14}  {sanitize_text(a['account'])}  {when}"
+                      f"{_undocumented(a['source'], a['documents'])}{outside}{stale}")
+                _print_documents(a["documents"], "      ")
         for o in entry["outside_household"] if entry else []:
             print(f"  outside household: {sanitize_text(o['owner'])}  "
                   f"{money.format_minor(o['subtotal_minor'], currency)}")
@@ -1077,26 +1078,87 @@ def _cmd_batch_lookup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _undocumented(source: str | None, documents: list[dict]) -> str:
+    """``  undocumented`` for a manual or backfill balance with no FilingCabinet document."""
+    return "  undocumented" if source in balances.DOCUMENTED and not documents else ""
+
+
+def _print_documents(documents: list[dict], indent: str) -> None:
+    for d in documents:
+        note = f"  {sanitize_text(d['note'])}" if d["note"] else ""
+        print(f"{indent}filed {d['sha256']}{note}")
+
+
 def _print_balance(s: dict) -> None:
     batch = f"  batch #{s['import_batch_id']}" if s["import_batch_id"] is not None else ""
     print(f"{s['as_of']}  {sanitize_text(s['account'])}  "
           f"{money.format_minor(s['balance_minor'], s['currency'])} {s['currency']}  "
-          f"{s['source']}{batch}")
+          f"{s['source']}{batch}{_undocumented(s['source'], s['documents'])}")
+    _print_documents(s["documents"], "    ")
 
 
 def _cmd_balance_add(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args), readonly=False)
     try:
         result = balances.add_snapshot(conn, account=args.account, as_of=args.date,
-                                       amount=args.amount)
+                                       amount=args.amount, sha256=args.filed, note=args.note)
     finally:
         conn.close()
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
     verb = "added" if result["status"] == "recorded" else "already recorded:"
+    filed = f"  filed {args.filed.lower()}" if args.filed is not None else ""
     print(f"{verb} balance {money.format_minor(result['balance_minor'], result['currency'])} "
-          f"{result['currency']} for {sanitize_text(result['account'])!r} on {result['as_of']}")
+          f"{result['currency']} for {sanitize_text(result['account'])!r} on {result['as_of']}"
+          f"{filed}")
+    return 0
+
+
+def _cmd_balance_record_filed(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = balances.attach_document(conn, account=args.account, as_of=args.date,
+                                          sha256=args.sha256, source=args.source,
+                                          note=args.note)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = {"recorded": "recorded", "unchanged": "already recorded:",
+            "note_added": "note added:"}[result["status"]]
+    print(f"{verb} {sanitize_text(result['account'])!r} {result['as_of']} {result['source']} "
+          f"filed {result['sha256']}")
+    return 0
+
+
+def _cmd_balance_detach(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = balances.detach_document(conn, account=args.account, as_of=args.date,
+                                          sha256=args.sha256, source=args.source)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {result['sha256']} from the {result['source']} balance for "
+          f"{sanitize_text(result['account'])!r} on {result['as_of']}")
+    return 0
+
+
+def _cmd_balance_lookup(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = balances.lookup_documents(conn, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for s in rows:
+        _print_balance(s)
     return 0
 
 
@@ -1133,6 +1195,8 @@ def _cmd_balance_backfill(args: argparse.Namespace) -> int:
     print(f"unchanged {len(result['unchanged'])}")
     print(f"conflicts {len(result['conflicts'])}")
     print(f"duplicate rows {result['duplicate_rows']}")
+    print(f"{'documents' if applied else 'would record documents'} "
+          f"{result['documents_recorded']}")
     for c in result["conflicts"]:
         cur = c["currency"]
         print(f"conflict: line {c['line']}  {sanitize_text(c['account'])}  {c['as_of']}  "
@@ -1528,6 +1592,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--amount", required=True,
                    help="balance in the account's currency, ledger sign (a card balance owed "
                    "is negative), e.g. -12.34")
+    p.add_argument("--filed", metavar="SHA256",
+                   help="the FilingCabinet document the balance was read from (its sha256, "
+                   "as FilingCabinet reports it)")
+    p.add_argument("--note", metavar="TEXT", help="a note on that document (needs --filed)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_balance_add)
     p = balance_sub.add_parser("remove", help="remove a hand-entered (or backfilled) balance "
@@ -1543,13 +1611,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_balance_list)
     p = balance_sub.add_parser("backfill", help="load historical balances from a CSV file "
-                               "(account,date,balance) as backfill snapshots; a dry run unless "
+                               "(account,date,balance[,sha256[,note]]) as backfill snapshots, "
+                               "with optional FilingCabinet documents; a dry run unless "
                                "--apply, and a bad row loads nothing")
-    p.add_argument("file", help="CSV file with the header account,date,balance")
+    p.add_argument("file", help="CSV file with the header account,date,balance, optionally "
+                   "followed by sha256 and then note")
     p.add_argument("--apply", action="store_true",
                    help="record the balances (default: a dry run that records nothing)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_balance_backfill)
+    p = balance_sub.add_parser(
+        "record-filed", help="attach a FilingCabinet document (by sha256) to a hand-entered or "
+        "backfilled balance; the amount never changes")
+    p.add_argument("--account", required=True, help="account name")
+    p.add_argument("--date", required=True, help="YYYY-MM-DD")
+    p.add_argument("--source", choices=list(balances.DOCUMENTED), default="manual",
+                   help="which balance (default manual)")
+    p.add_argument("--sha256", required=True,
+                   help="the document's sha256 as FilingCabinet reports it")
+    p.add_argument("--note", metavar="TEXT", help="a note on the document")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_record_filed)
+    p = balance_sub.add_parser(
+        "detach", help="remove one FilingCabinet document (and its note) from a hand-entered "
+        "or backfilled balance; the balance and its other documents are kept")
+    p.add_argument("--account", required=True, help="account name")
+    p.add_argument("--date", required=True, help="YYYY-MM-DD")
+    p.add_argument("--source", choices=list(balances.DOCUMENTED), default="manual",
+                   help="which balance (default manual)")
+    p.add_argument("--sha256", required=True, help="the attached document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_detach)
+    p = balance_sub.add_parser("lookup", help="the balances a FilingCabinet document backs, "
+                               "by its sha256")
+    p.add_argument("--sha256", required=True, help="a FilingCabinet document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_lookup)
 
     p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
     report_sub = p_report.add_subparsers(dest="report_command", required=True)
