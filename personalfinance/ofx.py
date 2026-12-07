@@ -24,8 +24,10 @@ Statement files are untrusted input, so the parser is deliberately small and str
   ``CCSTMTRS``) and, at cash level, investment (``INVSTMTMSGSRSV1``/``INVSTMTRS``) statements.
   Each ``INVTRANLIST`` entry is one :class:`Transaction` with its cash ``TOTAL`` and its kind
   (:data:`INVESTMENT_TYPES`); an entry with no cash total (:data:`UNSUPPORTED_INVESTMENT_TYPES`)
-  or of an unknown kind refuses the file. The ``SECLIST`` is read only to name securities;
-  ``INVPOSLIST`` market values and ``INVBAL`` ``AVAILCASH`` are kept as text.
+  or of an unknown kind refuses the file. The ``SECLIST`` is read only to name securities and
+  to tell which are money-market funds (OFX asset class ``MONEYMRKT``); each ``INVPOSLIST``
+  position keeps its ``MKTVAL`` and ``UNITPRICE`` text and that flag, and ``INVBAL``
+  ``AVAILCASH`` is kept as text.
 * **One of each.** An element the model reads singly (``TRNAMT``, ``TOTAL``, ``CURDEF``, the
   account block, ``BANKTRANLIST``, ``INVTRANLIST``, ...) that occurs more than once in its
   parent is an error, as is a ``STMTTRN`` outside a statement's ``BANKTRANLIST`` (or an
@@ -144,13 +146,30 @@ class Transaction:
 
 
 @dataclass(frozen=True)
+class Position:
+    """One ``INVPOSLIST`` position. ``ordinal`` is its 1-based place in the list, ``ofx_type``
+    its element name (``POSMF``, ``POSSTOCK``, ...), ``market_value_text`` its ``MKTVAL`` text
+    (``""`` when it states none) and ``unit_price_text`` its ``UNITPRICE`` as sanitised decimal
+    text, or None when absent or not a plain decimal (read leniently: never a refusal).
+    ``money_market`` says whether its ``SECID`` names a ``SECLIST`` security whose OFX asset
+    class is ``MONEYMRKT`` (:func:`_money_market_securities`)."""
+
+    ordinal: int
+    ofx_type: str
+    market_value_text: str
+    unit_price_text: str | None
+    money_market: bool
+
+
+@dataclass(frozen=True)
 class Statement:
     """One bank, credit-card or investment statement. Account identifiers are kept out of
     ``repr``.
 
     For ``kind == 'investment'``, ``bank_id`` holds ``BROKERID``, ``as_of`` is ``DTASOF``,
-    ``cash_balance_text`` the ``INVBAL`` ``AVAILCASH`` and ``position_values`` the ``MKTVAL``
-    text of each ``INVPOSLIST`` position (``""`` for a position that states none).
+    ``cash_balance_text`` the ``INVBAL`` ``AVAILCASH`` and ``positions`` each ``INVPOSLIST``
+    :class:`Position`; ``position_values`` is their ``MKTVAL`` text (``""`` for a position
+    that states none).
     """
 
     kind: str  # 'bank' | 'credit_card' | 'investment'
@@ -164,7 +183,11 @@ class Statement:
     transactions: tuple[Transaction, ...]
     as_of: str | None = None
     cash_balance_text: str | None = None
-    position_values: tuple[str, ...] = ()
+    positions: tuple[Position, ...] = ()
+
+    @property
+    def position_values(self) -> tuple[str, ...]:
+        return tuple(p.market_value_text for p in self.positions)
 
     @property
     def account_tail(self) -> str:
@@ -519,6 +542,81 @@ def _securities(ofx_node: _Node) -> dict[tuple[str, str], str]:
     return found
 
 
+_SECURITY_INFOS = ("MFINFO", "STOCKINFO", "DEBTINFO", "OPTINFO", "OTHERINFO")
+_MONEY_MARKET = "MONEYMRKT"
+
+
+def _named(node: _Node, name: str) -> list[_Node]:
+    """The direct children called ``name`` (a lenient read: never raises)."""
+    return [c for c in node.children if c.name == name]
+
+
+def _only_leaf_text(node: _Node, name: str) -> str | None:
+    """The cleaned text of the one direct leaf child ``name``; None when absent, repeated or
+    an aggregate (a lenient read: never raises)."""
+    found = _named(node, name)
+    if len(found) != 1 or found[0].children:
+        return None
+    return _clean(found[0].value)
+
+
+def _lenient_key(node: _Node) -> tuple[str, str] | None:
+    """:func:`_security_key` of ``node``'s one ``SECID`` child; None when absent, repeated or
+    malformed (never raises)."""
+    secids = _named(node, "SECID")
+    if len(secids) != 1:
+        return None
+    try:
+        return _security_key(secids[0], "SECID")
+    except OfxError:
+        return None
+
+
+def _is_money_market(info: _Node) -> bool:
+    """A ``*INFO`` aggregate's OFX asset class is money market: exactly one direct
+    ``ASSETCLASS`` equal to ``MONEYMRKT``, or (``MFINFO``) exactly one ``MFASSETCLASS`` whose
+    ``PORTION``s (at least one) each carry exactly one ``ASSETCLASS``, all ``MONEYMRKT``.
+    Institution-defined classes (``FIASSETCLASS``) and names are ignored."""
+    direct = _named(info, "ASSETCLASS")
+    if len(direct) == 1 and not direct[0].children and \
+            (_clean(direct[0].value) or "").upper() == _MONEY_MARKET:
+        return True
+    if info.name != "MFINFO":
+        return False
+    mfclass = _named(info, "MFASSETCLASS")
+    if len(mfclass) != 1:
+        return False
+    portions = _named(mfclass[0], "PORTION")
+    return bool(portions) and all(
+        (_only_leaf_text(p, "ASSETCLASS") or "").upper() == _MONEY_MARKET for p in portions)
+
+
+def _money_market_securities(ofx_node: _Node) -> frozenset[tuple[str, str]]:
+    """The :func:`_security_key` of every ``SECLIST`` security that is money market
+    (:func:`_is_money_market`). Read leniently: a missing, repeated or unexpected element
+    makes that security "not money market" and never refuses the file."""
+    found: set[tuple[str, str]] = set()
+    for msgs in ofx_node.descendants("SECLISTMSGSRSV1"):
+        for seclist in msgs.descendants("SECLIST"):
+            for info in seclist.children:
+                if info.name not in _SECURITY_INFOS:
+                    continue
+                secinfos = _named(info, "SECINFO")
+                key = _lenient_key(secinfos[0]) if len(secinfos) == 1 else None
+                if key is not None and _is_money_market(info):
+                    found.add(key)
+    return frozenset(found)
+
+
+def _lenient_decimal_text(node: _Node, name: str) -> str | None:
+    """A ``UNITPRICE``-style leaf as sanitised decimal text, or None when absent, repeated or
+    not a plain decimal (never raises)."""
+    value = _only_leaf_text(node, name)
+    if value is None or len(value) > _MAX_DECIMAL_TEXT or not _DECIMAL_TEXT_RE.fullmatch(value):
+        return None
+    return value
+
+
 def _decimal_text(node: _Node, name: str, here: str) -> str | None:
     """A ``UNITS`` / ``UNITPRICE`` leaf as sanitised decimal text (never converted), or None."""
     value = _clean(node.leaf(name, here))
@@ -616,7 +714,8 @@ def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
 
 
 def _investment_statement(node: _Node, number: int,
-                          securities: dict[tuple[str, str], str]) -> Statement:
+                          securities: dict[tuple[str, str], str],
+                          money_market: frozenset[tuple[str, str]] = frozenset()) -> Statement:
     where = f"statement {number}"
     curdef = _curdef(node, where)
     acct = node.child("INVACCTFROM", where)
@@ -648,13 +747,21 @@ def _investment_statement(node: _Node, number: int,
     invbal = node.child("INVBAL", where)
     if invbal is not None:
         cash = _clean(invbal.leaf("AVAILCASH", where))
-    positions: list[str] = []
+    positions: list[Position] = []
     poslist = node.child("INVPOSLIST", where)
     if poslist is not None:
-        for position in poslist.children:
+        for ordinal, position in enumerate(poslist.children, start=1):
             invpos = position.child("INVPOS", where)
             value = _clean(invpos.leaf("MKTVAL", where)) if invpos is not None else None
-            positions.append(value or "")
+            key = _lenient_key(invpos) if invpos is not None else None
+            positions.append(Position(
+                ordinal=ordinal,
+                ofx_type=position.name,
+                market_value_text=value or "",
+                unit_price_text=(_lenient_decimal_text(invpos, "UNITPRICE")
+                                 if invpos is not None else None),
+                money_market=key is not None and key in money_market,
+            ))
 
     return Statement(
         kind="investment",
@@ -668,7 +775,7 @@ def _investment_statement(node: _Node, number: int,
         transactions=tuple(transactions),
         as_of=as_of,
         cash_balance_text=cash,
-        position_values=tuple(positions),
+        positions=tuple(positions),
     )
 
 
@@ -694,9 +801,11 @@ def parse(data: bytes) -> OfxDocument:
     if not found:
         raise OfxError("no bank or credit card statement (or investment statement) found in "
                        "the file")
-    securities = _securities(ofx) if any(k == "investment" for k, _ in found) else {}
+    has_investment = any(k == "investment" for k, _ in found)
+    securities = _securities(ofx) if has_investment else {}
+    money_market = _money_market_securities(ofx) if has_investment else frozenset()
     statements = tuple(
-        _investment_statement(node, number, securities) if kind == "investment"
+        _investment_statement(node, number, securities, money_market) if kind == "investment"
         else _statement(node, kind, number)
         for number, (kind, node) in enumerate(found, start=1)
     )

@@ -362,3 +362,30 @@ def test_import_file_imports_an_investment_statement(live):
     assert _txn_count(db_path) == 6
     text = repr([dry, result])
     assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text
+
+
+def test_import_file_reports_balance_parts_and_refuses_ambiguous_cash(live):
+    from conftest import FAKE_CUSIP, FAKE_CUSIP2, build_inv_ofx
+
+    db_path, inbox = live
+    conn = db.connect(db_path)
+    try:
+        accounts.add_account(conn, name="Brokerage", type="investment")
+    finally:
+        conn.close()
+    shutil.copyfile(FIXTURES / "invest_v2_cashfund.qfx", inbox / "cash.qfx")
+    dry = mcp_server.import_file("cash.qfx", "Brokerage", dry_run=True)
+    assert dry["balance_parts"]["cash_rule"] == "omitted"
+    assert dry["balance_parts"]["total_minor"] == 61968
+    assert dry["balance_parts"]["cash_fund_positions"] == [3]
+    (inbox / "amb.ofx").write_bytes(build_inv_ofx(
+        [], availcash="25.00", positions=("1000.00", "25.00"),
+        seclist=((FAKE_CUSIP, "Index", None), (FAKE_CUSIP2, "Cash", None)),
+        dtasof="20260228").encode("cp1252"))
+    dry = mcp_server.import_file("amb.ofx", "Brokerage", dry_run=True)
+    assert dry["balance_parts"]["cash_rule"] == "added"
+    assert any("--avail-cash omit" in w for w in dry["warnings"])
+    with pytest.raises(mcp_server.ToolError, match="--avail-cash"):
+        mcp_server.import_file("amb.ofx", "Brokerage")
+    assert _txn_count(db_path) == 0
+    assert "avail_cash" not in inspect.signature(mcp_server.import_file).parameters

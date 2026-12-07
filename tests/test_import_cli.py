@@ -521,3 +521,48 @@ def test_investment_import_output(pf, tmp_path):
     assert rc != 0 and "this is an investment statement" in err
     for text in (out, err):
         assert FAKE_INV_ACCTID not in text and FAKE_BROKERID not in text
+
+
+# --- cash counted twice (#54) ----------------------------------------------------------------
+
+def test_cash_fund_import_shows_the_balance_parts(pf, tmp_path):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    path = tmp_path / "cash.qfx"
+    shutil.copyfile(FIXTURES / "invest_v2_cashfund.qfx", path)
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--dry-run")
+    assert rc == 0
+    assert ("balance parts: positions 619.68 + cash 7.34 omitted (cash fund: position 3) = "
+            "619.68 USD (auto)") in out
+    assert "ledger balance 619.68 USD as of 2026-01-31" in out
+    assert "left out of the balance" in err
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--dry-run", "--avail-cash",
+                      "add")
+    assert rc == 0 and "ledger balance 627.02 USD" in out
+    assert "positions 619.68 + cash 7.34 added = 627.02 USD (--avail-cash add)" in out
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--json")
+    assert rc == 0 and json.loads(out)["balance_parts"]["cash_rule"] == "omitted"
+
+
+def test_ambiguous_cash_needs_an_avail_cash_choice(pf, tmp_path):
+    from conftest import FAKE_CUSIP, FAKE_CUSIP2, build_inv_ofx
+
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    path = tmp_path / "amb.ofx"
+    path.write_bytes(build_inv_ofx([], availcash="25.00", positions=("1000.00", "25.00"),
+                                   seclist=((FAKE_CUSIP, "Index", None),
+                                            (FAKE_CUSIP2, "Cash", None))).encode("cp1252"))
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--dry-run")
+    assert rc == 0 and "positions 1025.00 + cash 25.00 added = 1050.00 USD (auto)" in out
+    assert "--avail-cash omit" in err
+    rc, out, err = pf("import", path, "--account", "Brokerage")
+    assert rc != 0 and "nothing imported" in err and "--avail-cash" in err
+    rc, out, err = pf("import", path, "--account", "Brokerage", "--avail-cash", "omit")
+    assert rc == 0 and "ledger balance 1025.00 USD" in out
+    assert "(--avail-cash omit)" in out
+
+
+def test_avail_cash_on_a_bank_file_is_refused(pf, tmp_path):
+    path = tmp_path / "jan.ofx"
+    path.write_bytes(build_ofx([txn("F1")]).encode("cp1252"))
+    rc, out, err = pf("import", path, "--account", "Checking", "--avail-cash", "add")
+    assert rc != 0 and "--avail-cash applies only to investment statements" in err

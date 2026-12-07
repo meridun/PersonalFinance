@@ -154,8 +154,10 @@ A snapshot records what an account held at the end of a date. It is a stored fac
 from transactions, and it never creates or changes one.
 
 - **Sources.** `statement`: the ledger balance an import stated (OFX/QFX `LEDGERBAL`; for an
-  investment statement, its total market value as of `DTASOF`: `INVBAL` `AVAILCASH` plus every
-  `INVPOSLIST` position's `MKTVAL`; or the closing balance and period end of an agent extraction
+  investment statement, its total market value as of `DTASOF`: every `INVPOSLIST` position's
+  `MKTVAL` plus `INVBAL` `AVAILCASH`, unless the broker also lists that cash as a position, per
+  the cash rule under "Market value" in "Statement import"; or the closing balance and period
+  end of an agent extraction
   passed to `import_extraction`), recorded
   inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
   record none. `manual`: `pf balance add --account --date --amount` (amount in the account's
@@ -709,12 +711,29 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
   income and fees categorize through the rules file as usual; a contribution's leg in a bank
   account pairs with it through the usual transfer candidates. Employer money with no bank leg
   is ordinary positive income to the account.
-- **Market value.** The statement's total market value (`INVBAL` `AVAILCASH`, 0 when absent,
-  plus each position's `MKTVAL`) as of `DTASOF` is the import's `ledger_balance` (the CLI's
-  "ledger balance" line) and is recorded as a `statement` balance snapshot. With no `DTASOF`,
-  no positions and no cash balance, or an amount that does not convert exactly, no snapshot is
-  recorded and `warnings` says why; the file is still imported. Market movement is never a
-  `txn`: it shows only as the difference between snapshots.
+- **Market value.** The statement's total market value (each position's `MKTVAL` plus
+  `INVBAL` `AVAILCASH`, 0 when absent, per the cash rule below) as of `DTASOF` is the import's
+  `ledger_balance` (the CLI's "ledger balance" line) and is recorded as a `statement` balance
+  snapshot. With no `DTASOF`, no positions and no cash balance, or an amount that does not
+  convert exactly, no snapshot is recorded and `warnings` says why; the file is still
+  imported. Market movement is never a `txn`: it shows only as the difference between
+  snapshots.
+- **Cash rule.** Some brokers list the account's cash (a sweep or settlement money-market fund)
+  both as a position and as `AVAILCASH`, so adding both would overstate the immutable snapshot.
+  `AVAILCASH` is left out (`omitted`) only when a position has `UNITPRICE` 1, a `MKTVAL` equal
+  to a non-zero `AVAILCASH`, and a `SECID` naming a `SECLIST` security whose OFX asset class is
+  money market (`ASSETCLASS` `MONEYMRKT`, or an `MFINFO` `MFASSETCLASS` whose every `PORTION`
+  is `MONEYMRKT`; institution-defined classes and names are ignored), with a warning. Otherwise
+  it is `added` (`none` without `AVAILCASH`). A position whose `MKTVAL` equals a non-zero
+  `AVAILCASH` but that fails the unit price or asset class test is ambiguous: the dry run adds
+  the cash and warns, and a real import (CLI or MCP) is refused with nothing written until the
+  owner chooses with the CLI-only `pf import <file> --account <name> --avail-cash add|omit`,
+  which forces either treatment on any investment statement (refused for other statements).
+  Every investment import result carries `balance_parts` (`cash_minor`, null without
+  `AVAILCASH`; `positions_minor`; `total_minor`; `cash_rule`; `cash_rule_source` `auto` or
+  `override`; `cash_fund_positions`, the detected cash-fund positions), printed by the CLI as
+  a "balance parts" line; other results carry it as null. No schema change: the rule only
+  decides the snapshot amount.
 - **Known limitations.** An internal buy can still appear as a transfer candidate against an
   unrelated equal inflow elsewhere; a plan that reports payroll contributions only as `BUY*`
   entries shows internal buys and no contribution income; a file holding both an `INCOME` and

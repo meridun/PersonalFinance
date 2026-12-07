@@ -84,9 +84,12 @@ Never put a downloaded file in the repository.
 
 Run `import_file(file, account, dry_run=true)` (CLI: `pf import <file> --account <name>
 --dry-run`). Report the counts (new, duplicate, conflict), the statement range and the ledger
-balance, and compare the ledger balance with what the site shows. A file may end before the
-requested end date because only posted transactions are included; say so rather than treating
-it as a fault.
+balance, and compare the ledger balance with what the site shows. For an investment statement
+also report `balance_parts` (positions, cash, total and the cash rule) and compare the parts and
+the total with the site. If a warning says the cash may be counted twice, the real import is
+refused: the owner chooses `pf import <file> --account <name> --avail-cash add|omit` (CLI only).
+A file may end before the requested end date because only posted transactions are included;
+say so rather than treating it as a fault.
 
 ### 7. Import only after the owner agrees
 

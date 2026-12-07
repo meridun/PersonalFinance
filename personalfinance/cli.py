@@ -439,6 +439,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             conn, file_path, account=args.account, key_path=importer.key_path_for(db_path),
             profile=profile, dry_run=args.dry_run, rebind_account=args.rebind_account,
             rules_file=rules_file, rebind_label=args.rebind_label, rebind_from=args.rebind_from,
+            avail_cash=args.avail_cash,
         )
     finally:
         conn.close()
@@ -521,6 +522,8 @@ def _print_import(result: dict) -> None:
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
         print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
+    if result.get("balance_parts"):
+        print(f"  balance parts: {_balance_parts_text(result['balance_parts'], currency)}")
     snap = result.get("balance_snapshot")
     if snap:
         if snap["status"] == "recorded":
@@ -546,6 +549,26 @@ def _print_import(result: dict) -> None:
         print(f"  {importer.unbound_notice(result['format'])}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
+
+
+def _balance_parts_text(parts: dict, currency: str) -> str:
+    """``positions X + cash Y added|omitted [(cash fund: position n)] = Z CUR (rule source)``."""
+    if parts["cash_minor"] is None:
+        cash = "no AVAILCASH"
+    else:
+        cash = f"cash {money.format_minor(parts['cash_minor'], currency)} {parts['cash_rule']}"
+        funds = parts["cash_fund_positions"]
+        if parts["cash_rule"] == "omitted" and funds:
+            label = "position" if len(funds) == 1 else "positions"
+            cash += f" (cash fund: {label} {', '.join(map(str, funds))})"
+    if parts["cash_rule_source"] == "auto":
+        source = "auto"
+    elif parts["cash_rule"] == "none":
+        source = "--avail-cash given, no AVAILCASH in the file"
+    else:
+        source = f"--avail-cash {'omit' if parts['cash_rule'] == 'omitted' else 'add'}"
+    return (f"positions {money.format_minor(parts['positions_minor'], currency)} + {cash} = "
+            f"{money.format_minor(parts['total_minor'], currency)} {currency} ({source})")
 
 
 def _cmd_txn_list(args: argparse.Namespace) -> int:
@@ -1364,6 +1387,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --rebind-account: note why, e.g. an institution change")
     p.add_argument("--rebind-from", metavar="YYYY-MM-DD",
                    help="with --rebind-account: note from when, e.g. the conversion date")
+    p.add_argument("--avail-cash", choices=("add", "omit"), default=None,
+                   help="investment statements only: add INVBAL AVAILCASH to the balance, or "
+                   "omit it because the broker lists the cash as a position (default: detect)")
     p.add_argument("--profile", metavar="NAME",
                    help="CSV mapping profile (required for a .csv file, refused for others)")
     p.add_argument("--profiles-file", metavar="PATH",
