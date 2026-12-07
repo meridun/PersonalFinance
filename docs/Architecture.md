@@ -473,7 +473,11 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   no rule matches any more. `manual` rows are only counted (`manual_skipped`). It reports
   `assigned`, `changed`, `cleared`, `unchanged` (including rows that stay uncategorized),
   `manual_skipped` and `uncategorized_remaining`, plus each rule's match count. Without a
-  configured rules file it is an error.
+  configured rules file it is an error. A dry run also returns `rows`: each row whose category
+  or rule tags would change, with its id, account, date, payee and description, the old and
+  new category path and rule, and the tag changes (cleared and changed rows first). The CLI
+  text lists the first 50, `--json` lists all, and MCP lists 200 plus `rows_truncated`. A real
+  run returns counts only.
 - **Manual assignment.** `pf txn set-category --txn ID [--txn ID ...] --category PATH`
   (source `manual`) or `--clear` (back to uncategorized, so the rules may assign it again);
   up to 500 ids, all or nothing. Clearing an uncategorized transaction and setting the manual
