@@ -566,3 +566,66 @@ def test_avail_cash_on_a_bank_file_is_refused(pf, tmp_path):
     path.write_bytes(build_ofx([txn("F1")]).encode("cp1252"))
     rc, out, err = pf("import", path, "--account", "Checking", "--avail-cash", "add")
     assert rc != 0 and "--avail-cash applies only to investment statements" in err
+
+
+# --- symbols and the replacement character (#62) -------------------------------------------
+
+def test_symbols_import_and_list_with_the_real_characters(pf, tmp_path):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    for name, account in (("bank_v1_symbols_cp1252.ofx", "Checking"),
+                          ("invest_v2_symbols_cp1252.qfx", "Brokerage")):
+        shutil.copyfile(FIXTURES / name, tmp_path / name)
+        rc, out, err = pf("import", tmp_path / name, "--account", account)
+        assert rc == 0, err
+    rc, out, _ = pf("txn", "list", "--limit", "100")
+    assert "Synthetic\u00ae Widgets\u2122 Shop" in out
+    assert "Synthetic\u00ae Index Fund\u2122 (SYNIX)" in out
+    rows = json.loads(pf("txn", "list", "--limit", "100", "--json")[1])
+    payees = {r["payee"] for r in rows}
+    assert {"Synthetic\u00ae Widgets\u2122 Shop", "Synthetic\u00ae Index Fund\u2122 (SYNIX)"} \
+        <= payees
+    assert "\ufffd" not in out
+
+
+def test_replacement_character_never_reaches_txn_list(pf, tmp_path):
+    from conftest import FAKE_CUSIP, build_inv_ofx, inv_entry
+
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    bank = tmp_path / "lossy.ofx"
+    bank.write_bytes(build_ofx([txn("L1", name="Lossy\ufffd\ufffdShop",
+                                    memo="note&#xFFFD;here")]).encode("utf-8"))
+    inv = tmp_path / "lossy_inv.ofx"
+    inv.write_bytes(build_inv_ofx(
+        [inv_entry("BUYMF", "L2", units="1", price="100.00", memo="Buy\ufffd")],
+        seclist=((FAKE_CUSIP, "Lossy\ufffdFund", "LSY"),)).encode("utf-8"))
+    assert pf("import", bank, "--account", "Checking")[0] == 0
+    assert pf("import", inv, "--account", "Brokerage")[0] == 0
+    rc, out, _ = pf("txn", "list")
+    assert rc == 0 and "\ufffd" not in out
+    assert "Lossy Shop - note here" in out and "Lossy Fund (LSY)" in out
+    rc, out, _ = pf("txn", "list", "--json")
+    rows = json.loads(out)
+    assert len(rows) == 2 and "\ufffd" not in out and "\ufffd" not in out.lower()
+    for r in rows:
+        assert "\ufffd" not in (r["payee"] or "") + (r["description"] or "")
+
+
+def test_undecodable_file_is_refused_with_nothing_imported(pf, tmp_path):
+    path = tmp_path / "bad.ofx"
+    path.write_bytes(build_ofx([txn("U1", name="Bad byte")]).encode("cp1252").replace(
+        b"<NAME>Bad byte", b"<NAME>Bad\x81byte"))
+    rc, out, err = pf("import", path, "--account", "Checking")
+    assert rc != 0 and "cannot decode the file" in err
+    assert json.loads(pf("txn", "list", "--json")[1]) == []
+
+
+def test_reimport_leaves_existing_descriptions_as_they_are(pf, tmp_path):
+    old = tmp_path / "old.ofx"
+    old.write_bytes(build_ofx([txn("R1", name="Old name")]).encode("cp1252"))
+    assert pf("import", old, "--account", "Checking")[0] == 0
+    new = tmp_path / "new.ofx"  # same FITID, date and amount, another name: a duplicate
+    new.write_bytes(build_ofx([txn("R1", name="New name")], balance="99.00").encode("cp1252"))
+    rc, out, _ = pf("import", new, "--account", "Checking")
+    assert rc == 0 and "new 0, duplicate 1, conflict 0" in out
+    rows = json.loads(pf("txn", "list", "--json")[1])
+    assert [r["payee"] for r in rows] == ["Old name"]

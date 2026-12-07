@@ -19,7 +19,8 @@ Statement files are untrusted input, so the parser is deliberately small and str
 * **Decoding.** Bytes that are valid UTF-8 and contain any non-ASCII byte are UTF-8, whatever
   the header says (a multi-byte UTF-8 sequence is not plausible cp1252 text, and institutions
   often mislabel). Otherwise the header's charset (1.x ``CHARSET``/``ENCODING``, 2.x XML
-  ``encoding``) is tried when it names a known encoding, then UTF-8, then cp1252, all strict.
+  ``encoding``) is tried when it names a known encoding, then UTF-8, then cp1252, all strict:
+  bytes none of them can decode refuse the file (no replacement decoding).
 * **Scope.** Bank (``BANKMSGSRSV1``/``STMTRS``), credit-card (``CREDITCARDMSGSRSV1``/
   ``CCSTMTRS``) and, at cash level, investment (``INVSTMTMSGSRSV1``/``INVSTMTRS``) statements.
   Each ``INVTRANLIST`` entry is one :class:`Transaction` with its cash ``TOTAL`` and its kind
@@ -34,7 +35,11 @@ Statement files are untrusted input, so the parser is deliberately small and str
   investment statement's ``INVBANKTRAN``) and an ``INVTRAN`` outside an ``INVTRANLIST`` entry:
   the parser never guesses which to use.
 * **Safe text.** Control, format (bidi, zero-width), surrogate, private-use and unassigned
-  characters in text become spaces (:func:`sanitize_text`); other scripts are kept.
+  characters in text become spaces (:func:`sanitize_text`); other scripts are kept. U+FFFD
+  (the replacement character, which a lossy export can carry as bytes or as ``&#xFFFD;``) in
+  a name, memo, security name, ticker or income type becomes a space too, a run of them one
+  space, since the original character cannot be recovered (:func:`_text`); identifiers
+  (``FITID``, ``UNIQUEID``, ...) are kept as written, so a dedup key never changes.
 * **No account numbers in messages.** Errors and reprs never contain ``ACCTID``/``BANKID``
   (or ``BROKERID``);
   :func:`mask_account` shows at most the last four characters.
@@ -87,6 +92,8 @@ _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 # most one '.' or ',' separator), kept as text and never converted.
 _DECIMAL_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)")
 _MAX_DECIMAL_TEXT = 40
+# A run of U+FFFD (the replacement character a lossy export leaves where a character was lost).
+_REPLACEMENT_RE = re.compile("\ufffd+")
 
 # Investment-statement entries (INVTRANLIST children) with a cash total: element name ->
 # (action, internal, total_parent). total_parent is the sub-aggregate holding INVTRAN, SECID,
@@ -407,6 +414,16 @@ def _clean(value: str | None) -> str | None:
     return cleaned or None
 
 
+def _text(value: str | None) -> str | None:
+    """Display text (a name, memo, security name, ticker or income type): :func:`_clean`, and
+    each run of U+FFFD becomes one space, since the lost character cannot be recovered; None
+    when nothing else is left. Identifiers keep :func:`_clean`, so a dedup key never changes."""
+    cleaned = _clean(value)
+    if cleaned is None:
+        return None
+    return _REPLACEMENT_RE.sub(" ", cleaned).strip() or None
+
+
 def parse_date(value: str | None, what: str) -> str:
     """The calendar date (``YYYY-MM-DD``) of an OFX datetime as written; no TZ conversion."""
     raw = (value or "").strip()
@@ -445,9 +462,9 @@ def _transaction(node: _Node, ordinal: int, where: str, curdef: str) -> Transact
         raise OfxError(f"{here}: FITID is longer than {MAX_FITID_LENGTH} characters")
     posted_on = parse_date(required("DTPOSTED"), f"{here}: DTPOSTED")
     amount_text = required("TRNAMT")
-    name = _clean(node.leaf("NAME", here))
+    name = _text(node.leaf("NAME", here))
     payee = node.child("PAYEE", here)
-    payee_name = _clean(payee.leaf("NAME", here)) if payee is not None else None
+    payee_name = _text(payee.leaf("NAME", here)) if payee is not None else None
     return Transaction(
         ordinal=ordinal,
         trntype=_clean(node.leaf("TRNTYPE", here)),
@@ -455,7 +472,7 @@ def _transaction(node: _Node, ordinal: int, where: str, curdef: str) -> Transact
         amount_text=amount_text,
         fitid=fitid,
         name=name if name is not None else payee_name,
-        memo=_clean(node.leaf("MEMO", here)),
+        memo=_text(node.leaf("MEMO", here)),
     )
 
 
@@ -520,10 +537,10 @@ def _security_key(secid: _Node, where: str) -> tuple[str, str] | None:
     return ((_clean(secid.leaf("UNIQUEIDTYPE", where)) or "").upper(), uid)
 
 
-def _securities(ofx_node: _Node) -> dict[tuple[str, str], str]:
+def _securities(ofx_node: _Node) -> dict[tuple[str, str], str | None]:
     """Each ``SECLIST`` security's display name (``SECNAME`` plus `` (TICKER)``), keyed by
     :func:`_security_key`; read only to name securities in transactions (no security table)."""
-    found: dict[tuple[str, str], str] = {}
+    found: dict[tuple[str, str], str | None] = {}
     for msgs in ofx_node.descendants("SECLISTMSGSRSV1"):
         for seclist in msgs.descendants("SECLIST"):
             for info in seclist.descendants("SECINFO"):
@@ -532,9 +549,10 @@ def _securities(ofx_node: _Node) -> dict[tuple[str, str], str]:
                 key = _security_key(secid, where) if secid is not None else None
                 if key is None:
                     continue
-                name = _clean(info.leaf("SECNAME", where))
-                ticker = _clean(info.leaf("TICKER", where))
-                label = f"{name} ({ticker})" if name and ticker else (name or ticker or key[1])
+                name = _text(info.leaf("SECNAME", where))
+                ticker = _text(info.leaf("TICKER", where))
+                label = f"{name} ({ticker})" if name and ticker else (name or ticker or
+                                                                      _text(key[1]))
                 if key in found:
                     raise OfxError(f"SECLIST lists one security more than once ({key[0]} "
                                    f"{key[1][:40]!r})")
@@ -636,7 +654,7 @@ def _text_sign(text: str) -> int:
 
 
 def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
-                      securities: dict[tuple[str, str], str]) -> Transaction:
+                      securities: dict[tuple[str, str], str | None]) -> Transaction:
     """One ``INVTRANLIST`` entry; an entry with no cash total, or of an unknown kind, is an
     error (the whole file is refused, nothing guessed)."""
     here = f"{where}, transaction {ordinal}"
@@ -695,7 +713,7 @@ def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
     if secid is not None:
         key = _security_key(secid, here)
         if key is not None:
-            payee = securities.get(key, key[1])
+            payee = securities[key] if key in securities else _text(key[1])
     return Transaction(
         ordinal=ordinal,
         trntype=None,
@@ -703,18 +721,18 @@ def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
         amount_text=total,
         fitid=fitid,
         name=payee,
-        memo=_clean(invtran.leaf("MEMO", here)),
+        memo=_text(invtran.leaf("MEMO", here)),
         action=action,
         internal=internal,
         units_text=units,
         unit_price_text=unit_price,
         ofx_type=kind,
-        income_type=_clean(base.leaf("INCOMETYPE", here)),
+        income_type=_text(base.leaf("INCOMETYPE", here)),
     )
 
 
 def _investment_statement(node: _Node, number: int,
-                          securities: dict[tuple[str, str], str],
+                          securities: dict[tuple[str, str], str | None],
                           money_market: frozenset[tuple[str, str]] = frozenset()) -> Statement:
     where = f"statement {number}"
     curdef = _curdef(node, where)
