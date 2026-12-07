@@ -28,10 +28,11 @@ def test_tool_names():
         "tag_list", "report_net_worth", "balance_lookup"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed")
+                                      "txn_set_tags", "balance_record_filed",
+                                      "txn_set_note")
     assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {
         "import_file", "import_extraction", "categorize", "txn_set_category",
-        "import_batch_record_filed", "txn_set_tags", "balance_record_filed"}
+        "import_batch_record_filed", "txn_set_tags", "balance_record_filed", "txn_set_note"}
 
 
 def test_connect_refuses_missing_db(tmp_path, monkeypatch):

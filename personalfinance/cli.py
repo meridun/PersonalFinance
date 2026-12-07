@@ -3,7 +3,7 @@
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
-list|set-owner|set-category|set-tags, transfer
+list|set-owner|set-category|set-tags|set-note, transfer
 candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
@@ -632,7 +632,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
         text = " - ".join(x for x in (t["payee"], t["description"]) if x)
         category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
         print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
-              f"{t['account']}  {text}{category}{_tags_text(t)}")
+              f"{t['account']}  {text}{category}{_tags_text(t)}{_note_text(t)}")
     if total is not None and args.offset + len(rows) < total:
         print(f"showing {args.offset + 1}-{args.offset + len(rows)} of {total} "
               "(truncated; use --limit/--offset)")
@@ -654,13 +654,14 @@ def _add_txn_filter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--include-children", action="store_true",
                    help="with --category, also its subcategories")
     p.add_argument("--tag", help="only transactions with this tag (name, any case)")
+    p.add_argument("--has-note", action="store_true", help="only transactions with a note")
 
 
 def _txn_filters(args: argparse.Namespace) -> dict:
     return {"account": args.account, "owner": args.owner, "since": args.since,
             "until": args.until, "uncategorized": args.uncategorized,
             "category": args.category, "include_children": args.include_children,
-            "tag": args.tag}
+            "tag": args.tag, "has_note": args.has_note}
 
 
 def _cmd_txn_count(args: argparse.Namespace) -> int:
@@ -676,6 +677,25 @@ def _cmd_txn_count(args: argparse.Namespace) -> int:
 def _tags_text(t: dict) -> str:
     names = ", ".join(sanitize_text(g["name"]) for g in t.get("tags", []))
     return f"  {{{names}}}" if names else ""
+
+
+def _note_text(t: dict) -> str:
+    return f"  note: {sanitize_text(t['note'])}" if t.get("note") else ""
+
+
+def _cmd_txn_set_note(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        t = ledger.set_txn_note(conn, txn_id=args.txn, note=None if args.clear else args.note)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(t, indent=2))
+    elif args.clear:
+        print(f"txn #{t['txn_id']}: note cleared")
+    else:
+        print(f"txn #{t['txn_id']}: note set: {sanitize_text(t['note'])}")
+    return 0
 
 
 def _cmd_txn_set_owner(args: argparse.Namespace) -> int:
@@ -1678,6 +1698,16 @@ def build_parser() -> argparse.ArgumentParser:
                    "it back on the next categorize)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_set_tags)
+    p = txn_sub.add_parser("set-note",
+                           help="set, replace or clear one transaction's owner-written note; "
+                           "nothing else about it changes")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--note", help="the note: at most 200 characters, no control characters, "
+                      "no run of 9 or more digits (an account or card number)")
+    what.add_argument("--clear", action="store_true", help="remove the note")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_set_note)
 
     p_transfer = sub.add_parser("transfer",
                                 help="link the two legs of a transfer between your accounts")

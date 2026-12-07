@@ -112,10 +112,10 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-  `txn_set_tags`) run the same checks read-only first, then open read-write.
+  `txn_set_tags`, `txn_set_note`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
@@ -544,6 +544,15 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   lists, is refused. `pf txn list --tag NAME` (MCP `txn_list` `tag`) filters, combined with
   every other filter, and each row carries `tags` (`name`, `source`, `rule`). MCP has
   `tag_list` (read) and `txn_set_tags` (write); no tool creates or renames a tag.
+- **Transaction notes.** `txn.note` (migration 014) is optional free text the owner writes on
+  one transaction: `pf txn set-note --txn ID --note TEXT` sets or replaces it, `--clear`
+  removes it (MCP `txn_set_note`, only for text the owner approved). Only the note changes,
+  never the category, tags, owner or amount. Rules, imports and `pf categorize` never write
+  it, so it survives a re-import and every categorize run. A note is trimmed, at most 200
+  characters, free of control and format characters, and holds no run of 9 or more digits
+  (any script), so an account or card number cannot be stored; refusals never echo the text.
+  Each `txn list` row carries `note`, and `pf txn list|count --has-note` (MCP `has_note`)
+  keeps only rows with one. Reports do not show notes.
 
 ## Conventions (enforced in the schema where SQLite can)
 

@@ -324,7 +324,8 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["paths"].inputSchema.get("properties", {}) == {}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed")
+                                      "txn_set_tags", "balance_record_filed",
+                                      "txn_set_note")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile

@@ -134,7 +134,8 @@ def test_migration_gives_every_account_one_initial_period(v002, tmp_path):
                                 "006_account_rebind.sql", "007_tag.sql",
                                 "008_balance.sql", "009_investment.sql",
                                 "010_account_group.sql", "011_balance_document.sql",
-                                "012_import_batch_account.sql", "013_transfer_dismissal.sql"]
+                                "012_import_batch_account.sql", "013_transfer_dismissal.sql",
+                                "014_txn_note.sql"]
     assert _owners_by_txn(conn) == {1: "Primary", 2: "Alex"}
     assert [h["owner"] for h in accounts.owner_history(conn, account="Alex savings")] == ["Alex"]
 

@@ -1,15 +1,24 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
-per-transaction owner override, manual transaction categories and transaction tags."""
+per-transaction owner override, manual transaction categories, transaction tags and
+owner-written transaction notes."""
 
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from . import accounts, categories, db, tags
+from .extraction import ACCOUNT_DIGITS
 
 MAX_LIMIT = 1000
 MAX_SET_CATEGORY = 500  # transaction ids per set-category call
 MAX_SQLITE_INT = 2**63 - 1  # the largest value SQLite can bind as an INTEGER
+# A transaction note's length bound (as for a balance document note; not imported from
+# balances, which imports this module).
+TXN_NOTE_MAX_CHARS = 200
+# A run of ACCOUNT_DIGITS or more decimal digits (any script, so full-width digits count too)
+# looks like an account or card number and is never stored in a note.
+_NOTE_DIGIT_RUN = re.compile(rf"\d{{{ACCOUNT_DIGITS},}}")
 
 
 def _bounded_int(value: int, what: str, low: int, high: int | None = None) -> int:
@@ -34,6 +43,7 @@ def list_transactions(
     category: str | None = None,
     include_children: bool = False,
     tag: str | None = None,
+    has_note: bool = False,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -48,14 +58,16 @@ def list_transactions(
     ``uncategorized`` keeps only rows without a category; ``category`` (an existing path) keeps
     only rows in exactly that category, or with ``include_children`` also in its descendants.
     ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
-    every other filter. Each row also has ``tags``: ``[{"name", "source", "rule"}]`` by name.
+    every other filter. ``has_note`` keeps only rows with a note. Each row also has ``note``
+    (the owner-written note, or None) and ``tags``: ``[{"name", "source", "rule"}]`` by name.
     """
     db.require_migrated(conn)
     limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
     offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
     where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
                                uncategorized=uncategorized, category=category,
-                               include_children=include_children, tag=tag)
+                               include_children=include_children, tag=tag,
+                               has_note=has_note)
     sql = _TXN_SELECT + where + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
     rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
     return _attach_tags(conn, rows)
@@ -72,6 +84,7 @@ def count_transactions(
     category: str | None = None,
     include_children: bool = False,
     tag: str | None = None,
+    has_note: bool = False,
 ) -> int:
     """The number of transactions matching the :func:`list_transactions` filters: always the
     number of rows it returns with the same filters and no limit. Invalid filters are refused
@@ -79,7 +92,8 @@ def count_transactions(
     db.require_migrated(conn)
     where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
                                uncategorized=uncategorized, category=category,
-                               include_children=include_children, tag=tag)
+                               include_children=include_children, tag=tag,
+                               has_note=has_note)
     return conn.execute("SELECT COUNT(*) " + _TXN_FROM + where, params).fetchone()[0]
 
 
@@ -94,6 +108,7 @@ def _txn_where(
     category: str | None,
     include_children: bool,
     tag: str | None,
+    has_note: bool,
 ) -> tuple[str, list]:
     """Validate the transaction filters and build ``(" WHERE ..." or "", params)`` over
     :data:`_TXN_FROM`; shared by the list and the count so they never disagree."""
@@ -130,6 +145,8 @@ def _txn_where(
     if tag is not None:
         where.append(_HAS_TAG)
         params.append(tags.tag_id(conn, tag))
+    if has_note:
+        where.append("t.note IS NOT NULL")
     return (" WHERE " + " AND ".join(where) if where else ""), params
 
 
@@ -155,7 +172,7 @@ _TXN_FROM = (
 _TXN_SELECT = (
     "SELECT t.txn_id, a.name AS account, o.name AS owner, tw.owner_overridden, t.posted_on, "
     "t.amount_minor, t.currency, t.payee, t.description, c.path AS category, "
-    "t.category_source, t.category_rule, t.import_batch_id "
+    "t.category_source, t.category_rule, t.import_batch_id, t.note "
 ) + _TXN_FROM
 
 
@@ -224,6 +241,45 @@ def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -
         raise ValueError(f"transaction #{txn_id} is already overridden to that owner")
     with conn:
         conn.execute("UPDATE txn SET owner_override_id = ? WHERE txn_id = ?", (oid, txn_id))
+    return _row(conn, txn_id)
+
+
+def _clean_note(note: object) -> str:
+    """A transaction note, trimmed; ``ValueError`` otherwise. Messages never echo the text."""
+    if not isinstance(note, str):
+        raise ValueError("txn note must be a string")
+    if not note.strip():
+        raise ValueError("txn note must not be blank (use clear to remove a note)")
+    cleaned = accounts.clean_name(note, "txn note")
+    if len(cleaned) > TXN_NOTE_MAX_CHARS:
+        raise ValueError(f"txn note is longer than {TXN_NOTE_MAX_CHARS} characters")
+    if _NOTE_DIGIT_RUN.search(cleaned):
+        raise ValueError(f"txn note holds a run of {ACCOUNT_DIGITS} or more digits, which looks "
+                         "like an account or card number")
+    return cleaned
+
+
+def set_txn_note(conn: sqlite3.Connection, *, txn_id: int, note: str | None) -> dict:
+    """Set or replace (``note`` a string) or clear (None) the owner-written note of
+    transaction ``txn_id``; returns the transaction row as :func:`list_transactions` does.
+
+    Only the note changes: category, tags, owner and amount never do. A note is trimmed, at
+    most :data:`TXN_NOTE_MAX_CHARS` characters, free of control and format characters, and
+    holds no run of 9 or more digits. Clearing a transaction that has no note, and setting the
+    note it already has, are refused as no-ops.
+    """
+    db.require_migrated(conn)
+    txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    cleaned = _clean_note(note) if note is not None else None
+    row = conn.execute("SELECT note FROM txn WHERE txn_id = ?", (txn_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+    if cleaned is None and row["note"] is None:
+        raise ValueError(f"transaction #{txn_id} has no note to clear")
+    if cleaned is not None and row["note"] == cleaned:
+        raise ValueError(f"transaction #{txn_id} already has that note")
+    with conn:
+        conn.execute("UPDATE txn SET note = ? WHERE txn_id = ?", (cleaned, txn_id))
     return _row(conn, txn_id)
 
 

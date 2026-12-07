@@ -59,7 +59,7 @@ def _pairs(result):
 # --- migration ------------------------------------------------------------------------------
 
 def test_migrate_applies_005(conn):
-    assert db.applied_versions(conn)[-1] == "013_transfer_dismissal.sql"
+    assert "013_transfer_dismissal.sql" in db.applied_versions(conn)
     names = {(r["type"], r["name"]) for r in conn.execute(
         "SELECT type, name FROM sqlite_master")}
     assert {("table", "transfer_link"), ("trigger", "transfer_link_insert_guard"),
@@ -87,8 +87,10 @@ def test_migration_from_a_populated_004_database(tmp_path, db_path):
                                     "007_tag.sql", "008_balance.sql",
                                     "009_investment.sql", "010_account_group.sql",
                                     "011_balance_document.sql", "012_import_batch_account.sql",
-                                    "013_transfer_dismissal.sql"]
-        assert _txn_state(conn) == before
+                                    "013_transfer_dismissal.sql", "014_txn_note.sql"]
+        after = _txn_state(conn)  # 014 adds a trailing, NULL note column
+        assert [r[-1] for r in after] == [None] * len(before)
+        assert [r[:-1] for r in after] == before
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert _pairs(transfers.find_candidates(conn)) == [(1, 2)]
@@ -525,7 +527,7 @@ def _all_rows(conn):
 
 
 def test_migrate_applies_013(conn):
-    assert db.applied_versions(conn)[-1] == DISMISSAL
+    assert DISMISSAL in db.applied_versions(conn)
     names = {(r["type"], r["name"]) for r in conn.execute(
         "SELECT type, name FROM sqlite_master")}
     assert {("table", "transfer_dismissal"),
@@ -564,6 +566,7 @@ def test_migration_013_on_a_populated_012_database(tmp_path, db_path):
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert _dismissed(conn) == []
+        db.migrate(conn)  # the remaining migrations: find_candidates needs all of them
         assert _pairs(transfers.find_candidates(conn)) == [(o, i)]
     finally:
         conn.close()
