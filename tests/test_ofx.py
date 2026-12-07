@@ -406,6 +406,94 @@ def test_genuine_cp1252_still_decodes_as_cp1252():
     assert only(ofx.parse(raw)).transactions[0].name == "Caf\u00e9 Imaginaire"
 
 
+# --- symbols and the replacement character (#62) ---------------------------------------------
+
+SYMBOL_NAME = "Synthetic\u00ae Widgets\u2122 Shop"
+SYMBOL_SECURITY = "Synthetic\u00ae Index Fund\u2122 (SYNIX)"
+
+
+@pytest.mark.parametrize("name,cp1252", [
+    ("bank_v1_symbols_cp1252.ofx", True),
+    ("bank_v2_symbols_utf8.ofx", False),
+])
+def test_bank_name_symbols_decode_to_the_real_characters(name, cp1252):
+    raw = fixture(name)
+    if cp1252:  # the fixture really is single-byte cp1252, not UTF-8 saved by an editor
+        assert b"\xae" in raw and b"\x99" in raw
+        with pytest.raises(UnicodeDecodeError):
+            raw.decode("utf-8")
+    else:
+        assert "\u00ae".encode() in raw and "\u2122".encode() in raw
+    t = only(ofx.parse(raw)).transactions[0]
+    assert t.name == SYMBOL_NAME and "\ufffd" not in t.name
+
+
+@pytest.mark.parametrize("name,cp1252", [
+    ("invest_v2_symbols_cp1252.qfx", True),
+    ("invest_v2_symbols_utf8.qfx", False),
+])
+def test_security_name_symbols_decode_to_the_real_characters(name, cp1252):
+    raw = fixture(name)
+    if cp1252:
+        assert b"\xae" in raw and b"\x99" in raw
+        with pytest.raises(UnicodeDecodeError):
+            raw.decode("utf-8")
+    else:
+        assert "\u00ae".encode() in raw and "\u2122".encode() in raw
+    st = only(ofx.parse(raw))
+    buy = next(t for t in st.transactions if t.ofx_type == "BUYMF")
+    assert buy.name == SYMBOL_SECURITY
+    assert all("\ufffd" not in (t.name or "") for t in st.transactions)
+
+
+@pytest.mark.parametrize("fffd,encoding", [("\ufffd", "utf-8"), ("&#xFFFD;", "cp1252"),
+                                           ("&#65533;", "cp1252")])
+def test_replacement_character_in_bank_text_becomes_a_space(fffd, encoding):
+    text = build_ofx([
+        txn("A", name=f"Shop{fffd}{fffd}{fffd}Name", memo=f"memo{fffd}x"),
+        txn("B", name=f"{fffd}", memo=f"{fffd} {fffd}"),
+    ])
+    a, b = only(parse_text(text, encoding)).transactions
+    assert a.name == "Shop Name" and a.memo == "memo x"
+    assert b.name is None and b.memo is None  # nothing left but the lost character
+
+
+def test_replacement_character_in_payee_name_becomes_a_space():
+    text = build_ofx([txn("A", name=None)]).replace(
+        "</STMTTRN>", "<PAYEE>\n<NAME>Payee&#xFFFD;Name\n</PAYEE>\n</STMTTRN>", 1)
+    assert only(parse_text(text)).transactions[0].name == "Payee Name"
+
+
+@pytest.mark.parametrize("fffd,encoding", [("\ufffd", "utf-8"), ("&#xFFFD;", "cp1252")])
+def test_replacement_character_in_investment_text_becomes_a_space(fffd, encoding):
+    text = build_inv_ofx(
+        [inv_entry("BUYMF", "I1", units="1", price="100.00", memo=f"Buy{fffd}{fffd}now"),
+         inv_entry("INCOME", "I2", total="5.00", secid=FAKE_CUSIP2, incometype=f"DIV{fffd}"),
+         inv_entry("INCOME", "I3", total="1.00", secid=f"ZZ{fffd}9", incometype="DIV")],
+        seclist=((FAKE_CUSIP, f"Index{fffd}Fund", f"SYN{fffd}X"),
+                 (FAKE_CUSIP2, f"{fffd}", None)))
+    buy, income, unknown = only(parse_text(text, encoding)).transactions
+    assert buy.name == "Index Fund (SYN X)" and buy.memo == "Buy now"
+    assert income.name == FAKE_CUSIP2  # a name of only U+FFFD falls back to the identifier
+    assert income.income_type == "DIV"
+    assert unknown.name == "ZZ 9"  # security not in the SECLIST: the label is cleaned too
+    for t in (buy, income, unknown):
+        assert "\ufffd" not in (t.name or "") + (t.memo or "") + (t.income_type or "")
+
+
+def test_replacement_character_in_identifiers_is_kept():
+    text = build_ofx([txn("F&#xFFFD;1", name="Shop")])
+    assert only(parse_text(text)).transactions[0].fitid == "F\ufffd1"
+
+
+def test_bytes_invalid_for_utf8_and_cp1252_are_refused():
+    raw = build_ofx([txn("A", name="Bad byte")]).encode("cp1252").replace(
+        b"<NAME>Bad byte", b"<NAME>Bad\x81byte")
+    assert b"\x81" in raw
+    with pytest.raises(ofx.OfxError, match="cannot decode the file"):
+        ofx.parse(raw)
+
+
 # --- unsafe Unicode -------------------------------------------------------------------------
 
 def test_bidi_and_zero_width_characters_neutralised_other_scripts_kept():

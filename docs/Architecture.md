@@ -646,13 +646,19 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    the five basic entities and numeric references are unescaped; `<!DOCTYPE>` is refused). The
    bytes are UTF-8 when they are valid UTF-8 containing any non-ASCII byte, whatever the header
    says (institutions mislabel; a multi-byte UTF-8 sequence is not plausible cp1252 text);
-   otherwise the header charset is tried, then UTF-8, then cp1252. Input is bounded (size,
+   otherwise the header charset is tried, then UTF-8, then cp1252, every decode strict: bytes
+   that none of them can decode refuse the file with nothing imported (no replacement
+   decoding, no silent fallback). Input is bounded (size,
    50,000 transactions, 1,000,000 elements, nesting depth), and truncated or unbalanced markup
    is refused. An element read singly (`TRNAMT`, `FITID`, `CURDEF`, `ACCTID`, the account
    block, `BANKTRANLIST`, `LEDGERBAL`, ...) that occurs twice in its parent, or a `STMTTRN`
    outside a statement's `BANKTRANLIST`, is refused rather than guessed at. Control, format
    (bidi overrides, zero-width), surrogate, private-use and unassigned characters in text
    become spaces, so a payee cannot disguise what a terminal shows; other scripts are kept.
+   U+FFFD (the replacement character, which a lossy export can carry as bytes or as
+   `&#xFFFD;`) in display text (a name, memo, security name, ticker or income type) also
+   becomes a space, a run of them one space, since the original character cannot be recovered;
+   identifiers (`FITID`, `UNIQUEID`, ...) are kept as written, so dedup keys never change.
    Bank (`STMTRS`), credit-card (`CCSTMTRS`) and investment (`INVSTMTRS`, see below)
    statements are read. Missing `FITID`, `DTPOSTED`, `TRNAMT`, `ACCTID` or `CURDEF` is an
    error naming the field and the transaction's position.
@@ -689,7 +695,10 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    absent key is inserted (`new`); a present key with the same date and amount is a
    `duplicate` and skipped; a present key with a different date or amount is a `conflict`:
    skipped, never overwritten, and reported with the existing row's id and both versions for
-   the owner to decide. **Possible duplicates across platforms:** the old and new platform's
+   the owner to decide. A re-import never rewrites an existing row's payee or description:
+   a row whose text differs only in the file (a changed name, or one imported with a U+FFFD
+   before the replacement character was cleaned) stays as it was stored, and changing stored
+   text is not an import's job. **Possible duplicates across platforms:** the old and new platform's
    exports of the same period can carry different FITIDs, so they cannot be deduplicated by id.
    When the import adds a fingerprint (a rebind) or the account has more than one fingerprint,
    each row inserted as `new` is compared with the account's rows from other batches on
