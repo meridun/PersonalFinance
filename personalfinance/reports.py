@@ -1,4 +1,5 @@
-"""Read-only reports over the ledger: spending by category, cash flow and the per-owner ledger.
+"""Read-only reports over the ledger: spending by category, cash flow, the per-owner ledger and
+net worth.
 
 Shared by the CLI (``pf report``) and the MCP wrapper. Every report only reads: no writes, no
 transactions. Money is summed in SQL integer arithmetic (minor units) and always grouped by
@@ -49,6 +50,12 @@ transactions posted before that date (all of them, whatever their override), per
 moved from the previous owner to the new one (a negative balance runs the other way; zero
 gives no row). It is derived here, never stored. No opening balance is stored, so it omits one
 the history does not show. Spending and cash flow are flows and have no carried rows.
+
+**Net worth** reads balance snapshots (``balance_snapshot``), never transactions: per account,
+its latest balance on or before each date (same date: statement, then manual, then backfill),
+subtotalled by account group (:func:`accounts.effective_group`) and totalled per currency in
+Python ints. The owner filter and the household split use each account's owner on that date;
+an account closed on or before a date is out of scope on it (:func:`net_worth`).
 """
 
 from __future__ import annotations
@@ -56,8 +63,10 @@ from __future__ import annotations
 import calendar
 import re
 import sqlite3
+from bisect import bisect_right
+from datetime import date
 
-from . import accounts, db, tags
+from . import accounts, balances, db, tags
 
 UNCATEGORIZED = "(uncategorized)"
 UNTAGGED = "(untagged)"
@@ -279,6 +288,169 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     return {
         "report": "cashflow", "by": by, "period": period, "owner": _owner_name(conn, oid),
         "tag": tag_name, "currencies": currencies, "notes": notes,
+    }
+
+
+_NET_WORTH_NOTES = [
+    "balances keep their ledger sign: a debt (a card balance owed, a loan) is negative and "
+    "is summed as a signed value",
+    "totals are per currency; currencies are never added together or converted",
+    "on one date the statement balance wins over a hand-entered (manual) one, which wins over "
+    "a backfilled one",
+    "each balance is the account's latest on or before the date and carries its own date and "
+    "age, so a stale balance shows how old it is",
+    "an account closed on or before a date is left out on that date",
+    "accounts of owners outside the household are shown separately and are not in the total",
+]
+
+
+def _period_ends(start: str, end: str, every: str) -> list[str]:
+    """Each month end (or quarter end: 03-31, 06-30, 09-30, 12-31) d with start <= d < end."""
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    year, month = first.year, first.month
+    ends = []
+    while True:
+        d = date(year, month, calendar.monthrange(year, month)[1])
+        if d >= last:
+            return ends
+        if d >= first and (every == "month" or month % 3 == 0):
+            ends.append(d.isoformat())
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str | None = None,
+              from_date: str | None = None, owner: str | None = None,
+              household: list[str] | None = None) -> dict:
+    """What the accounts were worth on ``as_of`` (default today), with a series of earlier
+    points. Read-only; balances come only from ``balance_snapshot`` (never from transactions)
+    and are summed as Python ints per currency.
+
+    Per account in scope on a date P (not closed on or before P; with ``owner``, the owner on
+    P is that owner): its latest snapshot on or before P (same date: statement, manual,
+    backfill), with that snapshot's date, source and age in days. ``household`` (owner names;
+    None means every owner) splits the accounts by their owner on P: the household's are in
+    the group subtotals and the total, the others' only in ``outside_household``.
+
+    Returns ``{"report": "net_worth", "as_of", "every", "from", "owner", "household" (sorted
+    names or None), "accounts": [{"account_id", "account", "type", "currency", "group",
+    "valuation_only", "owner", "household", "balance_minor", "snapshot_as_of", "source",
+    "age_days"}] (at ``as_of``, by currency, group and name; the last four None when there
+    is no balance), "currencies": [{"currency", "groups": [{"group", "subtotal_minor",
+    "account_count"}], "total_minor", "outside_household": [{"owner", "subtotal_minor"}],
+    "outside_household_minor"}] (each currency with at least one balance), "series":
+    [{"as_of", "currencies"}], "notes"}``. With ``every`` (``month`` | ``quarter``) the series
+    is each month or quarter end from ``from_date`` (else the first in-scope snapshot date)
+    up to, but not including, ``as_of``, then ``as_of``; without it, each date from
+    ``from_date`` to ``as_of`` on which an in-scope account has a snapshot.
+    """
+    db.require_migrated(conn)
+    as_of = accounts.clean_date(as_of, "--as-of date") or date.today().isoformat()
+    if every is not None and every not in ("month", "quarter"):
+        raise ValueError(f"every must be month or quarter, got {every!r}")
+    from_date = accounts.clean_date(from_date, "--from date")
+    if from_date is not None and from_date > as_of:
+        raise ValueError(f"--from date {from_date} is after --as-of {as_of}")
+    oid = accounts.owner_id(conn, owner) if owner is not None else None
+    household_ids = None
+    if household is not None:
+        if not isinstance(household, list | tuple) or not household or \
+                not all(isinstance(name, str) for name in household):
+            raise ValueError("household must be a non-empty list of owner names")
+        household_ids = {accounts.owner_id(conn, name) for name in household}
+
+    owner_names = {r["owner_id"]: r["name"] for r in conn.execute(
+        "SELECT owner_id, name FROM owner")}
+    accts = [dict(r) for r in conn.execute(
+        "SELECT account_id, name, type, currency, closed_on, account_group, valuation_only "
+        "FROM account ORDER BY account_id")]
+    periods: dict[int, tuple[list[str], list[int]]] = {}
+    for r in conn.execute("SELECT account_id, effective_from, owner_id "
+                          "FROM account_owner_period ORDER BY account_id, effective_from"):
+        starts, owners = periods.setdefault(r["account_id"], ([], []))
+        starts.append(r["effective_from"])
+        owners.append(r["owner_id"])
+    rank = {source: n for n, source in enumerate(balances.PRECEDENCE)}
+    best: dict[int, dict[str, tuple[int, int, str]]] = {}
+    for r in conn.execute("SELECT account_id, as_of, balance_minor, source "
+                          "FROM balance_snapshot"):
+        candidate = (rank.get(r["source"], len(rank)), r["balance_minor"], r["source"])
+        kept = best.setdefault(r["account_id"], {})
+        if r["as_of"] not in kept or candidate[0] < kept[r["as_of"]][0]:
+            kept[r["as_of"]] = candidate
+    snapshot_dates = {aid: sorted(by_date) for aid, by_date in best.items()}
+
+    def owner_on(aid: int, on: str) -> int | None:
+        starts, owners = periods.get(aid, ([], []))
+        i = bisect_right(starts, on)
+        return owners[i - 1] if i else None
+
+    def in_scope(acct: dict, on: str) -> bool:
+        if acct["closed_on"] is not None and acct["closed_on"] <= on:
+            return False
+        return oid is None or owner_on(acct["account_id"], on) == oid
+
+    def point(on: str) -> tuple[list[dict], list[dict]]:
+        rows, sums = [], {}
+        for acct in accts:
+            if not in_scope(acct, on):
+                continue
+            aid, who = acct["account_id"], owner_on(acct["account_id"], on)
+            dates = snapshot_dates.get(aid, [])
+            i = bisect_right(dates, on)
+            snapshot = dates[i - 1] if i else None
+            valuation_only = bool(acct["valuation_only"])
+            row = {"account_id": aid, "account": acct["name"], "type": acct["type"],
+                   "currency": acct["currency"],
+                   "group": accounts.effective_group(acct["type"], acct["account_group"],
+                                                     valuation_only),
+                   "valuation_only": valuation_only, "owner": owner_names.get(who),
+                   "household": household_ids is None or who in household_ids,
+                   "balance_minor": None, "snapshot_as_of": None, "source": None,
+                   "age_days": None}
+            rows.append(row)
+            if snapshot is None:
+                continue
+            _, balance, source = best[aid][snapshot]
+            row.update(balance_minor=balance, snapshot_as_of=snapshot, source=source,
+                       age_days=(date.fromisoformat(on) - date.fromisoformat(snapshot)).days)
+            entry = sums.setdefault(acct["currency"], ({}, {}))
+            if row["household"]:
+                subtotal, count = entry[0].get(row["group"], (0, 0))
+                entry[0][row["group"]] = (subtotal + balance, count + 1)
+            else:
+                entry[1][row["owner"]] = entry[1].get(row["owner"], 0) + balance
+        currencies = []
+        for currency in sorted(sums):
+            groups, outside = sums[currency]
+            currencies.append({
+                "currency": currency,
+                "groups": [{"group": g, "subtotal_minor": s, "account_count": n}
+                           for g, (s, n) in sorted(groups.items())],
+                "total_minor": sum(s for s, _ in groups.values()),
+                "outside_household": [{"owner": o, "subtotal_minor": s}
+                                      for o, s in sorted(outside.items())],
+                "outside_household_minor": sum(outside.values()),
+            })
+        rows.sort(key=lambda r: (r["currency"], r["group"], r["account"]))
+        return rows, currencies
+
+    in_scope_dates = sorted({d for acct in accts for d in snapshot_dates.get(
+        acct["account_id"], []) if d <= as_of and in_scope(acct, d)})
+    if every is not None:
+        start = from_date or (in_scope_dates[0] if in_scope_dates else None)
+        points = [] if start is None else [*_period_ends(start, as_of, every), as_of]
+    else:
+        points = [d for d in in_scope_dates if from_date is None or d >= from_date]
+    rows, currencies = point(as_of)
+    return {
+        "report": "net_worth", "as_of": as_of, "every": every, "from": from_date,
+        "owner": _owner_name(conn, oid),
+        "household": None if household_ids is None else sorted(
+            owner_names[i] for i in household_ids),
+        "accounts": rows, "currencies": currencies,
+        "series": [{"as_of": p, "currencies": currencies if p == as_of else point(p)[1]}
+                   for p in points],
+        "notes": list(_NET_WORTH_NOTES),
     }
 
 

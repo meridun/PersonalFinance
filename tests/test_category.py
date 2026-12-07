@@ -147,21 +147,30 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
 
         assert db.migrate(conn) == ["004_category_source.sql", "005_transfer_link.sql",
                                     "006_account_rebind.sql", "007_tag.sql",
-                                    "008_balance.sql", "009_investment.sql"]
+                                    "008_balance.sql", "009_investment.sql",
+                                    "010_account_group.sql"]
 
         for t in tables:
             after = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]
             if t == "txn":  # gains two trailing columns: hand-set categories become manual
                 assert [r[-2:] for r in after] == [("manual", None), (None, None)]
                 after = [r[:-2] for r in after]
+            if t == "account":  # 010 adds account_group and valuation_only
+                assert [r[-2:] for r in after] == [(None, 0)]
+                after = [r[:-2] for r in after]
             assert after == before[t], t
         objects_after = _objects(conn)
         added = (", category_source TEXT\n  CHECK (category_source IS NULL OR category_source "
                  "IN ('manual', 'rule')), category_rule TEXT\n  CHECK (category_rule IS NULL "
                  "OR length(trim(category_rule)) > 0)")
+        added_account = (", account_group TEXT\n  CHECK (account_group IS NULL OR "
+                         "length(trim(account_group)) > 0), valuation_only INTEGER NOT NULL "
+                         "DEFAULT 0\n  CHECK (valuation_only IN (0, 1))")
         for key, sql in objects_before.items():
             if key == ("table", "txn"):
                 assert objects_after[key].replace(added, "") == sql
+            elif key == ("table", "account"):
+                assert objects_after[key].replace(added_account, "") == sql
             else:
                 assert objects_after[key] == sql, key
         assert {("view", "category_path"), ("trigger", "txn_category_provenance_insert"),

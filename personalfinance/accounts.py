@@ -14,6 +14,15 @@ ACCOUNT_TYPES = (
     "checking", "savings", "credit_card", "investment", "retirement", "loan", "cash", "other",
 )
 
+# Each type's group in the net-worth report when the account has none of its own.
+DEFAULT_GROUPS: dict[str, str] = {
+    "checking": "liquid", "savings": "liquid", "cash": "liquid",
+    "investment": "investment", "retirement": "retirement",
+    "credit_card": "debt", "loan": "debt", "other": "other",
+}
+# The default group of a valuation-only account (a house, a car), whatever its type.
+VALUATION_GROUP = "property"
+
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 
 
@@ -290,13 +299,22 @@ def add_account(
     currency: str = "USD",
     opened_on: str | None = None,
     closed_on: str | None = None,
+    group: str | None = None,
+    valuation_only: bool = False,
 ) -> dict:
     """Insert one account; raises ``ValueError`` on a rule the schema would reject.
 
-    ``owner`` names an existing owner; None means the default owner.
+    ``owner`` names an existing owner; None means the default owner. ``group`` is the
+    account's net-worth group (None: its default, :func:`effective_group`);
+    ``valuation_only`` (a bool) makes an account that holds no transactions, only manual and
+    backfill balances (010_account_group).
     """
     db.require_migrated(conn)
     name = clean_name(name, "account name")
+    if group is not None:
+        group = clean_group(group)
+    if not isinstance(valuation_only, bool):
+        raise ValueError("valuation_only must be true or false")
     oid = owner_id(conn, owner) if owner is not None else _default_owner_id(conn)
     if institution is not None:
         institution = clean_name(institution, "institution name")
@@ -312,9 +330,10 @@ def add_account(
             institution_id = _institution_id(conn, institution) if institution else None
             cur = conn.execute(
                 "INSERT INTO account (institution_id, owner_id, name, type, currency, "
-                "opened_on, closed_on, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (institution_id, oid, name, type, currency, opened_on, closed_on,
-                 db.utc_now()),
+                "opened_on, closed_on, account_group, valuation_only, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (institution_id, oid, name, type, currency, opened_on, closed_on, group,
+                 1 if valuation_only else 0, db.utc_now()),
             )
     except sqlite3.IntegrityError as exc:
         if "UNIQUE" in str(exc):
@@ -323,9 +342,46 @@ def add_account(
     return get_account(conn, cur.lastrowid)
 
 
+def effective_group(type: str, account_group: str | None, valuation_only: bool) -> str:
+    """The account's group in the net-worth report: its stored group when set, else
+    ``property`` for a valuation-only account, else its type's default (:data:`DEFAULT_GROUPS`)."""
+    if account_group is not None:
+        return account_group
+    if valuation_only:
+        return VALUATION_GROUP
+    return DEFAULT_GROUPS.get(type, "other")
+
+
+def clean_group(value: str) -> str:
+    """A group name trimmed; ``ValueError`` when blank or unsafe (as :func:`clean_name`)."""
+    return clean_name(value, "account group")
+
+
+def set_account_group(conn: sqlite3.Connection, *, account: str, group: str | None) -> dict:
+    """Set the existing ``account``'s group, or clear it with ``group=None`` (its default
+    group applies again). Returns the account."""
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    if group is not None:
+        group = clean_group(group)
+    with conn:
+        conn.execute("UPDATE account SET account_group = ? WHERE account_id = ?", (group, aid))
+    return get_account(conn, aid)
+
+
 def get_account(conn: sqlite3.Connection, account_id: int) -> dict:
     row = conn.execute(_SELECT + " WHERE a.account_id = ?", (account_id,)).fetchone()
-    return dict(row)
+    return _account_row(row)
+
+
+def _account_row(row: sqlite3.Row) -> dict:
+    """An account as a dict: the stored ``account_group`` (None: the default),
+    ``valuation_only`` as a bool, and ``group`` (the effective group)."""
+    account = dict(row)
+    account["valuation_only"] = bool(account["valuation_only"])
+    account["group"] = effective_group(account["type"], account["account_group"],
+                                       account["valuation_only"])
+    return account
 
 
 def list_accounts(conn: sqlite3.Connection, *, owner: str | None = None) -> list[dict]:
@@ -337,12 +393,13 @@ def list_accounts(conn: sqlite3.Connection, *, owner: str | None = None) -> list
     else:
         rows = conn.execute(_SELECT + " WHERE a.owner_id = ? ORDER BY a.name",
                             (owner_id(conn, owner),))
-    return [dict(row) for row in rows.fetchall()]
+    return [_account_row(row) for row in rows.fetchall()]
 
 
 _SELECT = (
     "SELECT a.account_id, a.name, o.name AS owner, a.type, a.currency, "
-    "i.name AS institution, a.opened_on, a.closed_on FROM account a "
+    "i.name AS institution, a.opened_on, a.closed_on, a.account_group, a.valuation_only "
+    "FROM account a "
     "JOIN owner o ON o.owner_id = a.owner_id "
     "LEFT JOIN institution i ON i.institution_id = a.institution_id"
 )

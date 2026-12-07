@@ -25,7 +25,7 @@ def test_tool_names():
         "status", "owner_list", "account_list", "account_owner_history", "category_list",
         "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
         "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
-        "tag_list"}
+        "tag_list", "report_net_worth"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
                                       "txn_set_tags")

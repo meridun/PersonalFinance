@@ -192,7 +192,8 @@ def _read_winner(path: Path) -> bytes:
 def _account(conn: sqlite3.Connection, name: str) -> sqlite3.Row:
     name = accounts.clean_name(name, "account name")
     row = conn.execute(
-        "SELECT account_id, name, type, currency FROM account WHERE name = ?", (name,)
+        "SELECT account_id, name, type, currency, valuation_only FROM account WHERE name = ?",
+        (name,)
     ).fetchone()
     if row is None:
         raise ValueError(
@@ -612,14 +613,19 @@ _PRIOR_SQL = "SELECT import_batch_id, imported_at FROM import_batch WHERE source
 
 def _identify(conn: sqlite3.Connection, file_path: str | Path,
               account: str) -> tuple[Path, sqlite3.Row, bytes, str, str]:
-    """Checks shared by every format, then the file's identity: path, account, bytes, sha256
-    and the sanitised base name."""
+    """Checks shared by every format (a valuation-only account is refused before the file is
+    read), then the file's identity: path, account, bytes, sha256 and the sanitised base
+    name."""
     db.require_migrated(conn)
     if conn.in_transaction:
         raise db.DbError("import needs a connection with no open transaction")
     path = Path(file_path)
     filename = ofx.sanitize_text(path.name)
     acct = _account(conn, account)
+    if acct["valuation_only"]:  # before the file is read: nothing is read or written
+        raise ValueError(
+            f"account {acct['name']!r} is valuation-only: it holds no transactions, only "
+            "hand-entered balances (pf balance add) - nothing imported")
     data = _read_file(path)
     return path, acct, data, hashlib.sha256(data).hexdigest(), filename
 

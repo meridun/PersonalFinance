@@ -1,10 +1,11 @@
 """`pf` / `personalfinance` command-line entry point.
 
-Commands: migrate, status, owner add|list|rename, account add|list|set-owner|owner-history|
-unset-owner-change|binding-history, category add|list|rename, tag add|list|rename, categorize,
-backup, restore, import, import-extraction, paths, txn list|set-owner|set-category|set-tags,
-transfer candidates|confirm|unlink|list, batch list|lookup|record-filed,
-balance add|remove|list, report spending|cashflow|owner-ledger.
+Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
+owner-history|unset-owner-change|binding-history, category add|list|rename, tag
+add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
+list|set-owner|set-category|set-tags, transfer candidates|confirm|unlink|list, batch
+list|lookup|record-filed, balance add|remove|list, report
+spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -170,6 +171,8 @@ def _cmd_account_add(args: argparse.Namespace) -> int:
             currency=args.currency,
             opened_on=args.opened,
             closed_on=args.closed,
+            group=args.group,
+            valuation_only=args.valuation_only,
         )
     finally:
         conn.close()
@@ -196,9 +199,11 @@ def _cmd_account_list(args: argparse.Namespace) -> int:
     for a in rows:
         inst = f"  @ {sanitize_text(a['institution'])}" if a["institution"] else ""
         owner = f"  owner {sanitize_text(a['owner'])}"
+        group = f"  group {sanitize_text(a['group'])}"
+        valuation = "  valuation-only" if a["valuation_only"] else ""
         closed = f"  closed {a['closed_on']}" if a["closed_on"] else ""
         print(f"#{a['account_id']}  {sanitize_text(a['name'])}  {a['type']}  {a['currency']}"
-              f"{inst}{owner}{closed}")
+              f"{inst}{owner}{group}{valuation}{closed}")
     return 0
 
 
@@ -221,6 +226,22 @@ def _cmd_account_set_owner(args: argparse.Namespace) -> int:
         print(f"account #{account['account_id']}: {sanitize_text(account['name'])} belongs to "
               f"{sanitize_text(account['set_owner'])} from {account['effective_from']} "
               f"(current owner {sanitize_text(account['owner'])})")
+    return 0
+
+
+def _cmd_account_set_group(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        account = accounts.set_account_group(conn, account=args.account,
+                                             group=None if args.clear else args.group)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(account, indent=2))
+        return 0
+    default = " (default)" if account["account_group"] is None else ""
+    print(f"account #{account['account_id']}: {sanitize_text(account['name'])} group "
+          f"{sanitize_text(account['group'])}{default}")
     return 0
 
 
@@ -920,6 +941,58 @@ def _cmd_report_owner_ledger(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_report_net_worth(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        result = reports.net_worth(conn, as_of=args.as_of, every=args.every,
+                                   from_date=args.from_date, owner=args.owner,
+                                   household=args.household)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    as_of = result["as_of"]
+    who = f", owner {sanitize_text(result['owner'])}" if result["owner"] else ""
+    household = (", household " + ", ".join(sanitize_text(n) for n in result["household"])
+                 if result["household"] else "")
+    print(f"net worth as of {as_of}{who}{household}")
+    if not result["accounts"]:
+        print("no accounts in scope")
+    totals = {c["currency"]: c for c in result["currencies"]}
+    for currency in sorted({a["currency"] for a in result["accounts"]}):
+        entry = totals.get(currency)
+        rows = [a for a in result["accounts"] if a["currency"] == currency]
+        total = money.format_minor(entry["total_minor"], currency) if entry else "-"
+        print(f"{currency}  total {total}")
+        subtotals = {g["group"]: g for g in entry["groups"]} if entry else {}
+        for group in sorted({a["group"] for a in rows}):
+            g = subtotals.get(group)
+            line = (f"{money.format_minor(g['subtotal_minor'], currency)}  "
+                    f"({g['account_count']} account(s))" if g else "-")
+            print(f"  {sanitize_text(group)}  {line}")
+            for a in (a for a in rows if a["group"] == group):
+                outside = "" if a["household"] else "  (outside household)"
+                if a["balance_minor"] is None:
+                    amount, when = "", f"no balance on or before {as_of}"
+                else:
+                    amount = money.format_minor(a["balance_minor"], currency)
+                    when = (f"snapshot {a['snapshot_as_of']} ({a['source']}, "
+                            f"{a['age_days']} days)")
+                print(f"    {amount:>14}  {sanitize_text(a['account'])}  {when}{outside}")
+        for o in entry["outside_household"] if entry else []:
+            print(f"  outside household: {sanitize_text(o['owner'])}  "
+                  f"{money.format_minor(o['subtotal_minor'], currency)}")
+    if result["series"]:
+        print("series:")
+    for p in result["series"]:
+        for c in p["currencies"]:
+            print(f"  {p['as_of']}  {c['currency']}  "
+                  f"{money.format_minor(c['total_minor'], c['currency'])}")
+    _print_notes(result)
+    return 0
+
+
 def _cmd_batch_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
@@ -1126,6 +1199,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--currency", default="USD", help="ISO 4217 code (default USD)")
     p.add_argument("--opened", help="ISO date the account was opened, e.g. 2020-01-31")
     p.add_argument("--closed", help="ISO date the account was closed")
+    p.add_argument("--group", help="the account's group in the net-worth report (default: "
+                   "by type - liquid, investment, retirement, debt, other; property for a "
+                   "valuation-only account)")
+    p.add_argument("--valuation-only", action="store_true",
+                   help="an account that is only valued (e.g. a house): it takes hand-entered "
+                   "balances and refuses transactions and imports")
     p.set_defaults(func=_cmd_account_add)
 
     p = account_sub.add_parser("list", help="list accounts")
@@ -1152,6 +1231,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", required=True, help="name of the account")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_owner_history)
+
+    p = account_sub.add_parser("set-group",
+                               help="set or clear an account's group in the net-worth report")
+    p.add_argument("--account", required=True, help="name of the account")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--group", help="the group name, e.g. 'emergency fund'")
+    which.add_argument("--clear", action="store_true",
+                       help="use the account type's default group again")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_account_set_group)
 
     p = account_sub.add_parser("binding-history",
                                help="the statement accounts an account was bound to, with "
@@ -1422,6 +1511,21 @@ def build_parser() -> argparse.ArgumentParser:
                               "linked transfers, with a running balance per pair")
     period_options(p)
     p.set_defaults(func=_cmd_report_owner_ledger)
+    p = report_sub.add_parser("net-worth", help="each account's latest balance on or before a "
+                              "date, subtotals per group and a total per currency, with a "
+                              "series")
+    p.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD",
+                   help="the report date (default today)")
+    p.add_argument("--every", choices=["month", "quarter"],
+                   help="a series at each month or quarter end up to --as-of (default: at "
+                   "each date that has balances)")
+    p.add_argument("--from", dest="from_date", metavar="YYYY-MM-DD",
+                   help="where the series starts")
+    p.add_argument("--owner", help="only this owner's accounts (the owner on each date)")
+    p.add_argument("--household", nargs="+", metavar="NAME",
+                   help="the owners that make up the total; the others are shown separately")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_report_net_worth)
 
     return parser
 

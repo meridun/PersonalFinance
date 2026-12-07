@@ -132,7 +132,8 @@ def test_migration_gives_every_account_one_initial_period(v002, tmp_path):
     # The engine (which needs every migration) reads the rows with their derived owners.
     assert db.migrate(conn) == ["004_category_source.sql", "005_transfer_link.sql",
                                 "006_account_rebind.sql", "007_tag.sql",
-                                "008_balance.sql", "009_investment.sql"]
+                                "008_balance.sql", "009_investment.sql",
+                                "010_account_group.sql"]
     assert _owners_by_txn(conn) == {1: "Primary", 2: "Alex"}
     assert [h["owner"] for h in accounts.owner_history(conn, account="Alex savings")] == ["Alex"]
 
@@ -775,5 +776,6 @@ def test_account_list_sanitises_hostile_account_and_institution_names(capsys, cl
     conn.close()
     rc, out, _ = run(capsys, "--db", cli_db, "account", "list")
     assert rc == 0 and "\x1b" not in out and "\x07" not in out
-    assert out.splitlines() == ["#1  Check [2Jing  checking  USD  owner Primary",
-                                "#2  Savings  savings  USD  @ Example ]0;x  Bank  owner Primary"]
+    assert out.splitlines() == ["#1  Check [2Jing  checking  USD  owner Primary  group liquid",
+                                "#2  Savings  savings  USD  @ Example ]0;x  Bank  owner Primary"
+                                "  group liquid"]
