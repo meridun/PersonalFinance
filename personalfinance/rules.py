@@ -6,7 +6,7 @@ The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
 
     [[rule]]
     label = "coffee"           # required, unique in the file; stored as the provenance
-    match = "corner coffee"    # required; case-insensitive substring of payee or description,
+    match = "corner coffee"    # optional; case-insensitive substring of payee or description,
                                # exactly as written (leading/trailing spaces count)
     category = "Food:Coffee"   # an existing category path (a rule needs category, tags or both)
     tags = ["reimbursable"]    # optional: existing tag names, added to every matching transaction
@@ -15,6 +15,10 @@ The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
     direction = "out"          # optional: "in" (amount > 0) or "out" (amount < 0)
     min_amount = "20.00"       # optional: only when abs(amount) >= this (inclusive)
     max_amount = 100           # optional: only when abs(amount) < this (exclusive)
+
+A rule without ``match`` needs at least one of ``account``, ``owner``, ``direction``,
+``min_amount`` or ``max_amount``, and then matches whatever the payee and description
+(including none).
 
 Amount bounds are major units, a TOML string or integer (never a float), parsed exactly by
 :func:`money.parse_scaled` at :data:`AMOUNT_SCALE` and compared as integers.
@@ -50,7 +54,9 @@ TEXT_KEYS = ("label", "match", "category", "account", "owner", "direction")
 AMOUNT_KEYS = ("min_amount", "max_amount")
 LIST_KEYS = ("tags",)
 RULE_KEYS = TEXT_KEYS + AMOUNT_KEYS + LIST_KEYS
-REQUIRED_KEYS = ("label", "match")
+REQUIRED_KEYS = ("label",)
+# The non-text conditions: a rule without 'match' needs at least one of these.
+CONDITION_KEYS = ("account", "owner", "direction", "min_amount", "max_amount")
 DIRECTIONS = ("in", "out")
 MAX_RULES_BYTES = 1024 * 1024
 # Amount bounds are held in units of 10**-AMOUNT_SCALE of a major unit: the most decimal
@@ -66,7 +72,7 @@ class RulesError(ValueError):
 class Rule:
     position: int
     label: str
-    needle: str  # the casefolded match text
+    needle: str | None  # the casefolded match text, or None for a rule with no text condition
     category_id: int | None
     account_id: int | None = None
     owner_id: int | None = None
@@ -144,6 +150,9 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
     for key in REQUIRED_KEYS:
         if key not in entry:
             raise fail(f"missing required key {key!r}")
+    if "match" not in entry and not any(key in entry for key in CONDITION_KEYS):
+        raise fail("missing required key 'match' (a rule without 'match' needs at least one of "
+                   "'account', 'owner', 'direction', 'min_amount' or 'max_amount')")
     if "category" not in entry and "tags" not in entry:
         raise fail("missing required key 'category' (a rule needs 'category', 'tags' or both)")
     if "tags" in entry:
@@ -162,8 +171,8 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
         label = accounts.clean_name(entry["label"], "the label")
     except ValueError as exc:
         raise fail(str(exc)) from None
-    match = entry["match"]  # used exactly as written: surrounding spaces are significant
-    if sanitize_text(match) != match:
+    match = entry.get("match")  # used exactly as written: surrounding spaces are significant
+    if match is not None and sanitize_text(match) != match:
         raise fail("the match text must not contain control, format (e.g. bidi or zero-width) "
                    "or unassigned characters")
     if label in seen:
@@ -192,7 +201,8 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
         owner_id = accounts.owner_id(conn, entry["owner"]) if "owner" in entry else None
     except ValueError as exc:
         raise fail(str(exc)) from None
-    return Rule(position, label, match.casefold(), category_id, account_id, owner_id,
+    needle = match.casefold() if match is not None else None
+    return Rule(position, label, needle, category_id, account_id, owner_id,
                 direction, bounds.get("min_amount"), bounds.get("max_amount"), tag_ids)
 
 
@@ -216,7 +226,8 @@ def _amount(value) -> int:
 
 def matches(rule: Rule, row) -> bool:
     """Whether ``rule`` matches ``row`` (txn_id, account_id, owner_id, amount_minor, currency,
-    payee, description)."""
+    payee, description). A rule with no ``needle`` matches whatever the payee and description,
+    including none."""
     amount = row["amount_minor"]
     if rule.min_amount is not None or rule.max_amount is not None:
         size = abs(amount) * 10 ** (AMOUNT_SCALE - money.exponent(row["currency"]))
@@ -232,6 +243,8 @@ def matches(rule: Rule, row) -> bool:
         return False
     if rule.direction == "out" and not amount < 0:
         return False
+    if rule.needle is None:
+        return True
     texts = ((row["payee"] or "").casefold(), (row["description"] or "").casefold())
     return any(rule.needle in text for text in texts)
 

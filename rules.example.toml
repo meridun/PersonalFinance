@@ -9,8 +9,10 @@
 # tag-only rule never blocks a category rule below it. Tags are additive: EVERY matching rule
 # that has tags adds them. `match` is a case-insensitive substring of the transaction's payee or
 # description, used exactly as written: leading and trailing spaces are part of it
-# ("merchant1 " does not match "merchant10"). Category paths are case-sensitive. The whole file
-# is checked before anything is applied, and an invalid file changes nothing.
+# ("merchant1 " does not match "merchant10"). `match` is optional when the rule has another
+# condition (account, owner, direction or an amount bound): such a rule matches whatever the
+# payee and description, even none. Category paths are case-sensitive. The whole file is checked
+# before anything is applied, and an invalid file changes nothing.
 #
 # Every category, tag, account and owner a rule names must already exist. For this example that
 # is the categories Food, Food:Coffee, Food:Groceries, Income, Income:Salary, Transport and
@@ -35,7 +37,8 @@
 
 [[rule]]
 label = "coffee"                  # required, unique in this file; shown as the provenance
-match = "corner coffee"           # required
+match = "corner coffee"           # optional when the rule has account, owner, direction or an
+                                  # amount bound
 category = "Food:Coffee"          # an existing category path (levels split by ':'); a rule
                                   # needs a category, tags or both
 
@@ -73,3 +76,11 @@ max_amount = "20.00"              # optional: only when the absolute amount is <
 label = "paid-for-a-friend"       # a tag-only rule: the category is left to the other rules
 match = "example pharmacy"
 tags = ["reimbursable"]           # existing tag names
+
+# A rule without `match` catches rows by its other conditions alone, including rows with no
+# payee or description, so it belongs BELOW the specific rules: the first category rule wins.
+[[rule]]
+label = "checking leftovers"
+account = "Everyday checking"
+direction = "out"
+category = "Food"

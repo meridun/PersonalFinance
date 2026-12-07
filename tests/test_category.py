@@ -376,6 +376,8 @@ def test_hostile_names_from_raw_sql_never_reach_the_terminal(pf):
     (_toml({**COFFEE, "amount": "5"}), "rule 1 ('coffee'): unknown key(s) 'amount'"),
     (_toml({"match": "x", "category": "Food"}), "rule 1: missing required key 'label'"),
     (_toml({"label": "a", "category": "Food"}), "rule 1 ('a'): missing required key 'match'"),
+    (_toml(COFFEE, {"label": "b", "category": "Food"}),
+     "rule 2 ('b'): missing required key 'match' (a rule without 'match' needs at least one of"),
     (_toml({"label": "a", "match": "x"}), "rule 1 ('a'): missing required key 'category'"),
     (_toml(COFFEE, {**MARKET, "match": "  "}), "rule 2 ('market'): 'match' must not be empty"),
     (_toml({**COFFEE, "account": ""}), "rule 1 ('coffee'): 'account' must not be empty"),
@@ -1052,6 +1054,7 @@ def test_match_is_used_exactly_as_written(books, rules_path):
 
 
 @pytest.mark.parametrize("match,error", [
+    ("", "'match' must not be empty"),
     (" \t ", "'match' must not be empty"),
     ("   ", "'match' must not be empty"),
     ("a\tb", "control, format"),
@@ -1093,9 +1096,10 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
         conn.close()
     assert [r.label for r in loaded] == ["coffee", "groceries", "alex payroll",
                                          "corner fuel pump", "corner fuel shop",
-                                         "paid-for-a-friend"]
+                                         "paid-for-a-friend", "checking leftovers"]
     assert (loaded[3].min_amount, loaded[3].max_amount) == (20000, None)
     assert (loaded[4].min_amount, loaded[4].max_amount) == (None, 20000)
+    assert loaded[6].needle is None
 
 
 def test_category_paths_are_case_sensitive_but_match_is_not(books, rules_path):
@@ -1190,6 +1194,42 @@ def test_rules_without_bounds_are_unchanged(books, rules_path):
     assert (loaded[0].min_amount, loaded[0].max_amount) == (None, None)
     for amount in (0, 1, -1, 10**14, -(10**14)):
         assert _label(loaded, amount, payee="corner coffee") == "coffee"
+
+
+# --- rules without match (#60) ---------------------------------------------------------------
+
+def test_matchless_rule_with_account_categorizes_rows_without_text(books, rules_path):
+    blank = _txn(books, 2, "2026-01-11", "k7", -700, payee=None, description="")
+    path = rules_path(COFFEE, {"label": "card rest", "account": "Card", "category": "Food"})
+    assert rules.load_rules(books, path)[1].needle is None
+    _categorize(books, path)
+    state = _state(books)
+    assert state[4] == (2, "rule", "coffee")                     # Card coffee: file order
+    assert state[5] == state[blank] == (1, "rule", "card rest")  # the rest of Card
+    assert state[1] == (2, "rule", "coffee")
+    assert state[2] == state[3] == state[6] == (None, None, None)  # Checking untouched
+
+
+@pytest.mark.parametrize("condition,hit,miss", [
+    ({"direction": "out"}, {"amount": -100}, {"amount": 100}),
+    ({"owner": "Alex"}, {"amount": -100, "owner_id": 2}, {"amount": -100, "owner_id": 1}),
+    ({"min_amount": "20.00"}, {"amount": -2500}, {"amount": -1500}),
+    ({"max_amount": "20.00"}, {"amount": -1500}, {"amount": -2500}),
+])
+def test_matchless_rule_with_one_other_condition(books, rules_path, condition, hit, miss):
+    loaded = rules.load_rules(books, rules_path({"label": "only", "category": "Food",
+                                                 **condition}))
+    assert loaded[0].needle is None
+    assert rules.matches(loaded[0], _row(payee=None, **hit))
+    assert not rules.matches(loaded[0], _row(payee=None, **miss))
+
+
+def test_matchless_rule_without_conditions_applies_nothing(books, rules_path):
+    before = _state(books)
+    path = rules_path(COFFEE, {"label": "b", "category": "Food"})
+    with pytest.raises(rules.RulesError, match=r"rule 2 \('b'\): missing required key 'match'"):
+        _categorize(books, path)
+    assert _state(books) == before
 
 
 def test_amount_bounds_follow_each_currency_exponent(books, rules_path):
