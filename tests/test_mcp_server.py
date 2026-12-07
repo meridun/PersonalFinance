@@ -23,7 +23,7 @@ def test_tools_mirror_engine(conn):
 def test_tool_names():
     assert set(mcp_server.READ_ONLY_TOOLS) == {
         "status", "owner_list", "account_list", "account_owner_history", "category_list",
-        "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
+        "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
         "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
         "tag_list", "report_net_worth", "balance_lookup"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
@@ -95,6 +95,33 @@ def test_txn_list_bad_arguments_are_tool_errors(conn):
         mcp_server.txn_list(conn, limit=0)
     with pytest.raises(mcp_server.ToolError, match="since"):
         mcp_server.txn_list(conn, since="yesterday")
+
+
+def test_txn_count_mirrors_engine(live):
+    mcp_server.import_file("jan.ofx", "Checking")
+    conn = mcp_server._connect()
+    try:
+        assert mcp_server.txn_count(conn) == {"total": ledger.count_transactions(conn)} \
+            == {"total": 3}
+        assert mcp_server.txn_count(conn, "Checking", "2026-01-10") == {
+            "total": ledger.count_transactions(conn, account="Checking", since="2026-01-10")}
+        assert mcp_server.txn_count(conn, uncategorized=True) == {"total": 3}
+        with pytest.raises(mcp_server.ToolError, match="since"):
+            mcp_server.txn_count(conn, since="yesterday")
+        with pytest.raises(mcp_server.ToolError, match="uncategorized"):
+            mcp_server.txn_count(conn, uncategorized="yes")
+        with pytest.raises(mcp_server.ToolError, match="no account"):
+            mcp_server.txn_count(conn, account="Nope")
+    finally:
+        conn.close()
+
+
+def test_txn_list_description_points_at_txn_count():
+    pytest.importorskip("mcp.server.fastmcp")
+    import asyncio
+    tools = {t.name: t for t in asyncio.run(mcp_server.build_server().list_tools())}
+    assert "txn_count" in tools["txn_list"].description
+    assert "100" in tools["txn_list"].description
 
 
 # --- import_file: inbox confinement ---------------------------------------------------------

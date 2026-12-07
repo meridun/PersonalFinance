@@ -935,6 +935,48 @@ def test_txn_list_filter_refusals(books, kwargs, match):
         ledger.list_transactions(books, **kwargs)
 
 
+@pytest.mark.parametrize("kwargs,match", [
+    ({"uncategorized": True, "category": "Food"}, "not both"),
+    ({"include_children": True}, "needs a category"),
+    ({"category": "Food:Tea"}, "no category 'Food:Tea'"),
+    ({"category": ""}, "must not be blank"),
+    ({"account": "Nope"}, "no account named 'Nope'"),
+    ({"owner": "Nobody"}, "Nobody"),
+    ({"tag": "nope"}, "nope"),
+    ({"since": "2026-02-01", "until": "2026-01-01"}, "is before since"),
+    ({"since": "2026-13-01"}, "since"),
+])
+def test_txn_count_filter_refusals(books, kwargs, match):
+    with pytest.raises(ValueError, match=match) as listed:
+        ledger.list_transactions(books, **kwargs)
+    with pytest.raises(ValueError, match=match) as counted:
+        ledger.count_transactions(books, **kwargs)
+    assert str(counted.value) == str(listed.value)
+
+
+def test_txn_count_matches_list_for_every_filter(books):
+    ledger.set_txn_category(books, txn_ids=[1, 4], category="Food:Coffee")
+    ledger.set_txn_category(books, txn_ids=[6], category="Food")
+    tags.add_tag(books, name="trip")
+    ledger.set_txn_tags(books, txn_ids=[1, 4, 5], add=["trip"])
+    ledger.set_txn_owner(books, txn_id=2, owner="Alex")
+    filters = [
+        {}, {"account": "Checking"}, {"owner": "Alex"}, {"since": "2026-01-07"},
+        {"until": "2026-01-07"}, {"since": "2026-01-06", "until": "2026-01-09"},
+        {"uncategorized": True}, {"category": "Food"},
+        {"category": "Food", "include_children": True}, {"tag": "trip"},
+        {"tag": "trip", "account": "Card"}, {"owner": "Alex", "uncategorized": True},
+        {"since": "2027-01-01"},
+    ]
+    counts = []
+    for f in filters:
+        count = ledger.count_transactions(books, **f)
+        assert count == len(ledger.list_transactions(books, **f, limit=1000)), f
+        counts.append(count)
+    assert counts[:4] == [6, 4, 1, 4] and counts[-1] == 0
+    assert counts[8] == 3 and counts[9] == 3 and counts[10] == 2
+
+
 def test_txn_list_cli_refuses_both_filters(pf):
     with pytest.raises(SystemExit):
         cli.main(["--db", str(pf.db_path), "txn", "list", "--uncategorized", "--category",
@@ -1122,6 +1164,8 @@ def _call(server, name, args):
     ("categorize", {"dry_run": 1}),
     ("txn_list", {"uncategorized": "yes"}),
     ("txn_list", {"category": "Food", "include_children": "1"}),
+    ("txn_count", {"uncategorized": "yes"}),
+    ("txn_count", {"category": "Food", "include_children": "1"}),
 ])
 def test_mcp_strict_arguments_through_call_tool(live, name, args):
     pytest.importorskip("mcp.server.fastmcp")

@@ -576,19 +576,25 @@ def _balance_parts_text(parts: dict, currency: str) -> str:
 
 def _cmd_txn_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
+    total = None
     try:
-        rows = ledger.list_transactions(
-            conn, account=args.account, owner=args.owner, since=args.since, until=args.until,
-            limit=args.limit, offset=args.offset, uncategorized=args.uncategorized,
-            category=args.category, include_children=args.include_children, tag=args.tag,
-        )
+        rows = ledger.list_transactions(conn, limit=args.limit, offset=args.offset,
+                                        **_txn_filters(args))
+        # Text only: count when rows may have been left out (a full page, or an empty page
+        # past the start), so the footer can give the total.
+        if not args.json and (len(rows) == args.limit or (not rows and args.offset > 0)):
+            total = ledger.count_transactions(conn, **_txn_filters(args))
     finally:
         conn.close()
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
     if not rows:
-        print("no transactions")
+        if total:
+            print(f"no transactions at offset {args.offset} ({total} match; "
+                  "use --limit/--offset)")
+        else:
+            print("no transactions")
         return 0
     for t in rows:
         amount = money.format_minor(t["amount_minor"], t["currency"])
@@ -596,6 +602,43 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
         category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
         print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
               f"{t['account']}  {text}{category}{_tags_text(t)}")
+    if total is not None and args.offset + len(rows) < total:
+        print(f"showing {args.offset + 1}-{args.offset + len(rows)} of {total} "
+              "(truncated; use --limit/--offset)")
+    return 0
+
+
+def _add_txn_filter_args(p: argparse.ArgumentParser) -> None:
+    """The transaction filters shared by `txn list` and `txn count`."""
+    p.add_argument("--account", help="only this account (name)")
+    p.add_argument("--owner", help="only transactions of this owner (name): the account's "
+                   "owner on the posting date, or the transaction's override; combined with "
+                   "--account, both must match")
+    p.add_argument("--since", help="ISO date, inclusive")
+    p.add_argument("--until", help="ISO date, inclusive")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--uncategorized", action="store_true",
+                       help="only transactions without a category")
+    which.add_argument("--category", help="only transactions in this category (path)")
+    p.add_argument("--include-children", action="store_true",
+                   help="with --category, also its subcategories")
+    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
+
+
+def _txn_filters(args: argparse.Namespace) -> dict:
+    return {"account": args.account, "owner": args.owner, "since": args.since,
+            "until": args.until, "uncategorized": args.uncategorized,
+            "category": args.category, "include_children": args.include_children,
+            "tag": args.tag}
+
+
+def _cmd_txn_count(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        total = ledger.count_transactions(conn, **_txn_filters(args))
+    finally:
+        conn.close()
+    print(json.dumps({"total": total}) if args.json else total)
     return 0
 
 
@@ -1545,23 +1588,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_txn = sub.add_parser("txn", help="ledger transactions")
     txn_sub = p_txn.add_subparsers(dest="txn_command", required=True)
     p = txn_sub.add_parser("list", help="list transactions, newest first")
-    p.add_argument("--account", help="only this account (name)")
-    p.add_argument("--owner", help="only transactions of this owner (name): the account's "
-                   "owner on the posting date, or the transaction's override; combined with "
-                   "--account, both must match")
-    p.add_argument("--since", help="ISO date, inclusive")
-    p.add_argument("--until", help="ISO date, inclusive")
+    _add_txn_filter_args(p)
     p.add_argument("--limit", type=int, default=100, help="1..1000 (default 100)")
     p.add_argument("--offset", type=int, default=0, help="rows to skip (default 0)")
-    which = p.add_mutually_exclusive_group()
-    which.add_argument("--uncategorized", action="store_true",
-                       help="only transactions without a category")
-    which.add_argument("--category", help="only transactions in this category (path)")
-    p.add_argument("--include-children", action="store_true",
-                   help="with --category, also its subcategories")
-    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_list)
+    p = txn_sub.add_parser("count", help="count transactions matching the `txn list` filters "
+                           "(ignores paging)")
+    _add_txn_filter_args(p)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_count)
     p = txn_sub.add_parser("set-owner",
                            help="set or clear one transaction's owner override")
     p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
