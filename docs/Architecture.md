@@ -427,13 +427,16 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   category set by hand before 004 is backfilled as `manual`.
 - **Rules live outside the repository**, in the owner's private TOML file (see
   "Configuration"; `rules.example.toml` shows the format with invented content). Each
-  `[[rule]]` has a unique `label`, a `match` text and an existing `category` path, and
+  `[[rule]]` has a unique `label`, usually a `match` text and an existing `category` path, and
   optionally `account`, `owner` (the transaction's derived owner, so a rule follows owner
   changes and overrides) and `direction` (`in`: amount > 0, `out`: amount < 0). `match` is a
   case-insensitive (`casefold`) substring of the payee or the description; imported
   descriptions are often one long raw string, so substrings, not equality. `match` is used
   exactly as written: leading and trailing spaces are significant (`"merchant1 "` does not
-  match `merchant10`), and it may not be blank. Category paths, unlike `match`, are
+  match `merchant10`), and it may not be blank. `match` is optional when the rule has another
+  condition (`account`, `owner`, `direction`, `min_amount` or `max_amount`): such a rule
+  matches whatever the payee and description, even none; a rule with neither is refused.
+  Category paths, unlike `match`, are
   case-sensitive (`Food:Coffee` is not `food:coffee`), as are account and owner names.
 - **Amount bounds.** Optional `min_amount` and `max_amount` test the transaction's absolute
   amount: the rule matches only when `abs(amount) >= min_amount` (inclusive) and

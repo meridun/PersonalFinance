@@ -246,6 +246,16 @@ def test_tag_only_rule_does_not_block_a_category_rule(tagged, rules_path):
     assert again["tag_counts"]["unchanged"] == 4 and again["tag_counts"]["added"] == 0
 
 
+def test_matchless_tag_rule_adds_tags_and_does_not_block_category(tagged, rules_path):
+    card_trip = {"label": "card-trip", "account": "Card", "tags": ["trip"]}
+    rules.categorize(tagged, rules_file=rules_path(card_trip, COFFEE))
+    assert _links(tagged) == {(4, "trip"): ("rule", "card-trip"),
+                              (5, "trip"): ("rule", "card-trip")}
+    assert _categories(tagged)[4] == (2, "rule", "coffee")
+    assert _categories(tagged)[1] == (2, "rule", "coffee")
+    assert _categories(tagged)[5] == (None, None, None)
+
+
 def test_rule_with_category_and_tags(tagged, rules_path):
     rules.categorize(tagged, rules_file=rules_path({**COFFEE, "tags": ["trip"]}))
     assert _categories(tagged)[1] == (2, "rule", "coffee")
