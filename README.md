@@ -155,15 +155,15 @@ been renamed from the template default to `pf-`.
 ## Shared config
 
 Adoption record for [meridun/model-repo](https://github.com/meridun/model-repo) components (see
-`.github/skills/pf-upstream-sync/SKILL.md`). Last pull: model-repo **094f40d** (2026-12-06;
+`.github/skills/pf-upstream-sync/SKILL.md`). Last pull: model-repo **ff49cd6** (2026-12-07;
 unreleased `dev`, no release tag yet). Declined rows are deliberate and revisitable.
 
 | Component | Status | Pin | Notes |
 |---|---|---|---|
-| Doc-tier system (L1/L2/L3) | adopted | 094f40d | prefix `pf-`; doc-issue-refs guard in CI (needs the `superseded` label) |
-| Config sync + meta-drift guard | adopted | 094f40d | `pf-*` reference regex in `check-meta-drift.mjs` |
-| Caveman mode hook | adopted | 094f40d | L1 canonical; hook drift-checked |
-| graphify nudge hook + vtk notes | adopted | 094f40d (vtk fc4b1a5) | vtk in transparent-wrapper mode |
-| Role-based model routing | adopted | pilotfish v1.1.2 via 094f40d | pin in `docs/Development_ModelRouting.md` |
-| Agentic SDLC pipeline | partial | 094f40d | core + `gh-issue` binding + CLI adopted (two `sdlc.mjs` fixes ahead of upstream: model-repo#113, model-repo#102); `sdlc/tools/` lint ratchet **declined** (ESLint-only; `LINT_CMD` is `ruff check .` instead); ADO bindings + ADO profile examples **declined** (no Azure DevOps); instance profile at `.sdlc/PROFILE.md` (deviations listed there) |
-| Upstream sync procedure | adopted | 094f40d | `pf-upstream-sync` |
+| Doc-tier system (L1/L2/L3) | adopted | ff49cd6 | prefix `pf-`; doc-issue-refs guard in CI (needs the `superseded` label) |
+| Config sync + meta-drift guard | adopted | ff49cd6 | `pf-*` reference regex in `check-meta-drift.mjs` |
+| Caveman mode hook | adopted | ff49cd6 | L1 canonical; hook drift-checked |
+| graphify nudge hook + vtk notes | adopted | ff49cd6 (vtk fc4b1a5) | vtk in transparent-wrapper mode |
+| Role-based model routing | adopted | pilotfish v1.1.2 via ff49cd6 | pin in `docs/Development_ModelRouting.md` |
+| Agentic SDLC pipeline | partial | ff49cd6 | core + `gh-issue` binding + CLI adopted (`sdlc.mjs` upstream-verbatim), including spaced retry for transient stalls; gardening generator carried but **off** (`GARDEN_FINDINGS` unbound; no detector upstream yet, `sdlc:garden` label not created); `sdlc/tools/` lint ratchet **declined** (ESLint-only; `LINT_CMD` is `ruff check .` instead); ADO bindings + ADO profile examples **declined** (no Azure DevOps); instance profile at `.sdlc/PROFILE.md` (deviations listed there) |
+| Upstream sync procedure | adopted | ff49cd6 | `pf-upstream-sync` |

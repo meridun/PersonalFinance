@@ -15,7 +15,8 @@ The `gh-issue` binding's marker substrate: every `stage:*` / `sdlc:*` / `priorit
 | `stage:ship` | `#0052cc` | Awaiting docs fan-out + PR. |
 | `sdlc:wip` | `#d93f0b` | Per-issue lock. Machine-owned, volatile. Paired with an `sdlc:claim` comment. |
 | `sdlc:needs-human` | `#e99695` | Parked — a worker needs a human decision. Automation never advances it. Also the **trust park**: `sdlc trust-park` adds it (with one fixed comment) to an open issue by an untrusted author that has no `stage:*` label, no `sdlc:wip` and no `sdlc:shipped` and is not `sdlc:vouched` or `sdlc:hold`, so the wait for approval is visible (`BINDING.md` §3). Only an issue with no stage label, no live lock and no `sdlc:shipped` is parked this way. |
-| `sdlc:hold` | `#000000` | Human keep-off. No worker touches it. `sdlc discover` sets it on each issue it files; a human removes it to release the issue into its lane. |
+| `sdlc:hold` | `#000000` | Human keep-off. No worker touches it. `sdlc discover` and `sdlc garden` set it on each issue they file; a human removes it to release the issue into its lane. |
+| `sdlc:garden` | `#bfd4f2` | *(optional — only where the profile binds `GARDEN_FINDINGS`)* Marks an issue the gardening generator filed (`sdlc garden`, dispatch Step 0c). The cap counts open issues carrying it (3); a human removing it, or closing the issue, frees a slot. `sdlc garden` sets it in its one create call (if the label does not exist, that create fails). |
 | `sdlc:vouched` | `#0e8a16` | Human-set: work this issue although its author is not trusted (`BINDING.md` §3). Vouches for the issue, never its comments. Set by a human with `sdlc vouch <n>` (which also lifts the trust park) or by hand. Automation never sets it. |
 | `sdlc:shipped` | `#8250df` | Shipped, awaiting merge: ship's terminal ADVANCE (`sdlc emit`) adds it first, then removes `stage:ship` (if the label does not exist, the emit refuses before writing anything); Step 0b enrolment and `stage-repair` leave the issue alone. The merge closes the issue with the label on; a reopened issue keeps it and is not enrolled until a human removes it. A CLI transition that adds a stage label drops it; otherwise a human removes it (PR closed unmerged or needing rework). |
 | `priority:critical` | `#b60205` | Claimed first within a lane. |
@@ -110,6 +111,8 @@ gh label create "sdlc:needs-human"  --color e99695 --description "Parked — nee
 gh label create "sdlc:hold"         --color 000000 --description "Human keep-off — no worker touches it" --force
 gh label create "sdlc:vouched"      --color 0e8a16 --description "Human vouches for an issue from an untrusted author" --force
 gh label create "sdlc:shipped"      --color 8250df --description "Shipped: PR open, awaiting merge — not re-enrolled" --force
+# optional — only where the profile binds GARDEN_FINDINGS
+gh label create "sdlc:garden"       --color bfd4f2 --description "Filed by the gardening generator — counts toward its cap" --force
 
 # priority
 gh label create "priority:critical" --color b60205 --description "Claimed first within a lane" --force

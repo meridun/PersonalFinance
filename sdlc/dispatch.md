@@ -65,6 +65,8 @@ them and restates nothing.
 2. Change human-set state: it never removes `sdlc:needs-human`, never adds or removes
    `sdlc:hold`, and never edits any other marker a human set (Step 0, wip gate). The one
    exception is adding `sdlc:needs-human` through `park` where this prompt directs a park.
+   Filing a new issue on `sdlc:hold` through `garden` (Step 0c) sets no human state on an
+   existing issue, so it is not a hold edit.
 3. Vouch for an issue, or run the `vouch` op (Step 0, *Author trust gates eligibility too*).
 4. Stash, force-checkout, discard or overwrite uncommitted files in the main tree or any
    worktree (Step 0a).
@@ -74,7 +76,8 @@ them and restates nothing.
    plan is the human's call (`README.md`, *The pipeline*); this line is the rule's whole text.
 7. Merge a pull request. The merge is the human's gate (`README.md`, *The pipeline*).
 8. File an issue. Workers file discoveries only through the binding's `discover`, and they
-   arrive held (`README.md`, WORK *Discoveries*).
+   arrive held (`README.md`, WORK *Discoveries*). The one exception is the binding's `garden`
+   op in Step 0c, whose issues likewise arrive held.
 9. Ask a question or wait for an answer (*Unattended runs*, below).
 10. Retry a refused command another way (*Refused commands*, below).
 
@@ -161,11 +164,14 @@ per-lane depths, the `sdlc:needs-human` / `sdlc:hold` lists, each lane's candida
 worker prompts (per-lane dispatch step 2 — created-at is what workers FIFO-order candidates by),
 and each open issue's `stage:*` marker count (Step 0b). With the binding's core, one report
 carries all of this (gh-issue: the `=== lanes ===` section of `cycle-prep`): per-lane depths,
-CLAIM-ordered eligibility (with a `(hold N, needs-human N, wip N, untrusted N, blocked N)`
+CLAIM-ordered eligibility (with a `(hold N, needs-human N, retry N, wip N, untrusted N, blocked N)`
 ineligibility breakdown when a lane's depth exceeds its eligible count — so a snapshot bug is
 distinguishable from expected ineligibility), a `blocked (open blockers): #c ← #a, #b` line
 naming each blocked item's open blockers, the Step 0b enrolment list (gh-issue: `enrol (no stage
 label): #a, #b (left alone: hold N, untrusted N, shipped N)`), and the ≠1-stage-marker list.
+A lock that is a transient-failure **retry hold** (Step 4) counts under `retry`, not `wip`,
+where the binding reports it (gh-issue: plus a `retry hold (transient failure): #n until <iso>
+(attempt k of 4)` line).
 
 **Author trust gates eligibility too.** An issue whose author the binding does not trust is
 ineligible in every lane unless a human vouched for it (gh-issue: the `sdlc:vouched` label; the
@@ -241,8 +247,18 @@ or `owner unknown` when no trusted live claim can be read):
   re-enters its lane"). Fresh claim appeared → leave it, record `reap skipped — fresh claim by
   <run-id>`. Leave the issue's worktree in place — the next worker reuses it (build's CONTINUE
   case depends on this).
+- **Retry hold (where the binding offers `retry`).** A lock whose trusted retry record (Step 4)
+  holds it until a retry-at time is not a live worker but a scheduled retry: while that time is
+  in the future, `lock-age` reports it as a retry hold (gh-issue: a `RETRY` line) and it is
+  **never reaped**, whatever its age; the item stays ineligible. Once the time has passed
+  (gh-issue: `RETRY-DUE`), `reap` releases it, verify-before-write: re-read, and only if the
+  lock and the same due record are still there, record a "retry due" comment that settles the
+  hold and remove `sdlc:wip`. The item re-enters its lane on the next cycle's snapshot. An
+  unreadable or malformed record is no hold, so the 2-hour rule applies. While a hold is
+  pending, `sdlc:wip` means "locked" (a live worker or a retry hold), not strictly "live
+  worker", for up to the binding's retry cap; a human may remove `sdlc:wip` to end a hold early.
 - Never touch `sdlc:needs-human`, `sdlc:hold`, or any human-set state.
-- Record reaps for the digest.
+- Record reaps, retry holds released and holds still pending for the digest.
 
 ### Step 0a — Git + worktree maintenance (you do this yourself)
 
@@ -295,9 +311,12 @@ that refusal as "in use — leave it", never force.
    its tree is clean, `git worktree remove` it; dirty → leave it, record it. Ancestry counts as
    merged only for a branch that was pushed (its remote branch exists, or it tracks a same-named
    remote branch): a fresh never-pushed issue branch with no commits of its own is an ancestor of
-   `<DEFAULT_BRANCH>` too, so it is active and left while its issue is open. Finish with
-   `git worktree prune`. Touch ONLY worktrees matching the `<WORKTREE_ROOT>/<issue#>` pattern —
-   never human worktrees elsewhere.
+   `<DEFAULT_BRANCH>` too, so it is active and left while its issue is open. Whatever its branch
+   looks like, leave a worktree whose issue is open with `sdlc:wip` (a live claim always wins; a
+   stale lock was already cleared by this cycle's Step 0 reap, so there is no age check), and one
+   whose issue state can't be read (not provably done). Finish with `git worktree prune`. Touch
+   ONLY worktrees matching the `<WORKTREE_ROOT>/<issue#>` pattern — never human worktrees
+   elsewhere.
 6. Prune local branches merged to `<DEFAULT_BRANCH>`: for every branch in
    `git branch --merged <DEFAULT_BRANCH>` except `<DEFAULT_BRANCH>`, `<PROD_BRANCH>`, and any branch
    checked out in a worktree — confirm `git merge-base --is-ancestor <branch> <DEFAULT_BRANCH>`, then
@@ -356,6 +375,21 @@ issue where the count ≠ 1:
 - This is a **hand-edit backstop**: a deterministic core's transition validation never creates a
   zero/dual-stage state, but markers edited by hand or by tooling outside it still can — so the
   check stays.
+
+### Step 0c — Gardening generator (optional)
+
+Runs only when the profile binds `<GARDEN_FINDINGS>` **and** the binding has a `garden` op.
+Otherwise skip this step entirely, run nothing in its place, and record `garden: off` for the
+digest. Bound: run `garden` applied with the key's path (gh-issue: `sdlc garden --findings
+<GARDEN_FINDINGS> --apply`). It files each new finding in the detector's file as a
+`stage:intake` issue on `sdlc:hold` with the binding's gardening marker, in one write, and files
+nothing while the open gardening issues are at the binding's cap. It re-reads before each write,
+skips a finding already filed (open or closed) or judged a duplicate, and makes no other write.
+A missing findings file or an empty one files nothing. Record the op's summary line for the
+digest. A refusal is recorded, never worked around, and never fails the cycle. The filed issues
+sit on `sdlc:hold` like discoveries; releasing one is the human's call, never yours, and this step
+never removes a hold or opens a branch or pull request. A detector must never put a
+security-sensitive finding in that file: the filed text is tracker text, and the op cannot tell.
 
 ### Per-lane dispatch
 
@@ -445,7 +479,25 @@ the human throttle):
    (`<run-id>-<lane>`): resume that worker ONCE via SendMessage — complete the EMIT step now.
    When step 5 forbids the resume (the pass is over its token cap, the duration cap stopped it,
    or the cycle cap is reached), skip the rest of this step for that issue instead — no resume,
-   no release, no "stalled" park comment; step 5 alone says what happens to it.
+   no release, no retry, no "stalled" park comment; step 5 alone says what happens to it.
+
+   **Transient stall → `retry` (optional op), before the resume.** A stall is transient-shaped
+   when either source names one class from the closed list `rate-limit | host-outage | network`:
+   (1) the worker's result block carries the optional `transient` field (README STOP), or (2) the
+   host reported the worker ended in error and you map it yourself: HTTP 429, "overloaded" or a
+   usage limit → `rate-limit`; a 5xx from the model API, tracker or code host → `host-outage`; a
+   connection reset, DNS failure or timeout → `network`. Anything else, or no signal, is not
+   transient: take the resume path below unchanged. For a transient stall of this cycle's worker
+   (`<run-id>-<lane>` owns the live claim), skip the resume and run `retry <issue>
+   <run-id>-<lane> <class>` (gh-issue: `sdlc retry`), passing the class only as that exact list
+   member. It counts the issue's trusted retry records since the last outcome or dispatcher
+   park, then either records attempt *k* with a retry-at of base × 2^(k−1), capped (gh-issue:
+   30 min doubling to 4 h), settling the worker's claim and keeping `sdlc:wip` as the retry hold
+   Step 0 releases; or, at the attempt limit (gh-issue: 4), parks the issue with a comment ending
+   `parked for human review` and removes `sdlc:wip`. Lifting that park resets the count. If
+   `retry` refuses (it then writes nothing) or the binding has no `retry` op, take the resume
+   path below. A `retry incomplete` failure (gh-issue) is not a refusal: the issue is already
+   parked or its claim settled, so follow its `next:` line and do not resume. A `RETRY HOLD` heal line (gh-issue) is a hold, not a stall: no action.
    Still locked after the resume → `park` it with
    `sdlc-dispatch: worker stalled twice without emitting an outcome; parked for human review.`,
    then `release <issue> <run-id>-<lane>` (gh-issue: `sdlc release`). `release` is
@@ -631,7 +683,9 @@ Finish with:
 - Machine-lock result (acquired / skipped — held by whom / stale-reaped). The lock was already
   released at the end of Step 0a — nothing is held after the digest.
 - Wip gate result: live locks left (issue + age), stale locks reaped, reaps skipped on fresh
-  claims.
+  claims, retry holds pending (issue + retry-at) and released.
+- Retries (Step 4): `retries: scheduled #a (attempt k, <class>), …; limit-parked #b` or
+  `retries: none`, plus any refused `retry` that fell back to the resume path.
 - Git + worktree maintenance: `<DEFAULT_BRANCH>` updated, artifact rebuilt/kept, branches
   pruned/left (with reasons), worktrees removed/left, conflicted PRs flagged (and any stage
   swaps), skipped ops, open-PR state.
@@ -657,6 +711,8 @@ Finish with:
   report, not a verified fact; the origin's discovery record comment is authoritative). Each
   filed one sits on `sdlc:hold` until a human removes the hold; the holds line below is
   unchanged.
+- Gardening generator (Step 0c): `garden: off`, or `garden: <the op's summary line>`, or
+  `garden: refused — <reason>`.
 - Queue depths after the cycle, parked items and holds by issue id — with the binding's core
   (gh-issue: `sdlc digest`), depths, parked/hold lists, and the **arrivals/departures delta vs
   the last cycle** come from one fresh snapshot.

@@ -45,6 +45,7 @@ Spec version: `model-repo v0.1.0`
 | `TOKEN_TOOL` | *(none)* |
 | `VERIFY_STANCE` · `AUDIT_STANCE` | *(none)* |
 | `TELEMETRY_ENV` | *(none)* |
+| `GARDEN_FINDINGS` | *(none)* |
 
 ## Variation points
 
