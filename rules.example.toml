@@ -16,10 +16,12 @@
 #
 # Every category, tag, account and owner a rule names must already exist. For this example that
 # is the categories Food, Food:Coffee, Food:Groceries, Income, Income:Salary, Transport and
-# Transport:Fuel, the tag "reimbursable", the account "Everyday checking" and the owner "Alex":
+# Transport:Fuel, the tag "reimbursable", the accounts "Everyday checking" and "Rewards card"
+# and the owner "Alex":
 #
 #   pf owner add --name "Alex"
 #   pf account add --name "Everyday checking" --type checking
+#   pf account add --name "Rewards card" --type credit_card
 #   pf category add --name "Food" --kind expense
 #   pf category add --name "Coffee" --parent "Food"
 #   pf category add --name "Groceries" --parent "Food"
@@ -47,6 +49,7 @@ label = "groceries"
 match = "example market"
 category = "Food:Groceries"
 direction = "out"                 # optional: "out" (amount < 0) or "in" (amount > 0)
+account = ["Everyday checking", "Rewards card"]  # optional: only these accounts (a name or a list)
 
 [[rule]]
 label = "alex payroll"

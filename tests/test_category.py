@@ -401,6 +401,18 @@ def test_hostile_names_from_raw_sql_never_reach_the_terminal(pf):
     (_toml({**COFFEE, "account": "Savings"}), "rule 1 ('coffee'): no account named 'Savings'"),
     (_toml({**COFFEE, "owner": "Sam"}), "rule 1 ('coffee'): no owner named 'Sam'"),
     (_toml({**COFFEE, "direction": "both"}), "rule 1 ('coffee'): 'direction' must be"),
+    (_toml({**COFFEE, "account": []}), "rule 1 ('coffee'): 'account' must be an account name "
+     "or an array"),
+    (_toml({**COFFEE, "account": ["Card", 1]}), "rule 1 ('coffee'): 'account' must be an "
+     "account name or an array"),
+    (_toml({**COFFEE, "account": ["Card", " "]}), "rule 1 ('coffee'): 'account' must be an "
+     "account name or an array"),
+    (_toml({**COFFEE, "account": 5}), "rule 1 ('coffee'): 'account' must be an account name "
+     "or an array"),
+    (_toml(COFFEE).replace("[[rule]]\n", "[[rule]]\naccount = {a = 1}\n"),
+     "rule 1 ('coffee'): 'account' must be an account name or an array"),
+    (_toml({**COFFEE, "account": ["Card", "Savings"]}),
+     "rule 1 ('coffee'): no account named 'Savings'"),
 ])
 def test_rules_file_validation(books, rules_path, text, match):
     path = rules_path(text=text)
@@ -415,6 +427,7 @@ def test_rules_file_validation(books, rules_path, text, match):
     {**COFFEE, "match": "corner" + ESC},
     {**COFFEE, "category": "Food:" + HOSTILE},
     {**COFFEE, "account": ESC},
+    {**COFFEE, "account": ["Card", ESC]},
     {**COFFEE, "direction": ESC},
     {**COFFEE, ESC + "key": "x"},
 ])
@@ -1248,7 +1261,7 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     commands = [line[len("#   pf "):] for line in EXAMPLE.read_text("utf-8").splitlines()
                 if line.startswith("#   pf ")]
-    assert len(commands) == 10
+    assert len(commands) == 11
     conn = db.connect(db_path)
     try:
         with pytest.raises(rules.RulesError):  # nothing it names exists yet
@@ -1265,6 +1278,7 @@ def test_rules_example_validates_after_the_commands_in_its_header(capsys, tmp_pa
     assert (loaded[3].min_amount, loaded[3].max_amount) == (20000, None)
     assert (loaded[4].min_amount, loaded[4].max_amount) == (None, 20000)
     assert loaded[6].needle is None
+    assert len(set(loaded[1].account_ids)) == 2
 
 
 def test_category_paths_are_case_sensitive_but_match_is_not(books, rules_path):
@@ -1395,6 +1409,60 @@ def test_matchless_rule_without_conditions_applies_nothing(books, rules_path):
     with pytest.raises(rules.RulesError, match=r"rule 2 \('b'\): missing required key 'match'"):
         _categorize(books, path)
     assert _state(books) == before
+
+
+# --- account lists (#61) ---------------------------------------------------------------------
+
+def test_rule_account_list_matches_any_listed_account(books, rules_path):
+    _categorize(books, rules_path({**COFFEE, "match": "coffee", "account": ["Checking", "Card"]}))
+    state = _state(books)
+    assert state[1] == state[4] == (2, "rule", "coffee")
+    assert all(state[t] == (None, None, None) for t in (2, 3, 5, 6))
+    _categorize(books, rules_path({**COFFEE, "match": "coffee", "account": ["Card"]}))
+    state = _state(books)
+    assert state[4] == (2, "rule", "coffee")
+    assert state[1] == (None, None, None)  # Checking is not listed: re-derived, cleared
+
+
+def test_rule_account_list_never_matches_an_unlisted_account(books, rules_path):
+    accounts.add_account(books, name="Savings", type="savings")
+    loaded = rules.load_rules(books, rules_path({**COFFEE, "account": ["Checking", "Card"]}))
+    row = dict(_row(-100, payee="corner coffee"))
+    assert [rules.matches(loaded[0], {**row, "account_id": a}) for a in (1, 2, 3)] == \
+        [True, True, False]
+
+
+def test_rule_account_single_string_unchanged(books, rules_path):
+    loaded = rules.load_rules(books, rules_path({**COFFEE, "match": "coffee", "account": "Card"}))
+    assert loaded[0].account_ids == (2,)
+    _categorize(books, rules_path({**COFFEE, "match": "coffee", "account": "Card"}))
+    state = _state(books)
+    assert state[4] == (2, "rule", "coffee") and state[1] == (None, None, None)
+
+
+def test_rule_account_one_element_list_equals_string_and_repeats_dedupe(books, rules_path):
+    one = rules.load_rules(books, rules_path({**COFFEE, "account": ["Card"]}))[0]
+    bare = rules.load_rules(books, rules_path({**COFFEE, "account": "Card"}))[0]
+    assert one == bare and one.account_ids == (2,)
+    assert rules.load_rules(books, rules_path(
+        {**COFFEE, "account": ["Card", "Card"]}))[0].account_ids == (2,)
+    assert rules.load_rules(books, rules_path(
+        {**COFFEE, "account": ["Card", "Checking", "Card"]}))[0].account_ids == (2, 1)
+
+
+def test_rule_account_list_unknown_name_applies_nothing(books, rules_path):
+    before = _state(books)
+    path = rules_path({**COFFEE, "match": "coffee", "account": ["Card", "Savings"]})
+    with pytest.raises(rules.RulesError, match=r"rule 1 \('coffee'\): no account named"):
+        _categorize(books, path)
+    assert _state(books) == before
+
+
+def test_categorize_json_rule_counts_per_rule_with_account_list(books, rules_path):
+    result = _categorize(books, rules_path(
+        {**COFFEE, "match": "coffee", "account": ["Checking", "Card"]}, MARKET))
+    assert result["rules"] == [{"label": "coffee", "matched": 2},
+                               {"label": "market", "matched": 1}]
 
 
 def test_amount_bounds_follow_each_currency_exponent(books, rules_path):
