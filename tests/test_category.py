@@ -691,6 +691,47 @@ def test_cli_categorize(pf, rules_path):
     assert out.startswith(f"categorized with rules from {path}") and "assigned 1," in out
 
 
+def test_e2e_cli_dry_run_after_narrowing_a_rule(pf, rules_path):
+    """Verify's real run (#59): narrow a tagged rule to one account through the CLI; the dry
+    run lists the changed, relabelled and manual-row tag changes, writes nothing, and its
+    counts equal the real run's, which prints no row list."""
+    assert pf("tag", "add", "--name", "trip")[0] == 0
+    path = rules_path({**COFFEE, "tags": ["trip"]}, MARKET, PAYROLL)
+    assert pf("--rules-file", path, "categorize")[0] == 0
+    assert pf("txn", "set-category", "--txn", "4", "--category", "Food")[0] == 0
+    path = rules_path({**COFFEE, "account": "Checking"},
+                      {"label": "trip2", "match": "corner coffee", "account": "Checking",
+                       "tags": ["trip"]},
+                      {**MARKET, "label": "market2", "category": "Food"}, PAYROLL)
+    conn = db.connect_readonly(pf.db_path)
+    try:
+        before = _state(conn)
+    finally:
+        conn.close()
+    rc, out, err = pf("--rules-file", path, "categorize", "--dry-run")
+    assert rc == 0 and err == ""
+    lines = out.splitlines()
+    assert lines[lines.index("  rows that would change: 3") + 1:] == [
+        "    #2  2026-01-06  Checking  Example Market - POS  "
+        "category Food:Groceries [market] -> Food [market2]",
+        "    #1  2026-01-05  Checking  CORNER COFFEE #12  tag trip coffee -> trip2",
+        "    #4  2026-01-08  Card  Corner Coffee Kiosk  tag trip coffee -> none",
+    ]
+    rc, out, _ = pf("--rules-file", path, "categorize", "--dry-run", "--json")
+    dry = json.loads(out)
+    assert [(r["txn_id"], r["category_change"]) for r in dry["rows"]] == [
+        (2, "changed"), (1, None), (4, None)]
+    conn = db.connect_readonly(pf.db_path)
+    try:
+        assert _state(conn) == before
+    finally:
+        conn.close()
+    rc, out, _ = pf("--rules-file", path, "categorize", "--json")
+    real = json.loads(out)
+    assert "rows" not in real
+    assert (real["counts"], real["tag_counts"]) == (dry["counts"], dry["tag_counts"])
+
+
 def test_cli_categorize_needs_a_valid_rules_file(pf, rules_path, monkeypatch):
     rc, _, err = pf("categorize")
     assert rc == 1 and "no rules file configured" in err
