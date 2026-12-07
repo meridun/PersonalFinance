@@ -25,7 +25,7 @@ Required:
 | `DEFAULT_BRANCH` | `dev` | integration branch — PRs target it, branches cut from it |
 | `PROD_BRANCH` | `main` | release branch — **off-limits** to all workers |
 | `WORKTREE_ROOT` | `../PersonalFinance-wt` | where issue-scoped worktrees live: issue N's worktree is `<WORKTREE_ROOT>/<N>`. With `gh-issue` it must equal `../<repo>-wt`: `sdlc.mjs` derives the root that way and takes no override |
-| `BUILD_CMD` | n/a — interpreted Python; the only setup is a virtual environment **inside the working tree**: `python -m venv .venv`, then `.venv/Scripts/python -m pip install -e ".[dev]"` (`.venv/bin/python` off Windows) for pytest and ruff. Run `pytest`, `ruff` and `pf` from that `.venv` in every command below. Never install into the main checkout's `.venv` or a global environment from a worktree: an editable install points at one tree, so a shared environment makes a worker test another issue's code | build/compile/launch the software for a real run |
+| `BUILD_CMD` | n/a — interpreted Python; the only setup is a virtual environment **inside the working tree**: `python -m venv .venv`, then `.venv/Scripts/python -m pip install -e ".[mcp,dev]"` (`.venv/bin/python` off Windows) for pytest, ruff and the `mcp` extra, the same install CI makes: without `mcp` every test that imports it is skipped, not run. Run `pytest`, `ruff` and `pf` from that `.venv` in every command below. Never install into the main checkout's `.venv` or a global environment from a worktree: an editable install points at one tree, so a shared environment makes a worker test another issue's code | build/compile/launch the software for a real run |
 | `TEST_CMD` | `pytest <targeted paths>` for the engine; `node --test test/<file>.test.mjs` for the Node tooling | targeted test run (build stage) |
 | `FULL_SUITE_CMD` | `ruff check . && pytest && npm run sync:claude-config:check && npm run check:meta-drift && npm test` — CI's steps minus the network-bound `check:doc-issue-refs` | full test suite (verify stage) |
 | `LINT_CMD` | `ruff check .` — rules and line length in `pyproject.toml` (`[tool.ruff]`); clean on `dev`, so no ratchet. Lint only: `ruff format` is not a gate | lint/format/type gate; on a repo with a lint backlog bind the ratchet (`<LINT_RATCHET_CMD>`) |
@@ -77,7 +77,7 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
   every PARK). Machine lock `.git/sdlc-maint.lock`; issue-scoped worktrees at
   `<WORKTREE_ROOT>/<issue#>`; lane tiers per `dispatch.md`'s table; shared dependency install not
   applicable (the Node side is zero-dependency, so the `node-modules` step is a no-op; each
-  worktree needs its own `.venv` with `pip install -e ".[dev]"`, per `BUILD_CMD`; `.venv/` is
+  worktree needs its own `.venv` with `pip install -e ".[mcp,dev]"`, per `BUILD_CMD`; `.venv/` is
   git-ignored, so the worktree sweep still sees a clean tree). Expected main-checkout state:
   clean, on `<DEFAULT_BRANCH>`; any uncommitted change there is unexpected and belongs in the
   digest.
