@@ -63,6 +63,17 @@ def txns(conn):
     return [tuple(r) for r in conn.execute("SELECT * FROM txn ORDER BY txn_id")]
 
 
+# The txn columns set from the wall clock (posted_on is the statement date, deterministic).
+TXN_WALL_CLOCK = frozenset({"created_at"})
+
+
+def txns_by_name(conn):
+    """Every txn row as {column: value}, minus the wall-clock columns, so two imports made
+    at different moments compare equal and a column added later is compared automatically."""
+    return [{k: r[k] for k in r.keys() if k not in TXN_WALL_CLOCK}
+            for r in conn.execute("SELECT * FROM txn ORDER BY txn_id")]
+
+
 def count(conn, table="balance_snapshot"):
     return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
@@ -288,7 +299,7 @@ def test_a_different_statement_balance_keeps_the_stored_one_and_warns(books, fx)
 
 def test_snapshots_never_create_or_change_transactions(books, fx, tmp_path):
     imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
-    with_snapshot = txns(books)
+    with_snapshot = txns_by_name(books)
     other = db.connect(tmp_path / "other.db")
     try:
         db.migrate(other)
@@ -301,8 +312,7 @@ def test_snapshots_never_create_or_change_transactions(books, fx, tmp_path):
         finally:
             importer._ledger_balance = original
         assert count(other) == 0
-        strip = [r[:-2] + r[-1:] for r in with_snapshot]  # created_at differs
-        assert [r[:-2] + r[-1:] for r in txns(other)] == strip
+        assert txns_by_name(other) == with_snapshot
     finally:
         other.close()
     before = txns(books)
