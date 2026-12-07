@@ -51,11 +51,14 @@ moved from the previous owner to the new one (a negative balance runs the other 
 gives no row). It is derived here, never stored. No opening balance is stored, so it omits one
 the history does not show. Spending and cash flow are flows and have no carried rows.
 
-**Net worth** reads balance snapshots (``balance_snapshot``), never transactions: per account,
-its latest balance on or before each date (same date: statement, then manual, then backfill),
-subtotalled by account group (:func:`accounts.effective_group`) and totalled per currency in
-Python ints. The owner filter and the household split use each account's owner on that date;
-an account closed on or before a date is out of scope on it (:func:`net_worth`).
+**Net worth** takes its balances from snapshots (``balance_snapshot``), never transactions:
+per account, its latest balance on or before each date (same date: statement, then manual,
+then backfill), subtotalled by account group (:func:`accounts.effective_group`) and totalled
+per currency in Python ints. The owner filter and the household split use each account's
+owner on that date; an account closed on or before a date is out of scope on it
+(:func:`net_worth`). At the report date each balance older than ``stale_days`` is flagged
+``stale``, and a reconciliation lists the pairs of consecutive balances that the account's
+transactions in between do not explain.
 """
 
 from __future__ import annotations
@@ -66,10 +69,11 @@ import sqlite3
 from bisect import bisect_right
 from datetime import date
 
-from . import accounts, balances, db, tags
+from . import accounts, balances, db, ledger, tags
 
 UNCATEGORIZED = "(uncategorized)"
 UNTAGGED = "(untagged)"
+STALE_DAYS = 45  # net worth: a balance older than this many days is stale
 
 _MONTH = re.compile(r"\d{4}-\d{2}")
 
@@ -301,7 +305,61 @@ _NET_WORTH_NOTES = [
     "age, so a stale balance shows how old it is",
     "an account closed on or before a date is left out on that date",
     "accounts of owners outside the household are shown separately and are not in the total",
+    "on the report date a balance older than stale_days days is flagged stale",
+    "the reconciliation compares each pair of consecutive balances with every transaction "
+    "posted after the first date up to and including the second (linked transfers included), "
+    "lists only pairs that have transactions and do not match, and skips investment, "
+    "retirement and valuation-only accounts, whose value moves without transactions",
 ]
+
+# Types whose balance moves with the market, so transactions never explain it.
+_NOT_RECONCILED_TYPES = ("investment", "retirement")
+
+
+def _reconcile(conn: sqlite3.Connection, rows: list[dict],
+               best: dict[int, dict[str, tuple[int, int, str]]],
+               snapshot_dates: dict[int, list[str]], as_of: str,
+               from_date: str | None) -> list[dict]:
+    """Pairs of consecutive chosen snapshots (d1 < d2 <= ``as_of``; d1 >= ``from_date`` when
+    given) of the accounts in ``rows`` whose transactions with d1 < posted_on <= d2 do not sum
+    to the balance change. Investment, retirement and valuation-only accounts are skipped, and
+    so is a pair with no transactions. Sums are Python ints in the account's currency."""
+    wanted = {r["account_id"]: r for r in rows
+              if r["type"] not in _NOT_RECONCILED_TYPES and not r["valuation_only"]}
+    if not wanted:
+        return []
+    ledger_dates: dict[int, list[str]] = {}
+    prefix: dict[int, list[int]] = {}
+    for r in conn.execute("SELECT t.account_id, t.posted_on, t.amount_minor FROM txn t "
+                          "JOIN account a ON a.account_id = t.account_id "
+                          "AND t.currency = a.currency ORDER BY t.account_id, t.posted_on"):
+        if r["account_id"] not in wanted:
+            continue
+        ledger_dates.setdefault(r["account_id"], []).append(r["posted_on"])
+        sums = prefix.setdefault(r["account_id"], [0])
+        sums.append(sums[-1] + r["amount_minor"])
+    found = []
+    for aid, row in wanted.items():
+        chosen = [d for d in snapshot_dates.get(aid, []) if d <= as_of]
+        dates, sums = ledger_dates.get(aid, []), prefix.get(aid, [0])
+        for d1, d2 in zip(chosen, chosen[1:], strict=False):
+            if from_date is not None and d1 < from_date:
+                continue
+            i1, i2 = bisect_right(dates, d1), bisect_right(dates, d2)
+            count, total = i2 - i1, sums[i2] - sums[i1]
+            _, b1, s1 = best[aid][d1]
+            _, b2, s2 = best[aid][d2]
+            if count == 0 or total == b2 - b1:
+                continue
+            found.append({
+                "account_id": aid, "account": row["account"], "currency": row["currency"],
+                "from_as_of": d1, "from_minor": b1, "from_source": s1,
+                "to_as_of": d2, "to_minor": b2, "to_source": s2,
+                "balance_change_minor": b2 - b1, "txn_count": count,
+                "txn_total_minor": total, "difference_minor": b2 - b1 - total,
+            })
+    found.sort(key=lambda r: (r["currency"], r["account"], r["from_as_of"]))
+    return found
 
 
 def _period_ends(start: str, end: str, every: str) -> list[str]:
@@ -320,7 +378,7 @@ def _period_ends(start: str, end: str, every: str) -> list[str]:
 
 def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str | None = None,
               from_date: str | None = None, owner: str | None = None,
-              household: list[str] | None = None) -> dict:
+              household: list[str] | None = None, stale_days: int = STALE_DAYS) -> dict:
     """What the accounts were worth on ``as_of`` (default today), with a series of earlier
     points. Read-only; balances come only from ``balance_snapshot`` (never from transactions)
     and are summed as Python ints per currency.
@@ -331,19 +389,32 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
     None means every owner) splits the accounts by their owner on P: the household's are in
     the group subtotals and the total, the others' only in ``outside_household``.
 
+    At ``as_of`` each account row also has ``stale``: True when its balance is more than
+    ``stale_days`` (default :data:`STALE_DAYS`, an integer >= 0) days old; False when it has
+    no balance. ``reconciliation`` lists, for the accounts in scope at ``as_of`` other than
+    investment, retirement and valuation-only ones, each pair of consecutive chosen snapshots
+    (d1 < d2 <= ``as_of``, d1 >= ``from_date`` when given) whose transactions with
+    d1 < ``posted_on`` <= d2 (every one, linked transfers included) do not sum to the balance
+    change; a pair with no transactions is not listed.
+
     Returns ``{"report": "net_worth", "as_of", "every", "from", "owner", "household" (sorted
     names or None), "accounts": [{"account_id", "account", "type", "currency", "group",
     "valuation_only", "owner", "household", "balance_minor", "snapshot_as_of", "source",
-    "age_days"}] (at ``as_of``, by currency, group and name; the last four None when there
-    is no balance), "currencies": [{"currency", "groups": [{"group", "subtotal_minor",
-    "account_count"}], "total_minor", "outside_household": [{"owner", "subtotal_minor"}],
-    "outside_household_minor"}] (each currency with at least one balance), "series":
-    [{"as_of", "currencies"}], "notes"}``. With ``every`` (``month`` | ``quarter``) the series
-    is each month or quarter end from ``from_date`` (else the first in-scope snapshot date)
+    "age_days", "stale"}] (at ``as_of``, by currency, group and name; the four before
+    ``stale`` None when there is no balance), "currencies": [{"currency", "groups":
+    [{"group", "subtotal_minor", "account_count"}], "total_minor", "outside_household":
+    [{"owner", "subtotal_minor"}], "outside_household_minor"}] (each currency with at least
+    one balance), "series": [{"as_of", "currencies"}], "notes", "stale_days",
+    "reconciliation": [{"account_id", "account", "currency", "from_as_of", "from_minor",
+    "from_source", "to_as_of", "to_minor", "to_source", "balance_change_minor", "txn_count",
+    "txn_total_minor", "difference_minor"}] (by currency, account name and
+    ``from_as_of``)}``. With ``every`` (``month`` | ``quarter``) the series is each month or
+    quarter end from ``from_date`` (else the first in-scope snapshot date)
     up to, but not including, ``as_of``, then ``as_of``; without it, each date from
     ``from_date`` to ``as_of`` on which an in-scope account has a snapshot.
     """
     db.require_migrated(conn)
+    stale_days = ledger._bounded_int(stale_days, "stale days", 0)
     as_of = accounts.clean_date(as_of, "--as-of date") or date.today().isoformat()
     if every is not None and every not in ("month", "quarter"):
         raise ValueError(f"every must be month or quarter, got {every!r}")
@@ -406,13 +477,14 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
                    "valuation_only": valuation_only, "owner": owner_names.get(who),
                    "household": household_ids is None or who in household_ids,
                    "balance_minor": None, "snapshot_as_of": None, "source": None,
-                   "age_days": None}
+                   "age_days": None, "stale": False}
             rows.append(row)
             if snapshot is None:
                 continue
             _, balance, source = best[aid][snapshot]
             row.update(balance_minor=balance, snapshot_as_of=snapshot, source=source,
                        age_days=(date.fromisoformat(on) - date.fromisoformat(snapshot)).days)
+            row["stale"] = row["age_days"] > stale_days
             entry = sums.setdefault(acct["currency"], ({}, {}))
             if row["household"]:
                 subtotal, count = entry[0].get(row["group"], (0, 0))
@@ -450,7 +522,8 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
         "accounts": rows, "currencies": currencies,
         "series": [{"as_of": p, "currencies": currencies if p == as_of else point(p)[1]}
                    for p in points],
-        "notes": list(_NET_WORTH_NOTES),
+        "notes": list(_NET_WORTH_NOTES), "stale_days": stale_days,
+        "reconciliation": _reconcile(conn, rows, best, snapshot_dates, as_of, from_date),
     }
 
 

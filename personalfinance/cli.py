@@ -4,7 +4,7 @@ Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set
 owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|set-owner|set-category|set-tags, transfer candidates|confirm|unlink|list, batch
-list|lookup|record-filed, balance add|remove|list, report
+list|lookup|record-filed, balance add|remove|list|backfill, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
@@ -946,7 +946,7 @@ def _cmd_report_net_worth(args: argparse.Namespace) -> int:
     try:
         result = reports.net_worth(conn, as_of=args.as_of, every=args.every,
                                    from_date=args.from_date, owner=args.owner,
-                                   household=args.household)
+                                   household=args.household, stale_days=args.stale_days)
     finally:
         conn.close()
     if args.json:
@@ -979,10 +979,20 @@ def _cmd_report_net_worth(args: argparse.Namespace) -> int:
                     amount = money.format_minor(a["balance_minor"], currency)
                     when = (f"snapshot {a['snapshot_as_of']} ({a['source']}, "
                             f"{a['age_days']} days)")
-                print(f"    {amount:>14}  {sanitize_text(a['account'])}  {when}{outside}")
+                stale = "  stale" if a["stale"] else ""
+                print(f"    {amount:>14}  {sanitize_text(a['account'])}  {when}{outside}"
+                      f"{stale}")
         for o in entry["outside_household"] if entry else []:
             print(f"  outside household: {sanitize_text(o['owner'])}  "
                   f"{money.format_minor(o['subtotal_minor'], currency)}")
+    if result["reconciliation"]:
+        print("reconciliation (balances that transactions do not explain):")
+    for r in result["reconciliation"]:
+        c = r["currency"]
+        print(f"  {sanitize_text(r['account'])}  {r['from_as_of']} -> {r['to_as_of']}  "
+              f"balance change {money.format_minor(r['balance_change_minor'], c)}  "
+              f"transactions {money.format_minor(r['txn_total_minor'], c)} ({r['txn_count']})"
+              f"  difference {money.format_minor(r['difference_minor'], c)} {c}")
     if result["series"]:
         print("series:")
     for p in result["series"]:
@@ -1081,6 +1091,30 @@ def _cmd_balance_remove(args: argparse.Namespace) -> int:
           f"{money.format_minor(removed['balance_minor'], removed['currency'])} "
           f"{removed['currency']} for {sanitize_text(removed['account'])!r} on "
           f"{removed['as_of']}")
+    return 0
+
+
+def _cmd_balance_backfill(args: argparse.Namespace) -> int:
+    # Read-write even for a dry run: the dry run takes the write lock and rolls back.
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = balances.backfill(conn, args.file, apply=args.apply)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    applied = result["applied"]
+    print("backfill applied" if applied else "dry run - nothing recorded (run again with --apply)")
+    print(f"{'recorded' if applied else 'would record'} {len(result['recorded'])}")
+    print(f"unchanged {len(result['unchanged'])}")
+    print(f"conflicts {len(result['conflicts'])}")
+    print(f"duplicate rows {result['duplicate_rows']}")
+    for c in result["conflicts"]:
+        cur = c["currency"]
+        print(f"conflict: line {c['line']}  {sanitize_text(c['account'])}  {c['as_of']}  "
+              f"file {money.format_minor(c['balance_minor'], cur)}  "
+              f"stored {money.format_minor(c['existing_minor'], cur)} {cur} - stored value kept")
     return 0
 
 
@@ -1482,6 +1516,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", help="only this account (name)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_balance_list)
+    p = balance_sub.add_parser("backfill", help="load historical balances from a CSV file "
+                               "(account,date,balance) as backfill snapshots; a dry run unless "
+                               "--apply, and a bad row loads nothing")
+    p.add_argument("file", help="CSV file with the header account,date,balance")
+    p.add_argument("--apply", action="store_true",
+                   help="record the balances (default: a dry run that records nothing)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_balance_backfill)
 
     p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
     report_sub = p_report.add_subparsers(dest="report_command", required=True)
@@ -1524,6 +1566,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--owner", help="only this owner's accounts (the owner on each date)")
     p.add_argument("--household", nargs="+", metavar="NAME",
                    help="the owners that make up the total; the others are shown separately")
+    p.add_argument("--stale-days", dest="stale_days", type=int, default=reports.STALE_DAYS,
+                   metavar="DAYS",
+                   help=f"flag a balance older than DAYS days (default {reports.STALE_DAYS})")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_report_net_worth)
 

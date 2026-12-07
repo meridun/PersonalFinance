@@ -159,8 +159,25 @@ from transactions, and it never creates or changes one.
   passed to `import_extraction`), recorded
   inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
   record none. `manual`: `pf balance add --account --date --amount` (amount in the account's
-  currency, ledger sign, date not in the future). `backfill` is reserved for a later historical
-  balance import.
+  currency, ledger sign, date not in the future). `backfill`: `pf balance backfill FILE
+  [--apply] [--json]` (below).
+- **Backfill.** A one-time, owner-run load of historical balances from a CSV file, CLI-only (no
+  MCP tool) and a dry run unless `--apply`. The file is UTF-8 (a BOM allowed, undecodable bytes
+  refused), at most 5 MB and 10 000 data rows, fields at most 1000 characters; its header is
+  exactly `account,date,balance` (any case, trimmed), blank lines are skipped and every other
+  row has exactly three fields. Each row names an existing account, a real ISO date not in the
+  future and a balance in the account's currency, parsed by `money.parse_amount` into minor
+  units (ledger sign, never REAL). The file is read and checked before any database work, then
+  every row is validated inside one `BEGIN IMMEDIATE` before the first write: any bad row (an
+  unknown account, a bad or future date, an amount the currency refuses, the same account and
+  date with a different balance on two lines) fails naming its line and records nothing, even
+  with `--apply`. An identical repeated line is collapsed and counted as a duplicate row. Rows
+  are recorded as `backfill` snapshots; a different balance for a stored (account, date,
+  `backfill`) key is reported as a conflict and the stored value is kept (it is not an error;
+  correct it with `pf balance remove --source backfill`, then run the file again), and the same
+  value is `unchanged`. A `statement` or `manual` row on the same date is not a conflict: the
+  report's same-date precedence decides. A dry run rolls back. The report (`--json`: the same
+  dict) lists what was (or would be) recorded, unchanged rows and conflicts.
 - **Never overwritten.** At most one row per account, date and source, and the first one wins.
   A different balance for a taken key is refused (hand entry) or kept with a warning (import);
   the same value is a no-op. Triggers refuse every update and every replace.
@@ -326,8 +343,9 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   naming the account, with no transaction ids; a negative balance runs from the new owner to
   the old). Spending and cash flow are flows and have no carried rows.
 - **`pf report net-worth [--as-of DATE] [--every month|quarter] [--from DATE] [--owner NAME]
-  [--household NAME ...]`** (MCP `report_net_worth`, parameters `as_of`, `every`,
-  `from_date`, `owner`, `household`) reads balance snapshots, never transactions. Per account in
+  [--household NAME ...] [--stale-days DAYS]`** (MCP `report_net_worth`, parameters `as_of`,
+  `every`, `from_date`, `owner`, `household`, `stale_days`) takes its balances from balance
+  snapshots, never from transactions. Per account in
   scope on a date (not closed on or before it; with `--owner`, the owner on that date is that
   owner): its latest balance on or before the date (same date: statement, then manual, then
   backfill) with that balance's own date, source and age in days, or "no balance", which
@@ -342,6 +360,17 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   (per call; nothing is stored). The `series` is each month or quarter end from `--from` (else
   the first in-scope balance date) up to `--as-of`, then `--as-of` itself; without `--every`,
   each date from `--from` on which an in-scope account has a balance.
+  **Staleness:** at `--as-of` each account is flagged `stale` when its balance is more than
+  `--stale-days` (default 45, at least 0; a negative value is refused) days old; an account
+  with no balance is not stale. **Reconciliation:** for each account in scope at `--as-of`
+  other than investment, retirement and valuation-only ones (their value moves with the
+  market, without transactions), each pair of consecutive balances d1 < d2 on or before
+  `--as-of` (d1 on or after `--from` when given; the same-date precedence winner on each date)
+  is compared with the sum of every transaction on the account with d1 < `posted_on` <= d2
+  (a balance is end of day; linked transfers, refunds and every category included). A pair is
+  listed in `reconciliation` only when it has transactions and they do not sum to the balance
+  change (missing or duplicated rows), with both balances, the change, the transaction count
+  and total, and the difference; sums are Python ints per currency.
 
 ## Categories and rules
 
