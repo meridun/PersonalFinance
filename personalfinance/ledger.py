@@ -270,7 +270,9 @@ def set_txn_tags(conn: sqlite3.Connection, *, txn_ids: list[int], add: list[str]
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
-    """Import batches, newest first, with ``txn_count`` and the ``accounts`` their rows are in.
+    """Import batches, newest first, with ``txn_count``, the ``accounts`` their rows are in
+    and ``account``, the account the batch was imported into (None when unknown: a batch from
+    before migration 012 with no rows).
 
     A batch whose every row was a duplicate has ``txn_count`` 0 and no accounts: it records
     only that the file was seen.
@@ -279,7 +281,8 @@ def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
     batches = [
         dict(row) for row in conn.execute(
             "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
-            "b.source_sha256, COUNT(t.txn_id) AS txn_count FROM import_batch b "
+            "b.source_sha256, a.name AS account, COUNT(t.txn_id) AS txn_count "
+            "FROM import_batch b LEFT JOIN account a ON a.account_id = b.account_id "
             "LEFT JOIN txn t ON t.import_batch_id = b.import_batch_id "
             "GROUP BY b.import_batch_id ORDER BY b.import_batch_id DESC"
         ).fetchall()
@@ -322,7 +325,8 @@ def _batch_id(value: object, suffix: str = "") -> int:
 def _batch_ref_row(conn: sqlite3.Connection, batch_id: int) -> dict | None:
     row = conn.execute(
         "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
-        "b.source_sha256, r.ref_value AS filingcabinet_sha256 FROM import_batch b "
+        "b.source_sha256, a.name AS account, r.ref_value AS filingcabinet_sha256 "
+        "FROM import_batch b LEFT JOIN account a ON a.account_id = b.account_id "
         "LEFT JOIN external_ref r ON r.entity_type = 'import_batch' "
         "AND r.entity_id = b.import_batch_id AND r.system = ? AND r.ref_kind = ? "
         "WHERE b.import_batch_id = ? ORDER BY r.external_ref_id LIMIT 1",
@@ -359,32 +363,62 @@ def record_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dic
 
 
 def lookup_import_batch(conn: sqlite3.Connection, *, batch_id: int | None = None,
-                        sha256: str | None = None) -> dict:
+                        sha256: str | None = None, account: str | None = None) -> dict:
     """An import batch and its FilingCabinet reference, by batch id or by document sha256
-    (exactly one). By sha256 only a recorded reference matches, never the bare file hash."""
+    (exactly one). By sha256 only a recorded reference matches, never the bare file hash.
+
+    One document may hold statements for several accounts, each imported as its own batch
+    (#58), so a sha256 can be linked to several batches. ``account`` (an existing account's
+    name; sha256 lookups only) keeps the batch imported into that account. When more than one
+    batch remains, the lookup is refused naming each batch and its account - it never picks
+    one."""
     db.require_migrated(conn)
     if (batch_id is None) == (sha256 is None):
         raise ValueError("look up by exactly one of batch id or sha256")
     if batch_id is not None:
+        if account is not None:
+            raise ValueError("account applies only to a sha256 lookup")
         batch_id = _batch_id(batch_id)
         row = _batch_ref_row(conn, batch_id)
         if row is None:
             raise ValueError(f"no import batch #{batch_id} - see `pf batch list`")
         return row
     sha = _normalize_sha256(sha256)
-    ref = conn.execute(
-        "SELECT entity_id FROM external_ref WHERE system = ? AND ref_kind = ? "
-        "AND ref_value = ? AND entity_type = 'import_batch' ORDER BY external_ref_id LIMIT 1",
-        (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha),
-    ).fetchone()
-    row = _batch_ref_row(conn, ref["entity_id"]) if ref is not None else None
-    if row is None:
-        message = f"no import batch is linked to FilingCabinet document {sha}"
-        same = conn.execute("SELECT import_batch_id FROM import_batch WHERE source_sha256 = ?",
-                            (sha,)).fetchone()
-        if same is not None:
-            message += (f"; batch #{same['import_batch_id']} has this file's hash but no "
-                        "FilingCabinet reference yet")
-        raise ValueError(message)
-    return row
+    name = None
+    if account is not None:
+        name = accounts.clean_name(account, "account name")
+        accounts._account_id(conn, name)  # an unknown account is refused
+    linked = [row for row in (_batch_ref_row(conn, r["entity_id"]) for r in conn.execute(
+        "SELECT DISTINCT entity_id FROM external_ref WHERE system = ? AND ref_kind = ? "
+        "AND ref_value = ? AND entity_type = 'import_batch' ORDER BY entity_id",
+        (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha))) if row is not None]
+    matches = [row for row in linked if name is None or row["account"] == name]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError(f"FilingCabinet document {sha} is linked to batches "
+                         f"{_batch_list(matches)} - pass account to choose one")
+    whose = f" of account {name!r}" if name is not None else ""
+    message = f"no import batch{whose} is linked to FilingCabinet document {sha}"
+    linked_ids = {row["import_batch_id"] for row in linked}
+    same = [r["import_batch_id"] for r in conn.execute(
+        "SELECT b.import_batch_id FROM import_batch b LEFT JOIN account a "
+        "ON a.account_id = b.account_id WHERE b.source_sha256 = ? AND (? IS NULL OR a.name = ?) "
+        "ORDER BY b.import_batch_id", (sha, name, name))
+        if r["import_batch_id"] not in linked_ids]
+    if len(same) == 1:
+        message += f"; batch #{same[0]} has this file's hash but no FilingCabinet reference yet"
+    elif same:
+        message += (f"; batches {', '.join(f'#{i}' for i in same)} have this file's hash but "
+                    "no FilingCabinet reference yet")
+    if linked:
+        message += f"; linked: {_batch_list(linked)}"
+    raise ValueError(message)
 
+
+def _batch_list(rows: list[dict]) -> str:
+    """``#a ('Name'), #b (account unknown)`` for a refusal message."""
+    return ", ".join(
+        f"#{r['import_batch_id']} "
+        + (f"({r['account']!r})" if r["account"] is not None else "(account unknown)")
+        for r in rows)

@@ -1066,14 +1066,16 @@ def _cmd_batch_record_filed(args: argparse.Namespace) -> int:
 def _cmd_batch_lookup(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
-        b = ledger.lookup_import_batch(conn, batch_id=args.batch, sha256=args.sha256)
+        b = ledger.lookup_import_batch(conn, batch_id=args.batch, sha256=args.sha256,
+                                       account=args.account)
     finally:
         conn.close()
     if args.json:
         print(json.dumps(b, indent=2))
         return 0
+    account = sanitize_text(b["account"]) if b["account"] is not None else "account unknown"
     print(f"#{b['import_batch_id']}  {b['imported_at']}  {b['format']}  "
-          f"{sanitize_text(b['original_filename'] or '')}  "
+          f"{sanitize_text(b['original_filename'] or '')}  {account}  "
           f"filingcabinet: {b['filingcabinet_sha256'] or 'not recorded'}")
     return 0
 
@@ -1580,6 +1582,9 @@ def build_parser() -> argparse.ArgumentParser:
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--batch", type=int, help="import batch id")
     which.add_argument("--sha256", help="a FilingCabinet document's sha256")
+    p.add_argument("--account", metavar="NAME",
+                   help="with --sha256: the account whose batch to show, when one document "
+                        "was imported for several accounts")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_lookup)
 

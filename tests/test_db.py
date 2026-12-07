@@ -10,7 +10,8 @@ ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "004_category_source.sql", "005_transfer_link.sql",
                   "006_account_rebind.sql", "007_tag.sql",
                   "008_balance.sql", "009_investment.sql", "010_account_group.sql",
-                  "011_balance_document.sql"]
+                  "011_balance_document.sql",
+                  "012_import_batch_account.sql"]
 
 
 def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
@@ -77,8 +78,8 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
-    assert result["schema_version"] == "011_balance_document.sql"
-    assert result["migrations_applied"] == 11
+    assert result["schema_version"] == "012_import_batch_account.sql"
+    assert result["migrations_applied"] == 12
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
 
@@ -180,5 +181,118 @@ def test_migration_009_on_a_populated_008_database(tmp_path, db_path):
         assert conn.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 0
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+
+# --- the foreign-keys-off opt-in (#58) ------------------------------------------------------
+
+_PARENT_CHILD = ("CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT);\n"
+                 "CREATE TABLE child (id INTEGER PRIMARY KEY,\n"
+                 "                    parent_id INTEGER REFERENCES parent(id));\n"
+                 "INSERT INTO parent (id, v) VALUES (1, 'a');\n"
+                 "INSERT INTO child (id, parent_id) VALUES (1, 1);\n")
+
+
+def _rebuild(keep_parent_row: bool = True) -> str:
+    """A directive migration rebuilding ``parent`` (the documented SQLite procedure)."""
+    copy = "INSERT INTO parent_new SELECT id, v, NULL FROM parent;\n" if keep_parent_row else ""
+    return (f"{db.FOREIGN_KEYS_OFF_DIRECTIVE}\n"
+            "CREATE TABLE parent_new (id INTEGER PRIMARY KEY, v TEXT, w TEXT);\n"
+            + copy
+            + "DROP TABLE parent;\n"
+            "ALTER TABLE parent_new RENAME TO parent;\n")
+
+
+def _migs(tmp_path, files):
+    mig = tmp_path / "migs"
+    mig.mkdir(exist_ok=True)
+    for name, text in files.items():
+        (mig / name).write_text(text, encoding="utf-8")
+    return mig
+
+
+def test_directive_rebuild_applies_and_is_recorded(tmp_path, db_path):
+    mig = _migs(tmp_path, {"001_a.sql": _PARENT_CHILD, "002_rebuild.sql": _rebuild()})
+    conn = db.connect(db_path)
+    try:
+        assert db.migrate(conn, mig) == ["001_a.sql", "002_rebuild.sql"]
+        assert db.applied_versions(conn) == ["001_a.sql", "002_rebuild.sql"]
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(parent)")]
+        assert cols == ["id", "v", "w"]
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute("INSERT INTO child (id, parent_id) VALUES (2, 99)")
+    finally:
+        conn.close()
+
+
+def test_directive_migration_with_a_violation_fails_and_changes_nothing(tmp_path, db_path):
+    mig = _migs(tmp_path, {"001_a.sql": _PARENT_CHILD})
+    conn = db.connect(db_path)
+    try:
+        db.migrate(conn, mig)
+        before = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master")}
+        _migs(tmp_path, {"002_rebuild.sql": _rebuild(keep_parent_row=False)})
+        with pytest.raises(db.DbError, match=r"migration 002_rebuild.sql failed: foreign key "
+                                             r"check found 1 violation\(s\) in child"):
+            db.migrate(conn, mig)
+        assert db.applied_versions(conn) == ["001_a.sql"]
+        after = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master")}
+        assert after == before
+        assert [tuple(r) for r in conn.execute("SELECT id, v FROM parent")] == [(1, "a")]
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+
+def test_directive_migration_with_a_failing_script_restores_foreign_keys(tmp_path, db_path):
+    mig = _migs(tmp_path, {"001_a.sql": _PARENT_CHILD,
+                           "002_bad.sql": f"{db.FOREIGN_KEYS_OFF_DIRECTIVE}\n"
+                                          "CREATE TABLE half (v TEXT);\nTHIS IS NOT SQL;\n"})
+    conn = db.connect(db_path)
+    try:
+        with pytest.raises(db.DbError, match="002_bad.sql"):
+            db.migrate(conn, mig)
+        assert db.applied_versions(conn) == ["001_a.sql"]
+        assert "half" not in {r["name"] for r in conn.execute("SELECT name FROM sqlite_master")}
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_migration_without_the_directive_keeps_foreign_keys_on(tmp_path, db_path):
+    # The same rebuild minus the directive fails as before: DROP TABLE of a referenced table
+    # is refused with foreign keys on.
+    plain = _rebuild().replace(db.FOREIGN_KEYS_OFF_DIRECTIVE + "\n", "")
+    mig = _migs(tmp_path, {"001_a.sql": _PARENT_CHILD, "002_plain.sql": plain})
+    conn = db.connect(db_path)
+    try:
+        with pytest.raises(db.DbError, match="002_plain.sql failed: FOREIGN KEY"):
+            db.migrate(conn, mig)
+        assert db.applied_versions(conn) == ["001_a.sql"]
+    finally:
+        conn.close()
+
+
+def test_directive_migration_in_an_open_transaction_fails_and_changes_nothing(tmp_path,
+                                                                            db_path):
+    mig = _migs(tmp_path, {"001_a.sql": _PARENT_CHILD})
+    conn = db.connect(db_path)
+    try:
+        db.migrate(conn, mig)
+        _migs(tmp_path, {"002_rebuild.sql": _rebuild()})
+        conn.execute("BEGIN")
+        with pytest.raises(db.DbError, match="migration 002_rebuild.sql failed: could not "
+                                             r"switch foreign keys off \(a transaction is open\)"):
+            db.migrate(conn, mig)
+        conn.execute("ROLLBACK")
+        assert db.applied_versions(conn) == ["001_a.sql"]
+        assert [r["name"] for r in conn.execute("PRAGMA table_info(parent)")] == ["id", "v"]
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     finally:
         conn.close()

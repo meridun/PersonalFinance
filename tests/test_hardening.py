@@ -336,12 +336,13 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["import_extraction"].inputSchema["properties"]) == {
         "document", "account", "rows", "dry_run", "currency", "period_start", "period_end",
         "opening_balance", "closing_balance", "period_total"}
-    # A FilingCabinet reference is recorded and looked up by batch id and sha256 only: no
-    # file or path parameter, so the tools never read, move or delete an inbox file.
+    # A FilingCabinet reference is recorded and looked up by batch id and sha256 only (the
+    # lookup may add an account name to choose among batches sharing a document): no file or
+    # path parameter, so the tools never read, move or delete an inbox file.
     assert set(tools["import_batch_record_filed"].inputSchema["properties"]) == {
         "batch_id", "sha256"}
     assert set(tools["import_batch_lookup"].inputSchema["properties"]) == {
-        "batch_id", "sha256"}
+        "batch_id", "sha256", "account"}
     # A balance's FilingCabinet reference is attached and looked up by names, a date, a
     # source, a sha256 and a note only; detaching one stays CLI-only.
     assert set(tools["balance_record_filed"].inputSchema["properties"]) == {

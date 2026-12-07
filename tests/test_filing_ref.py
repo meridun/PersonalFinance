@@ -131,12 +131,98 @@ def test_lookup_by_sha256_without_ref_is_not_linked_and_names_the_batch(batch):
         exc.value)
 
 
+SUB_A = {"rows": [{"posted_on": "2026-01-05", "amount": "-1.00", "description": "Fee"}]}
+SUB_B = {"rows": [{"posted_on": "2026-01-06", "amount": "2.00", "description": "Interest"}]}
+
+
+@pytest.fixture()
+def shared(conn, tmp_path):
+    """#58: one fabricated document imported by extraction for two accounts:
+    (conn, batch id for Checking, batch id for Savings, the document's sha256)."""
+    accounts.add_account(conn, name="Checking", type="checking")
+    accounts.add_account(conn, name="Savings", type="savings")
+    doc = tmp_path / "two_statements.pdf"
+    doc.write_bytes(b"%PDF-1.4\n% fabricated two-account statement\n")
+    ids = [importer.import_extraction(conn, doc, account=name, submission=sub)
+           ["import_batch_id"] for name, sub in (("Checking", SUB_A), ("Savings", SUB_B))]
+    return conn, ids[0], ids[1], hashlib.sha256(doc.read_bytes()).hexdigest()
+
+
+def test_lookup_of_a_shared_document_never_picks_one(shared):
+    conn, a, b, sha = shared
+    for bid in (a, b):
+        assert ledger.record_filed(conn, batch_id=bid, sha256=sha)["recorded"] is True
+    with pytest.raises(ValueError, match="pass account") as exc:
+        ledger.lookup_import_batch(conn, sha256=sha)
+    assert f"#{a} ('Checking')" in str(exc.value) and f"#{b} ('Savings')" in str(exc.value)
+    found = ledger.lookup_import_batch(conn, sha256=sha, account="Savings")
+    assert found["import_batch_id"] == b and found["account"] == "Savings"
+    assert found["filingcabinet_sha256"] == sha
+    assert ledger.lookup_import_batch(conn, sha256=sha, account="Checking")[
+        "import_batch_id"] == a
+    assert ledger.lookup_import_batch(conn, batch_id=a)["account"] == "Checking"
+
+
+def test_lookup_of_a_shared_document_with_one_reference(shared):
+    conn, a, b, sha = shared
+    ledger.record_filed(conn, batch_id=a, sha256=sha)
+    assert ledger.lookup_import_batch(conn, sha256=sha)["import_batch_id"] == a
+    with pytest.raises(ValueError, match="no import batch of account 'Savings' is linked") as exc:
+        ledger.lookup_import_batch(conn, sha256=sha, account="Savings")
+    assert f"batch #{b} has this file's hash but no FilingCabinet reference yet" in str(
+        exc.value)
+
+
+def test_lookup_of_a_shared_document_without_references_lists_every_batch(shared):
+    conn, a, b, sha = shared
+    with pytest.raises(ValueError, match="no import batch is linked") as exc:
+        ledger.lookup_import_batch(conn, sha256=sha)
+    assert f"batches #{a}, #{b} have this file's hash but no FilingCabinet reference yet" in \
+        str(exc.value)
+
+
+def test_lookup_account_refusals(shared):
+    conn, a, b, sha = shared
+    with pytest.raises(ValueError, match="account applies only to a sha256 lookup"):
+        ledger.lookup_import_batch(conn, batch_id=a, account="Checking")
+    with pytest.raises(ValueError, match="no account named 'Nope'"):
+        ledger.lookup_import_batch(conn, sha256=sha, account="Nope")
+
+
+def test_batch_list_names_the_recorded_account(shared):
+    conn, a, b, sha = shared
+    rows = {r["import_batch_id"]: r for r in ledger.list_import_batches(conn)}
+    assert (rows[a]["account"], rows[b]["account"]) == ("Checking", "Savings")
+    assert rows[a]["source_sha256"] == rows[b]["source_sha256"] == sha
+
+
+def test_cli_and_mcp_lookup_take_an_account(shared, db_path, capsys):
+    conn, a, b, sha = shared
+    for bid in (a, b):
+        ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    rc, _, err = run(capsys, "--db", db_path, "batch", "lookup", "--sha256", sha)
+    assert rc == 1 and "pass account" in err
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "lookup", "--sha256", sha,
+                     "--account", "Savings")
+    assert rc == 0 and f"#{b}  " in out and "Savings" in out
+    rc, out, _ = run(capsys, "--db", db_path, "batch", "lookup", "--sha256", sha,
+                     "--account", "Savings", "--json")
+    assert rc == 0
+    assert json.loads(out) == ledger.lookup_import_batch(conn, sha256=sha, account="Savings")
+    assert mcp_server.import_batch_lookup(conn, sha256=sha, account="Checking")[
+        "import_batch_id"] == a
+    with pytest.raises(mcp_server.ToolError, match="pass account"):
+        mcp_server.import_batch_lookup(conn, sha256=sha)
+
+
 def test_no_file_or_path_parameters():
     # AC4: nothing in this feature reads, moves or deletes inbox files.
     for fn in (ledger.record_filed, ledger.lookup_import_batch,
                mcp_server.import_batch_record_filed, mcp_server.import_batch_lookup):
         params = set(inspect.signature(fn).parameters) - {"conn"}
-        assert params == {"batch_id", "sha256"}
+        lookup = fn in (ledger.lookup_import_batch, mcp_server.import_batch_lookup)
+        assert params == ({"batch_id", "sha256", "account"} if lookup
+                          else {"batch_id", "sha256"})
 
 
 # --- CLI ----------------------------------------------------------------------------------
@@ -230,7 +316,7 @@ def test_mcp_tool_schemas_and_annotations():
 
     tools = {t.name: t for t in asyncio.run(mcp_server.build_server().list_tools())}
     lookup, record = tools["import_batch_lookup"], tools["import_batch_record_filed"]
-    assert set(lookup.inputSchema["properties"]) == {"batch_id", "sha256"}
+    assert set(lookup.inputSchema["properties"]) == {"batch_id", "sha256", "account"}
     assert set(record.inputSchema["properties"]) == {"batch_id", "sha256"}
     assert lookup.annotations.readOnlyHint is True
     assert record.annotations.readOnlyHint is False

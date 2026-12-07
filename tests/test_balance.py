@@ -87,7 +87,7 @@ def test_table_is_strict_and_not_a_core_table(conn):
                        ).fetchone()[0]
     assert "STRICT" in sql
     assert "balance_snapshot" not in db.CORE_TABLES
-    assert db.applied_versions(conn)[-1] == "011_balance_document.sql"
+    assert db.applied_versions(conn)[-1] == "012_import_batch_account.sql"
 
 
 def test_migration_008_on_a_populated_007_database(tmp_path, db_path):

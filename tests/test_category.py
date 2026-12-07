@@ -148,7 +148,8 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
         assert db.migrate(conn) == ["004_category_source.sql", "005_transfer_link.sql",
                                     "006_account_rebind.sql", "007_tag.sql",
                                     "008_balance.sql", "009_investment.sql",
-                                    "010_account_group.sql", "011_balance_document.sql"]
+                                    "010_account_group.sql", "011_balance_document.sql",
+                                    "012_import_batch_account.sql"]
 
         for t in tables:
             after = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]

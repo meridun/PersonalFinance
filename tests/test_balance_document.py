@@ -67,7 +67,7 @@ def test_migration_011_on_a_populated_010_database(tmp_path, db_path):
     migs = tmp_path / "migs010"
     migs.mkdir()
     for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("0*.sql")):
-        if path.name != MIGRATION:
+        if path.name < MIGRATION:
             shutil.copy(path, migs)
     conn = db.connect(db_path)
     try:

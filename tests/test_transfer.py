@@ -58,7 +58,7 @@ def _pairs(result):
 # --- migration ------------------------------------------------------------------------------
 
 def test_migrate_applies_005(conn):
-    assert db.applied_versions(conn)[-1] == "011_balance_document.sql"
+    assert db.applied_versions(conn)[-1] == "012_import_batch_account.sql"
     names = {(r["type"], r["name"]) for r in conn.execute(
         "SELECT type, name FROM sqlite_master")}
     assert {("table", "transfer_link"), ("trigger", "transfer_link_insert_guard"),
@@ -85,7 +85,7 @@ def test_migration_from_a_populated_004_database(tmp_path, db_path):
         assert db.migrate(conn) == ["005_transfer_link.sql", "006_account_rebind.sql",
                                     "007_tag.sql", "008_balance.sql",
                                     "009_investment.sql", "010_account_group.sql",
-                                    "011_balance_document.sql"]
+                                    "011_balance_document.sql", "012_import_batch_account.sql"]
         assert _txn_state(conn) == before
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

@@ -6,7 +6,8 @@ file is read by :func:`import_csv` through a named mapping profile (:mod:`person
 and every other file by :func:`import_ofx`. The OFX pipeline:
 
 1. **File identity.** The sha256 of the file's bytes; a hash already in
-   ``import_batch.source_sha256`` returns ``already_imported`` and writes nothing.
+   ``import_batch.source_sha256`` returns ``already_imported`` and writes nothing, whatever
+   the account (:func:`_prior_batch`). Every batch records the account it was imported into.
 2. **Parse** with :mod:`personalfinance.ofx` (untrusted input; bounded and strict). The file
    must hold exactly one statement: bank, credit card or investment.
 3. **Guards, all before any write:** the statement currency equals the account's; a
@@ -75,9 +76,11 @@ shared by both formats.
 
 **Agent extraction** (:func:`import_extraction`) covers accounts with no download: an agent reads
 a statement document and submits its rows (:mod:`personalfinance.extraction`). The document is
-only hashed, as the batch identity; the rows are validated, must reconcile with any stated
-totals, are keyed ``ext:<hash of date, amount and normalised description>#<occurrence>``, and
-go through the same write transaction as ``format = 'extraction'`` with no account binding.
+only hashed; the batch identity is (document sha256, account), so one document holding
+statements for several accounts imports once per account, and the batches share its hash. The
+rows are validated, must reconcile with any stated totals, are keyed ``ext:<hash of date,
+amount and normalised description>#<occurrence>``, and go through the same write transaction
+as ``format = 'extraction'`` with no account binding.
 """
 
 from __future__ import annotations
@@ -662,7 +665,7 @@ def import_ofx(
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
     result = _new_result(acct, "qfx" if path.suffix.lower() == ".qfx" else "ofx", filename,
                          sha256)
-    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
     if prior is not None:
         return _already(conn, acct, result, prior)
 
@@ -714,7 +717,23 @@ def import_ofx(
                         rules_file=rules_file, result=result, note=note)
 
 
-_PRIOR_SQL = "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ?"
+def _prior_batch(conn: sqlite3.Connection, sha256: str, fmt: str,
+                 account_id: int) -> sqlite3.Row | None:
+    """The batch that makes this import ``already_imported``, or None.
+
+    A file format (OFX, QFX, CSV) is identified by its hash alone: any batch with it matches.
+    An extraction is identified by (hash, account): a batch with the hash matches when it is a
+    file-format batch, an extraction for ``account_id``, or a legacy extraction whose account
+    is unknown (NULL, from before migration 012 - matched, as before, so it is never imported
+    twice). The lowest batch id wins."""
+    if fmt != "extraction":
+        return conn.execute(
+            "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ? "
+            "ORDER BY import_batch_id LIMIT 1", (sha256,)).fetchone()
+    return conn.execute(
+        "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ? "
+        "AND (format <> 'extraction' OR account_id IS NULL OR account_id = ?) "
+        "ORDER BY import_batch_id LIMIT 1", (sha256, account_id)).fetchone()
 
 
 def _check_avail_cash(avail_cash: str | None) -> None:
@@ -793,7 +812,7 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
     rules, committed together or rolled back (always on a dry run)."""
     conn.execute("BEGIN IMMEDIATE")
     try:
-        prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+        prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
         if prior is not None:  # another importer won the race
             conn.rollback()
             return _already(conn, acct, result, prior)
@@ -802,9 +821,9 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
             result["rebind_note"] = dict(note)
         now = db.utc_now()
         batch_id = conn.execute(
-            "INSERT INTO import_batch (source_sha256, format, original_filename, imported_at) "
-            "VALUES (?, ?, ?, ?)",
-            (sha256, result["format"], filename, now),
+            "INSERT INTO import_batch (source_sha256, format, original_filename, imported_at, "
+            "account_id) VALUES (?, ?, ?, ?, ?)",
+            (sha256, result["format"], filename, now, acct["account_id"]),
         ).lastrowid
         counts = result["counts"]
         rows_new = []
@@ -958,7 +977,7 @@ def import_csv(
     note = _rebind_note(rebind_account, rebind_label, rebind_from)
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
     result = _new_result(acct, "csv", filename, sha256)
-    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
     if prior is not None:
         return _already(conn, acct, result, prior)
 
@@ -1048,8 +1067,11 @@ def import_extraction(
 ) -> dict:
     """Import the rows an agent extracted from one statement document into ``account``.
 
-    The document is only hashed (its sha256 is the batch identity), never parsed; the rows
-    come from ``submission``, validated and reconciled by :mod:`personalfinance.extraction`.
+    The document is only hashed, never parsed; the batch identity is (its sha256,
+    ``account``), so a document holding several accounts' statements imports once per account
+    (each a batch sharing the hash) and resubmitting it for the same account is
+    ``already_imported``. The rows come from ``submission``, validated and reconciled by
+    :mod:`personalfinance.extraction`.
     Same result keys, guards and refusals as :func:`import_ofx`, except: ``format`` is
     ``extraction``, ``binding`` is always ``unbound`` (no key file is read or created),
     ``currency`` is the account's, ``date_range`` is the stated period, ``ledger_balance`` is
@@ -1062,7 +1084,7 @@ def import_extraction(
     _, acct, _, sha256, filename = _identify(conn, document_path, account)
     result = _new_result(acct, "extraction", filename, sha256)
     result["reconciliation"] = None
-    prior = conn.execute(_PRIOR_SQL, (sha256,)).fetchone()
+    prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
     if prior is not None:
         return _already(conn, acct, result, prior)
 
