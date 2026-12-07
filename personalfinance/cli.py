@@ -1,7 +1,7 @@
 """`pf` / `personalfinance` command-line entry point.
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
-owner-history|unset-owner-change|binding-history, category add|list|rename, tag
+rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|set-owner|set-category|set-tags, transfer
 candidates|confirm|unlink|dismiss|undismiss|list, batch
@@ -243,6 +243,37 @@ def _cmd_account_set_group(args: argparse.Namespace) -> int:
     default = " (default)" if account["account_group"] is None else ""
     print(f"account #{account['account_id']}: {sanitize_text(account['name'])} group "
           f"{sanitize_text(account['group'])}{default}")
+    return 0
+
+
+def _cmd_account_rename(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        old = accounts.get_account(conn, accounts._account_id(conn, args.account))["name"]
+        account = accounts.rename_account(conn, account=args.account, name=args.name)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(account, indent=2))
+        return 0
+    print(f"account #{account['account_id']}: renamed {sanitize_text(old)} to "
+          f"{sanitize_text(account['name'])}")
+    return 0
+
+
+def _cmd_account_set_dates(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        account = accounts.set_account_dates(conn, account=args.account, opened_on=args.opened,
+                                             closed_on=args.closed, reopen=args.reopen)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(account, indent=2))
+        return 0
+    closed = f"closed {account['closed_on']}" if account["closed_on"] else "open"
+    print(f"account #{account['account_id']}: {sanitize_text(account['name'])} opened "
+          f"{account['opened_on'] or 'unknown'}, {closed}")
     return 0
 
 
@@ -1466,6 +1497,25 @@ def build_parser() -> argparse.ArgumentParser:
                        help="use the account type's default group again")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_account_set_group)
+
+    p = account_sub.add_parser("rename", help="rename an account (its history follows it)")
+    p.add_argument("--account", required=True, help="current name of the account")
+    p.add_argument("--name", required=True, help="the new name (must not be in use)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_account_rename)
+
+    p = account_sub.add_parser("set-dates",
+                               help="set an account's opened and/or closed date, or reopen it")
+    p.add_argument("--account", required=True, help="name of the account")
+    p.add_argument("--opened", metavar="YYYY-MM-DD",
+                   help="ISO date the account was opened (not after its earliest transaction)")
+    closing = p.add_mutually_exclusive_group()
+    closing.add_argument("--closed", metavar="YYYY-MM-DD",
+                         help="ISO date the account was closed (not before its latest "
+                         "transaction or balance); it leaves net worth from that date")
+    closing.add_argument("--reopen", action="store_true", help="clear the closed date")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_account_set_dates)
 
     p = account_sub.add_parser("binding-history",
                                help="the statement accounts an account was bound to, with "

@@ -369,6 +369,93 @@ def set_account_group(conn: sqlite3.Connection, *, account: str, group: str | No
     return get_account(conn, aid)
 
 
+def rename_account(conn: sqlite3.Connection, *, account: str, name: str) -> dict:
+    """Rename the existing ``account`` to ``name``; returns the account.
+
+    Every reference to an account is by id, so its history (transactions, balances, bindings,
+    transfer links, owner periods) follows it, and the old name is free for reuse.
+    ``ValueError`` when ``name`` is blank, unsafe, taken or already the account's name.
+    """
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    name = clean_name(name, "new account name")
+    current = conn.execute("SELECT name FROM account WHERE account_id = ?", (aid,)).fetchone()
+    if current["name"] == name:
+        raise ValueError(f"the account is already named {name!r}")
+    try:
+        with conn:
+            conn.execute("UPDATE account SET name = ? WHERE account_id = ?", (name, aid))
+    except sqlite3.IntegrityError as exc:
+        if "UNIQUE" in str(exc):
+            raise ValueError(f"an account named {name!r} already exists") from exc
+        raise ValueError(f"account rejected by the schema: {exc}") from exc
+    return get_account(conn, aid)
+
+
+def set_account_dates(conn: sqlite3.Connection, *, account: str, opened_on: str | None = None,
+                      closed_on: str | None = None, reopen: bool = False) -> dict:
+    """Set the existing ``account``'s opened and/or closed date, or clear the closed date with
+    ``reopen``; returns the account.
+
+    Refused with nothing written (``ValueError``): no change given, ``closed_on`` with
+    ``reopen``, a bad date, a closed date before the opened date, a closed date before the
+    account's latest transaction or latest balance, an opened date after its earliest
+    transaction. Only the dates being set are judged against transactions and balances; those
+    checks read after the write, inside the same write transaction, so a concurrent import
+    cannot slip between check and write. The schema's CHECK backs the opened/closed order.
+    """
+    db.require_migrated(conn)
+    aid = _account_id(conn, account)
+    if not isinstance(reopen, bool):
+        raise ValueError("reopen must be true or false")
+    if opened_on is None and closed_on is None and not reopen:
+        raise ValueError("pass --opened, --closed or --reopen")
+    if closed_on is not None and reopen:
+        raise ValueError("pass either --closed or --reopen, not both")
+    opened_on = clean_date(opened_on, "opened date")
+    closed_on = clean_date(closed_on, "closed date")
+    stored = conn.execute("SELECT opened_on, closed_on FROM account WHERE account_id = ?",
+                          (aid,)).fetchone()
+    new_opened = opened_on if opened_on is not None else stored["opened_on"]
+    new_closed = None if reopen else (closed_on if closed_on is not None
+                                      else stored["closed_on"])
+    if new_opened is not None and new_closed is not None and new_closed < new_opened:
+        raise ValueError(f"closed date {new_closed} is before the opened date {new_opened}")
+    try:
+        with conn:
+            if reopen:
+                conn.execute("UPDATE account SET opened_on = COALESCE(?, opened_on), "
+                             "closed_on = NULL WHERE account_id = ?", (opened_on, aid))
+            else:
+                conn.execute("UPDATE account SET opened_on = COALESCE(?, opened_on), "
+                             "closed_on = COALESCE(?, closed_on) WHERE account_id = ?",
+                             (opened_on, closed_on, aid))
+            _check_account_dates(conn, aid, opened_on, closed_on)
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(f"account rejected by the schema: {exc}") from exc
+    return get_account(conn, aid)
+
+
+def _check_account_dates(conn: sqlite3.Connection, aid: int, opened_on: str | None,
+                         closed_on: str | None) -> None:
+    """``ValueError`` when the dates being set conflict with the account's transactions or
+    (for a closed date) its balances. Called inside the write transaction, after the write."""
+    row = conn.execute("SELECT MIN(posted_on) AS first, MAX(posted_on) AS last FROM txn "
+                       "WHERE account_id = ?", (aid,)).fetchone()
+    if closed_on is not None and row["last"] is not None and closed_on < row["last"]:
+        raise ValueError(f"closed date {closed_on} is before the account's latest "
+                         f"transaction on {row['last']}")
+    if opened_on is not None and row["first"] is not None and opened_on > row["first"]:
+        raise ValueError(f"opened date {opened_on} is after the account's earliest "
+                         f"transaction on {row['first']}")
+    if closed_on is not None:
+        latest = conn.execute("SELECT MAX(as_of) FROM balance_snapshot WHERE account_id = ?",
+                              (aid,)).fetchone()[0]
+        if latest is not None and closed_on < latest:
+            raise ValueError(f"closed date {closed_on} is before the account's latest "
+                             f"balance on {latest}")
+
+
 def get_account(conn: sqlite3.Connection, account_id: int) -> dict:
     row = conn.execute(_SELECT + " WHERE a.account_id = ?", (account_id,)).fetchone()
     return _account_row(row)

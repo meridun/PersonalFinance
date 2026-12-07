@@ -7,9 +7,10 @@ Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_histor
 needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
 ``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags`` and
 ``balance_record_filed``. Migrate, backup, restore, account add / set-owner / set-group /
-unset-owner-change (and the valuation-only flag), txn set-owner, owner add / rename, category
-add / rename, transfer confirm / unlink / dismiss / undismiss, balance add / remove /
-backfill / detach and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
+rename / set-dates / unset-owner-change (and the valuation-only flag), txn set-owner, owner
+add / rename, category add / rename, transfer confirm / unlink / dismiss / undismiss, balance
+add / remove / backfill / detach and ``--rebind-account`` stay CLI-only, and nothing here
+edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
