@@ -10,7 +10,8 @@ The file lives outside this repository (``--rules-file`` / ``PF_RULES_FILE`` /
                                # exactly as written (leading/trailing spaces count)
     category = "Food:Coffee"   # an existing category path (a rule needs category, tags or both)
     tags = ["reimbursable"]    # optional: existing tag names, added to every matching transaction
-    account = "Checking"       # optional: only this account
+    account = "Checking"       # optional: only this account, or ["Checking", "Card"] for any
+                               # of them
     owner = "Alex"             # optional: only transactions whose derived owner is this
     direction = "out"          # optional: "in" (amount > 0) or "out" (amount < 0)
     min_amount = "20.00"       # optional: only when abs(amount) >= this (inclusive)
@@ -74,7 +75,7 @@ class Rule:
     label: str
     needle: str | None  # the casefolded match text, or None for a rule with no text condition
     category_id: int | None
-    account_id: int | None = None
+    account_ids: tuple[int, ...] = ()  # any of these accounts; () = no account condition
     owner_id: int | None = None
     direction: str | None = None
     min_amount: int | None = None  # in 10**-AMOUNT_SCALE major units, inclusive
@@ -160,8 +161,13 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
         if not isinstance(value, list) or not value or not all(
                 isinstance(v, str) and v.strip() for v in value):
             raise fail("'tags' must be an array of tag names, such as [\"reimbursable\"]")
+    if "account" in entry:
+        try:
+            account_names = _account_names(entry["account"])
+        except ValueError as exc:
+            raise fail(str(exc)) from None
     for key in TEXT_KEYS:
-        if key not in entry:
+        if key not in entry or key == "account":
             continue
         if not isinstance(entry[key], str):
             raise fail(f"{key!r} must be a string")
@@ -196,14 +202,29 @@ def _rule(conn: sqlite3.Connection, where: str, position: int, entry: dict,
         category_id = (categories.category_id(conn, entry["category"])
                        if "category" in entry else None)
         tag_ids = tuple(tags.tag_ids(conn, entry["tags"], "'tags'")) if "tags" in entry else ()
-        account_id = (accounts._account_id(conn, entry["account"])
-                      if "account" in entry else None)
+        account_ids = (tuple(dict.fromkeys(accounts._account_id(conn, name)
+                                           for name in account_names))
+                       if "account" in entry else ())
         owner_id = accounts.owner_id(conn, entry["owner"]) if "owner" in entry else None
     except ValueError as exc:
         raise fail(str(exc)) from None
     needle = match.casefold() if match is not None else None
-    return Rule(position, label, needle, category_id, account_id, owner_id,
+    return Rule(position, label, needle, category_id, account_ids, owner_id,
                 direction, bounds.get("min_amount"), bounds.get("max_amount"), tag_ids)
+
+
+def _account_names(value) -> tuple[str, ...]:
+    """The account names of a rule's ``account`` (one name or a non-empty array of names); else
+    ValueError with a message that never echoes the value."""
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError("'account' must not be empty")
+        return (value,)
+    if isinstance(value, list) and value and all(
+            isinstance(v, str) and v.strip() for v in value):
+        return tuple(value)
+    raise ValueError("'account' must be an account name or an array of account names, such as "
+                     "[\"Checking\", \"Card\"]")
 
 
 def _amount(value) -> int:
@@ -235,7 +256,7 @@ def matches(rule: Rule, row) -> bool:
             return False
         if rule.max_amount is not None and size >= rule.max_amount:
             return False
-    if rule.account_id is not None and row["account_id"] != rule.account_id:
+    if rule.account_ids and row["account_id"] not in rule.account_ids:
         return False
     if rule.owner_id is not None and row["owner_id"] != rule.owner_id:
         return False

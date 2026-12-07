@@ -438,7 +438,9 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   match `merchant10`), and it may not be blank. `match` is optional when the rule has another
   condition (`account`, `owner`, `direction`, `min_amount` or `max_amount`): such a rule
   matches whatever the payee and description, even none; a rule with neither is refused.
-  Category paths, unlike `match`, are
+  `account` is one account name or a list of names (`["Everyday checking", "Rewards card"]`):
+  the rule applies when the transaction's account is any of them. Every listed name must
+  exist, and repeated names are harmless. Category paths, unlike `match`, are
   case-sensitive (`Food:Coffee` is not `food:coffee`), as are account and owner names.
 - **Amount bounds.** Optional `min_amount` and `max_amount` test the transaction's absolute
   amount: the rule matches only when `abs(amount) >= min_amount` (inclusive) and
