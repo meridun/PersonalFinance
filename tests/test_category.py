@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from conftest import build_ofx, txn
 
-from personalfinance import accounts, categories, cli, config, db, ledger, mcp_server, rules
+from personalfinance import accounts, categories, cli, config, db, ledger, mcp_server, rules, tags
 
 NOW = "2026-01-01T00:00:00+00:00"
 HOSTILE = "Co\u202effee\u200b"      # a bidi override and a zero-width space
@@ -570,6 +570,103 @@ def test_categorize_invalid_rules_file_writes_nothing(books, rules_path):
     assert _state(books) == before
 
 
+# --- dry-run row list (#59) -----------------------------------------------------------------
+
+def _row_entry(txn_id, account, posted_on, payee, description=None, change=None,
+               old=(None, None), new=(None, None), tag_changes=()):
+    return {"txn_id": txn_id, "account": account, "posted_on": posted_on, "payee": payee,
+            "description": description, "category_change": change,
+            "old_category": old[0], "old_rule": old[1],
+            "new_category": new[0], "new_rule": new[1], "tag_changes": list(tag_changes)}
+
+
+def test_dry_run_lists_rows_cleared_by_narrowing_a_rule(books, rules_path):
+    _categorize(books, rules_path(COFFEE))
+    before = _state(books)
+    dry = _categorize(books, rules_path({**COFFEE, "account": "Checking"}), dry_run=True)
+    assert dry["counts"]["cleared"] == 1
+    assert dry["rows"] == [_row_entry(4, "Card", "2026-01-08", "Corner Coffee Kiosk",
+                                      change="cleared", old=("Food:Coffee", "coffee"))]
+    assert _state(books) == before and not books.in_transaction
+
+
+def test_dry_run_lists_changed_and_assigned_rows(books, rules_path):
+    _categorize(books, rules_path(COFFEE))
+    kiosk = {"label": "kiosk", "match": "kiosk", "category": "Food:Groceries"}
+    dry = _categorize(books, rules_path(kiosk, COFFEE, MARKET), dry_run=True)
+    assert dry["rows"] == [
+        _row_entry(4, "Card", "2026-01-08", "Corner Coffee Kiosk", change="changed",
+                   old=("Food:Coffee", "coffee"), new=("Food:Groceries", "kiosk")),
+        _row_entry(2, "Checking", "2026-01-06", "Example Market", "POS", change="assigned",
+                   new=("Food:Groceries", "market")),
+    ]
+    n = dry["counts"]
+    assert len(dry["rows"]) == n["assigned"] + n["changed"] + n["cleared"]
+
+
+def test_real_run_has_no_row_list_and_matches_dry_run_counts(books, rules_path):
+    _categorize(books, rules_path(COFFEE))
+    path = rules_path({**COFFEE, "account": "Checking"}, MARKET, PAYROLL)
+    dry = _categorize(books, path, dry_run=True)
+    real = _categorize(books, path)
+    assert "rows" in dry and "rows" not in real
+    assert real["counts"] == dry["counts"] and real["tag_counts"] == dry["tag_counts"]
+    books.execute("BEGIN")
+    try:
+        plain = rules.apply_rules(books, rules.load_rules(books, path), [], [])
+    finally:
+        books.rollback()
+    assert "rows" not in plain
+
+
+def test_dry_run_rows_order_cleared_and_changed_first(pf, rules_path, monkeypatch):
+    conn = db.connect(pf.db_path)
+    try:
+        tags.add_tag(conn, name="trip")
+    finally:
+        conn.close()
+    kiosk = {"label": "kiosk", "match": "kiosk", "category": "Food:Coffee"}
+    shop = {"label": "shop-tag", "match": "unknown shop", "tags": ["trip"]}
+    assert pf("--rules-file", rules_path(kiosk, shop), "categorize")[0] == 0
+    # Row 4 (newest category change) is cleared, row 6 loses its rule tag, 1-3 are assigned.
+    path = rules_path({**COFFEE, "account": "Checking"}, MARKET, PAYROLL)
+    rc, out, _ = pf("--rules-file", path, "categorize", "--dry-run", "--json")
+    rows = json.loads(out)["rows"]
+    assert [r["txn_id"] for r in rows] == [4, 6, 1, 2, 3]
+    assert rows[1]["tag_changes"] == [{"tag": "trip", "change": "removed",
+                                       "old_rule": "shop-tag", "new_rule": None}]
+    monkeypatch.setattr(cli, "DRY_RUN_ROW_CAP", 1)
+    rc, out, _ = pf("--rules-file", path, "categorize", "--dry-run")
+    lines = out.splitlines()
+    assert lines[-2] == ("    #4  2026-01-08  Card  Corner Coffee Kiosk  "
+                         "category Food:Coffee [kiosk] -> none")
+    assert lines[-1] == "  ... and 4 more"
+
+
+def test_cli_categorize_lists_rows_and_caps_text(pf, rules_path, monkeypatch):
+    conn = db.connect(pf.db_path)
+    try:
+        _txn(conn, 2, "2026-01-01", "k7", -100, payee=f"Corner Coffee {HOSTILE}{ESC}")
+    finally:
+        conn.close()
+    path = rules_path(COFFEE, MARKET, PAYROLL)
+    monkeypatch.setattr(cli, "DRY_RUN_ROW_CAP", 2)
+    rc, out, err = pf("--rules-file", path, "categorize", "--dry-run")
+    assert rc == 0 and err == ""
+    lines = out.splitlines()
+    start = lines.index("  rows that would change: 5")
+    assert len(lines[start + 1:]) == 3 and lines[-1] == "  ... and 3 more"
+    assert lines[start + 1].startswith("    #7  2026-01-01  Card  Corner Coffee ")
+    assert lines[start + 1].endswith("  category none -> Food:Coffee [coffee]")
+    assert lines[start + 2] == ("    #1  2026-01-05  Checking  CORNER COFFEE #12  "
+                                "category none -> Food:Coffee [coffee]")
+    assert_clean(out)
+    rc, out, _ = pf("--rules-file", path, "categorize", "--dry-run", "--json")
+    assert [r["txn_id"] for r in json.loads(out)["rows"]] == [7, 1, 2, 3, 4]
+    rc, out, _ = pf("--rules-file", path, "categorize")
+    assert "rows that would change" not in out and "more" not in out
+
+
 def test_cli_categorize(pf, rules_path):
     path = rules_path(COFFEE, MARKET, PAYROLL)
     rc, out, err = pf("--rules-file", path, "categorize", "--dry-run")
@@ -578,6 +675,13 @@ def test_cli_categorize(pf, rules_path):
         f"dry run: rules from {path} - nothing written",
         "  assigned 4, changed 0, cleared 0, unchanged 2, manual (skipped) 0",
         "  uncategorized remaining 2",
+        "  rows that would change: 4",
+        "    #1  2026-01-05  Checking  CORNER COFFEE #12  category none -> Food:Coffee [coffee]",
+        "    #2  2026-01-06  Checking  Example Market - POS  "
+        "category none -> Food:Groceries [market]",
+        "    #3  2026-01-07  Checking  ACME WIDGETS PAYROLL ref 1  "
+        "category none -> Income:Salary [payroll]",
+        "    #4  2026-01-08  Card  Corner Coffee Kiosk  category none -> Food:Coffee [coffee]",
     ]
     rc, out, _ = pf("--rules-file", path, "categorize", "--account", "Checking", "--json")
     result = json.loads(out)
@@ -847,6 +951,18 @@ def test_mcp_categorize(live, monkeypatch):
     with pytest.raises(mcp_server.ToolError) as info:
         mcp_server.categorize()
     assert "PF_RULES_FILE" in str(info.value) and "--" not in str(info.value)
+
+
+def test_categorize_dry_run_rows_are_bounded(live, monkeypatch):
+    db_path, _ = live
+    dry = mcp_server.categorize(dry_run=True)
+    assert len(dry["rows"]) == 4 and dry["rows_truncated"] == 0
+    monkeypatch.setattr(mcp_server, "MCP_ROW_CAP", 1)
+    dry = mcp_server.categorize(dry_run=True)
+    assert [r["txn_id"] for r in dry["rows"]] == [1] and dry["rows_truncated"] == 3
+    real = mcp_server.categorize()
+    assert "rows" not in real and "rows_truncated" not in real
+    assert real["counts"] == dry["counts"]
 
 
 def test_mcp_txn_set_category(live):

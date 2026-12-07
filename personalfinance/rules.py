@@ -246,14 +246,14 @@ def first_match(rules: list[Rule], row) -> Rule | None:
 
 _SCOPE_SELECT = (
     "SELECT t.txn_id, t.account_id, tw.owner_id, t.amount_minor, t.currency, t.payee, "
-    "t.description, "
+    "t.description, t.posted_on, "
     "t.category_id, t.category_source, t.category_rule FROM txn t "
     "JOIN txn_owner tw ON tw.txn_id = t.txn_id"
 )
 
 
 def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
-                params: list) -> dict:
+                params: list, *, collect: bool = False) -> dict:
     """Re-derive the rule-assigned category and rule tags of every transaction matching
     ``where`` (fixed SQL fragments, ANDed) inside the caller's transaction; returns ``counts``,
     ``tag_counts`` and per-rule ``rules`` ({label, matched}, in file order).
@@ -265,6 +265,15 @@ def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
     ``relabelled`` (another rule supplies it now), ``unchanged`` and ``manual_kept`` (a rule
     would add it, but a manual link exists). ``matched`` counts the rows where the rule won
     the category of a non-manual row, or matched and has tags.
+
+    With ``collect``, also returns ``rows``: one entry per row whose category is assigned,
+    changed or cleared (never a manual row's) or whose rule tags are added, removed or
+    relabelled - ``txn_id``, ``account``, ``posted_on``, ``payee``, ``description``,
+    ``category_change`` (``assigned`` | ``changed`` | ``cleared`` | None), ``old_category`` /
+    ``old_rule`` and ``new_category`` / ``new_rule`` (all None when the category is
+    unchanged) and ``tag_changes`` ({tag, change, old_rule, new_rule}, by tag name). Rows with
+    a cleared or changed category come first, then removed or relabelled tags, then the rest,
+    each by date and id, so a capped list keeps what a narrowed rule took away.
     """
     counts = dict.fromkeys(("assigned", "changed", "cleared", "unchanged", "manual_skipped",
                             "uncategorized_remaining"), 0)
@@ -281,9 +290,16 @@ def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
     for link in conn.execute(link_sql, params):
         links.setdefault(link["txn_id"], {})[link["tag_id"]] = (link["source"], link["rule"])
     updates, inserts, deletes, relabels = [], [], [], []
+    listed = []
+    if collect:
+        paths = dict(conn.execute("SELECT category_id, path FROM category_path").fetchall())
+        account_names = dict(conn.execute("SELECT account_id, name FROM account").fetchall())
+        tag_names = dict(conn.execute("SELECT tag_id, name FROM tag").fetchall())
     for row in conn.execute(sql, params).fetchall():
         txn_id = row["txn_id"]
         winner = None
+        change = None
+        tag_changes = []
         if row["category_source"] == "manual":
             counts["manual_skipped"] += 1
         else:
@@ -296,8 +312,9 @@ def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
             if new == old:
                 counts["unchanged"] += 1
             else:
-                counts["assigned" if old is None else "cleared" if new is None
-                       else "changed"] += 1
+                change = ("assigned" if old is None else "cleared" if new is None
+                          else "changed")
+                counts[change] += 1
                 updates.append((new[0], "rule", new[1], txn_id) if new
                                else (None, None, None, txn_id))
         desired: dict[int, str] = {}
@@ -317,15 +334,21 @@ def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
             elif source is None:
                 tag_counts["added"] += 1
                 inserts.append((txn_id, tag, label))
+                tag_changes.append((tag, "added", None, label))
             elif current != label:
                 tag_counts["relabelled"] += 1
                 relabels.append((label, txn_id, tag))
+                tag_changes.append((tag, "relabelled", current, label))
             else:
                 tag_counts["unchanged"] += 1
-        for tag, (source, _) in have.items():
+        for tag, (source, current) in have.items():
             if source == "rule" and tag not in desired:
                 tag_counts["removed"] += 1
                 deletes.append((txn_id, tag))
+                tag_changes.append((tag, "removed", current, None))
+        if collect and (change or tag_changes):
+            listed.append(_row_change(row, change, winner, paths, account_names, tag_names,
+                                      tag_changes))
     conn.executemany("UPDATE txn SET category_id = ?, category_source = ?, category_rule = ? "
                      "WHERE txn_id = ?", updates)
     conn.executemany("DELETE FROM txn_tag WHERE txn_id = ? AND tag_id = ? AND source = 'rule'",
@@ -335,8 +358,34 @@ def apply_rules(conn: sqlite3.Connection, rules: list[Rule], where: list[str],
     now = db.utc_now()
     conn.executemany("INSERT INTO txn_tag (txn_id, tag_id, source, rule, created_at) "
                      "VALUES (?, ?, 'rule', ?, ?)", [(*i, now) for i in inserts])
-    return {"counts": counts, "tag_counts": tag_counts,
-            "rules": [{"label": r.label, "matched": matched[r.label]} for r in rules]}
+    result = {"counts": counts, "tag_counts": tag_counts,
+              "rules": [{"label": r.label, "matched": matched[r.label]} for r in rules]}
+    if collect:
+        listed.sort(key=lambda e: e[0])
+        result["rows"] = [entry for _, entry in listed]
+    return result
+
+
+def _row_change(row, change: str | None, winner: Rule | None, paths: dict,
+                account_names: dict, tag_names: dict, tag_changes: list) -> tuple:
+    """A (sort key, entry) pair for one listed row of :func:`apply_rules` ``rows``."""
+    old_category = old_rule = new_category = new_rule = None
+    if change:
+        if change != "assigned":
+            old_category, old_rule = paths.get(row["category_id"]), row["category_rule"]
+        if winner:
+            new_category, new_rule = paths.get(winner.category_id), winner.label
+    changes = sorted(({"tag": tag_names.get(tag), "change": kind, "old_rule": old,
+                       "new_rule": new} for tag, kind, old, new in tag_changes),
+                     key=lambda c: (c["tag"] or "").casefold())
+    rank = (0 if change in ("cleared", "changed")
+            else 1 if any(c["change"] != "added" for c in changes) else 2)
+    entry = {"txn_id": row["txn_id"], "account": account_names.get(row["account_id"]),
+             "posted_on": row["posted_on"], "payee": row["payee"],
+             "description": row["description"], "category_change": change,
+             "old_category": old_category, "old_rule": old_rule,
+             "new_category": new_category, "new_rule": new_rule, "tag_changes": changes}
+    return (rank, row["posted_on"], row["txn_id"]), entry
 
 
 def categorize(conn: sqlite3.Connection, *, rules_file: str | Path, dry_run: bool = False,
@@ -345,9 +394,10 @@ def categorize(conn: sqlite3.Connection, *, rules_file: str | Path, dry_run: boo
     """Apply the rules file to every transaction in scope, in one transaction.
 
     ``account`` is an account name, ``since`` / ``until`` inclusive ISO dates. Returns
-    ``status`` (``categorized`` | ``dry_run``), ``rules_file``, ``counts`` and ``rules`` (see
-    :func:`apply_rules`). An invalid rules file raises :class:`RulesError` and writes nothing;
-    ``dry_run`` computes everything and rolls back.
+    ``status`` (``categorized`` | ``dry_run``), ``rules_file``, ``counts``, ``tag_counts`` and
+    ``rules``, plus ``rows`` on a dry run only (see :func:`apply_rules`). An invalid rules file
+    raises :class:`RulesError` and writes nothing; ``dry_run`` computes everything and rolls
+    back.
     """
     db.require_migrated(conn)
     if conn.in_transaction:
@@ -368,7 +418,8 @@ def categorize(conn: sqlite3.Connection, *, rules_file: str | Path, dry_run: boo
         params.append(until)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        result = apply_rules(conn, load_rules(conn, rules_file), where, params)
+        result = apply_rules(conn, load_rules(conn, rules_file), where, params,
+                             collect=dry_run)
         if dry_run:
             conn.rollback()
         else:
