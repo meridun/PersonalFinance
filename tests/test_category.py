@@ -172,10 +172,17 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
                 assert objects_after[key].replace(added, "") == sql
             elif key == ("table", "account"):
                 assert objects_after[key].replace(added_account, "") == sql
+            elif key == ("table", "import_batch"):  # 012 rebuilds it: identity moves to indexes
+                rebuilt = " ".join(objects_after[key].split())
+                assert "account_id INTEGER REFERENCES account(account_id)" in rebuilt
+                assert "source_sha256 TEXT NOT NULL," in rebuilt
+                assert "UNIQUE" not in rebuilt
             else:
                 assert objects_after[key] == sql, key
         assert {("view", "category_path"), ("trigger", "txn_category_provenance_insert"),
                 ("trigger", "txn_category_provenance_update")} <= set(objects_after)
+        assert {("index", "idx_import_batch_file_identity"),
+                ("index", "idx_import_batch_extraction_identity")} <= set(objects_after)
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         rows = {r["txn_id"]: r for r in ledger.list_transactions(conn)}
