@@ -238,7 +238,7 @@ Spec version: <framework tag>
 | PROJECT · REPO_PATH · WORKER_AGENT · DEFAULT_BRANCH · PROD_BRANCH · WORKTREE_ROOT | … |
 | BUILD_CMD · TEST_CMD · FULL_SUITE_CMD · LINT_CMD · SMOKE_CMD | … |
 | LANG_CONVENTIONS · INVARIANTS · DECISION_RECORD · DOCS_SINKS | … |
-| optional: DESIGN_ARTIFACTS · KNOWN_ENV_LIMITS · LINT_RATCHET_CMD · DEP_AUDIT_CMD · MIGRATIONS_DIR (+ down/up/dump) · DOCS_ROOT · DOC_DOMAINS · SDLC_DOCS · DOCS_SKILL · LESSONS_DIR · TOKEN_TOOL · VERIFY_STANCE · AUDIT_STANCE · TELEMETRY_ENV | unbound = the lane step is skipped |
+| optional: DESIGN_ARTIFACTS · KNOWN_ENV_LIMITS · LINT_RATCHET_CMD · DEP_AUDIT_CMD · MIGRATIONS_DIR (+ down/up/dump) · DOCS_ROOT · DOC_DOMAINS · SDLC_DOCS · DOCS_SKILL · LESSONS_DIR · TOKEN_TOOL · VERIFY_STANCE · AUDIT_STANCE · TELEMETRY_ENV · GARDEN_FINDINGS | unbound = the lane step is skipped |
 | optional caps: PASS_TOKEN_CAP · PASS_DURATION_CAP_MIN · CYCLE_TOKEN_CAP | unbound = no cap |
 ## Variation points
 - Spine: intake → design → queued → build → verify → audit → ready → shipping → complete
@@ -254,8 +254,8 @@ Spec version: <framework tag>
 
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
-Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoPbi.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
+Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoPbi.md)
 (single-repo Azure DevOps PBIs).
 
 The "known deviations" line is load-bearing: fork-per-project means divergence is legitimate, but

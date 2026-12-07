@@ -66,6 +66,7 @@ import {
   worktreeRootFor,
   issueWorktreePath,
   planWorktreeSweep,
+  classifyIssueForSweep,
   isLandedByAncestry,
   unlinkWorktreeRootLinks,
   linkWorktreeNodeModules,
@@ -120,6 +121,14 @@ import {
   discoveryIssueBody,
   discoveryNoteBody,
   discoveryRecordBody,
+  parseFindings,
+  GARDEN_CAP,
+  GARDEN_LABEL,
+  GARDEN_KEY_LINE,
+  gardenKey,
+  parseGardenIssues,
+  planGarden,
+  gardenIssueBody,
   NO_PROGRESS_CONTINUE_LIMIT,
   REPEATED_CLASS_LIMIT,
   PING_PONG_CYCLES,
@@ -155,6 +164,19 @@ import {
   planTrustPark,
   planTrustParkWrite,
   planVouch,
+  RETRY_BASE_MS,
+  RETRY_CAP_MS,
+  RETRY_MAX_ATTEMPTS,
+  RETRY_SKEW_MS,
+  TRANSIENT_CLASSES,
+  isTransientClass,
+  retryDelayMs,
+  parseRetryRecords,
+  planRetry,
+  retryHold,
+  retryScheduleComment,
+  retryDueComment,
+  retryParkComment,
 } from '../sdlc/bindings/gh-issue/sdlc.mjs';
 
 /**
@@ -1634,7 +1656,7 @@ describe('computeLanes', () => {
     const { lanes } = computeLanes(issues);
     // build depth 5, eligible [11,10,14] → 2 ineligible: #12 wip, #13 hold.
     assert.deepEqual(lanes.build.ineligible, {
-      hold: 1, 'needs-human': 0, wip: 1, untrusted: 0, blocked: 0,
+      hold: 1, 'needs-human': 0, retry: 0, wip: 1, untrusted: 0, blocked: 0,
     });
     const b = lanes.build;
     const inelig = b.ineligible.hold + b.ineligible['needs-human'] + b.ineligible.wip + b.ineligible.blocked;
@@ -1648,7 +1670,7 @@ describe('computeLanes', () => {
       { number: 22, createdAt: '2026-07-03T00:00:00Z', labels: ['stage:audit', WIP_LABEL], blockedBy: [{ number: 1, state: 'OPEN' }] },
     ]));
     assert.deepEqual(lanes.audit.ineligible, {
-      hold: 1, 'needs-human': 1, wip: 1, untrusted: 0, blocked: 0,
+      hold: 1, 'needs-human': 1, retry: 0, wip: 1, untrusted: 0, blocked: 0,
     });
     assert.deepEqual(lanes.audit.blocked, []);
   });
@@ -1764,7 +1786,7 @@ describe('computeLanes', () => {
         { ...build(4, 'OWNER'), blockedBy },
       ]);
       assert.deepEqual(lanes.build.ineligible, {
-        hold: 1, 'needs-human': 0, wip: 1, untrusted: 1, blocked: 1,
+        hold: 1, 'needs-human': 0, retry: 0, wip: 1, untrusted: 1, blocked: 1,
       });
       assert.deepEqual(lanes.build.blocked, [{ number: 4, blockers: [99] }]);
       assert.equal(
@@ -2824,25 +2846,6 @@ describe('worktree-sweep helpers', () => {
     assert.match(leave.find((t) => t.issue === 4).reason, /active/);
   });
 
-  // Local adaptation (upstream model-repo#113): live-claim and unreadable-issue guards.
-  it('planWorktreeSweep never removes a live-claimed tree, whatever its branch looks like', () => {
-    const { remove, leave } = planWorktreeSweep([
-      { path: 'w', branch: 'feat/10', issue: 10, clean: true, branchGone: true, issueClosed: false, issueWip: true },
-      { path: 'd', branch: null, issue: 11, clean: true, branchGone: true, issueClosed: false, issueWip: true },
-    ]);
-    assert.deepEqual(remove, []);
-    assert.deepEqual(leave.map((x) => x.issue), [10, 11]);
-    assert.ok(leave[0].reason.includes('in use (issue open with sdlc:wip'));
-  });
-
-  it('planWorktreeSweep fails closed on an unreadable issue', () => {
-    const { remove, leave } = planWorktreeSweep([
-      { path: 'u', branch: 'feat/12', issue: 12, clean: true, branchGone: true, issueClosed: false, issueUnknown: true },
-    ]);
-    assert.deepEqual(remove, []);
-    assert.match(leave[0].reason, /issue state unreadable/);
-  });
-
   it('planWorktreeSweep never removes a dirty tree even when fully done', () => {
     const { remove, leave } = planWorktreeSweep([
       { path: 'x', branch: 'feat/9', issue: 9, clean: false, branchGone: true, issueClosed: true },
@@ -2857,6 +2860,67 @@ describe('worktree-sweep helpers', () => {
     ]);
     assert.deepEqual(remove.map((t) => t.issue), [5]);
     assert.deepEqual(remove[0].strays, ['stray']);
+    assert.deepEqual(leave, []);
+  });
+
+  const WIP_REASON = 'in use (issue open with sdlc:wip — live claim)';
+  const UNKNOWN_REASON = 'issue state unreadable — not provably done';
+
+  it('classifyIssueForSweep maps the issue read to closed / wip / unknown (#113)', () => {
+    const none = { issueClosed: false, issueWip: false, issueUnknown: false };
+    const closed = { ...none, issueClosed: true };
+    const wip = { ...none, issueWip: true };
+    const unknown = { ...none, issueUnknown: true };
+    const cases = [
+      ['{"state":"CLOSED","labels":[{"name":"sdlc:wip"}]}', closed],
+      ['{"state":"OPEN","labels":[{"name":"sdlc:wip"}]}', wip],
+      ['{"state":"OPEN","labels":["sdlc:wip"]}', wip],
+      ['{"state":"OPEN","labels":[]}', none],
+      ['{"state":"OPEN","labels":[{"name":"bug"}]}', none],
+      ['{"state":"OPEN"}', unknown],
+      ['{"state":"OPEN","labels":null}', unknown],
+      ['{"state":"OPEN","labels":"sdlc:wip"}', unknown],
+      ['{"state":"MERGED","labels":[]}', unknown],
+      ['{"state":"open","labels":[]}', unknown],
+      ['{"labels":[]}', unknown],
+      [null, unknown],
+      ['', unknown],
+      ['not json', unknown],
+      ['null', unknown],
+    ];
+    for (const [raw, expected] of cases) {
+      const got = classifyIssueForSweep(raw);
+      assert.deepEqual(got, expected, String(raw));
+      assert.ok(Object.values(got).filter(Boolean).length <= 1, String(raw));
+    }
+  });
+
+  it('planWorktreeSweep leaves a wip tree whatever the branch looks like (#113)', () => {
+    const base = { path: 'w', branch: 'feat/7', issue: 7, issueClosed: false, issueWip: true };
+    const { remove, leave } = planWorktreeSweep([
+      { ...base, clean: true, branchGone: true },
+      { ...base, issue: 8, clean: true, branchGone: false },
+      { ...base, issue: 9, clean: false, branchGone: true },
+    ]);
+    assert.deepEqual(remove, []);
+    assert.deepEqual(leave.map((t) => t.issue), [7, 8, 9]);
+    for (const t of leave) assert.equal(t.reason, WIP_REASON);
+  });
+
+  it('planWorktreeSweep leaves an unreadable-issue tree even with its branch gone (#113)', () => {
+    const { remove, leave } = planWorktreeSweep([
+      { path: 'u', branch: 'feat/6', issue: 6, clean: true, branchGone: true, issueClosed: false, issueUnknown: true },
+    ]);
+    assert.deepEqual(remove, []);
+    assert.equal(leave.length, 1);
+    assert.equal(leave[0].reason, UNKNOWN_REASON);
+  });
+
+  it('planWorktreeSweep still removes a detached tree whose issue is closed (#113)', () => {
+    const { remove, leave } = planWorktreeSweep([
+      { path: 'd', branch: null, issue: 4, clean: true, branchGone: true, issueClosed: true },
+    ]);
+    assert.deepEqual(remove.map((t) => t.issue), [4]);
     assert.deepEqual(leave, []);
   });
 
@@ -3262,7 +3326,7 @@ describe('runSdlc worktree-sweep', () => {
       'pr list --head feat/500 --state merged --json number': '[]',
       'pr list --head feat/641 --state merged --json number': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
-      'issue view 641 --json state,labels': '{"state":"OPEN"}',
+      'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });
     const logs = [];
     runSdlc(['worktree-sweep', '--apply'], { git, gh, log: (m) => logs.push(m), root: '/x/example-repo' });
@@ -3288,7 +3352,7 @@ describe('runSdlc worktree-sweep', () => {
       'pr list --head feat/500 --state merged --json number': '[]',
       'pr list --head feat/641 --state merged --json number': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
-      'issue view 641 --json state,labels': '{"state":"OPEN"}',
+      'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });
     const logs = [];
     runSdlc(['worktree-sweep'], { git, gh, log: (m) => logs.push(m), root: '/x/example-repo' });
@@ -3389,18 +3453,29 @@ describe('runSdlc worktree-sweep', () => {
     const REMOTE_REF = 'show-ref --verify --quiet refs/remotes/origin/feat/641';
     const UPSTREAM = 'for-each-ref --format=%(upstream) refs/heads/feat/641';
 
-    function sweep({ responses = {}, throwKeys = [], prs = '[]', state = 'OPEN' } = {}) {
+    function sweep({
+      responses = {},
+      throwKeys = [],
+      prs = '[]',
+      state = 'OPEN',
+      labels = [],
+      ghThrowKeys = [],
+      issueRaw,
+    } = {}) {
       const git = exec({ 'worktree list --porcelain': one, ...responses }, throwKeys);
-      const gh = exec({
-        'pr list --head feat/641 --state merged --json number': prs,
-        'issue view 641 --json state,labels': JSON.stringify({ state }),
-      });
+      const gh = exec(
+        {
+          'pr list --head feat/641 --state merged --json number': prs,
+          'issue view 641 --json state,labels': issueRaw ?? JSON.stringify({ state, labels }),
+        },
+        ghThrowKeys,
+      );
       const logs = [];
       runSdlc(['worktree-sweep', '--apply'], { git, gh, log: (m) => logs.push(m), root: '/x/example-repo' });
       const removed = git.calls.some(
         (c) => c[0] === 'worktree' && c[1] === 'remove' && c[2] === '/x/example-repo-wt/641',
       );
-      return { out: logs.join('\n'), removed };
+      return { out: logs.join('\n'), removed, gh };
     }
 
     it('leaves a clean commit-less tree for an open issue (upstream origin/<DEFAULT_BRANCH>)', () => {
@@ -3466,38 +3541,37 @@ describe('runSdlc worktree-sweep', () => {
       assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — dirty/);
       assert.equal(removed, false);
     });
-  });
 
-  // Local adaptation (upstream model-repo#113).
-  it('a merged PR removes the tree with the issue open, but not under a live sdlc:wip claim', () => {
-    const run = (labels) => {
-      const git = exec({ 'worktree list --porcelain': porcelain }, [
-        `merge-base --is-ancestor feat/500 origin/${DEFAULT_BRANCH}`,
-        `merge-base --is-ancestor feat/641 origin/${DEFAULT_BRANCH}`,
-      ]);
-      const gh = exec({
-        'pr list --head feat/500 --state merged --json number': '[{"number":7}]',
-        'pr list --head feat/641 --state merged --json number': '[]',
-        'issue view 500 --json state,labels': `{"state":"OPEN","labels":${labels}}`,
-        'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
+    // #113: a pushed branch with no commits of its own looks landed by ancestry;
+    // a live sdlc:wip claim on the open issue must still keep its tree.
+    it('leaves a pushed zero-commit tree whose issue is open with sdlc:wip (#113)', () => {
+      const { out, removed, gh } = sweep({ labels: [{ name: 'sdlc:wip' }] });
+      assert.match(
+        out,
+        /LEAVE \/x\/example-repo-wt\/641 \(#641\) — in use \(issue open with sdlc:wip — live claim\)/,
+      );
+      assert.equal(removed, false);
+      const reads = gh.calls.filter((c) => c[0] === 'issue' && c[1] === 'view' && c[2] === '641');
+      assert.deepEqual(reads, [['issue', 'view', '641', '--json', 'state,labels']]);
+    });
+
+    it('leaves a branch-gone tree whose issue read throws (#113)', () => {
+      const { out, removed } = sweep({
+        throwKeys: ['show-ref --verify --quiet refs/heads/feat/641'],
+        ghThrowKeys: ['issue view 641 --json state,labels'],
       });
-      runSdlc(['worktree-sweep', '--apply'], { git, gh, log: () => {}, root: '/x/example-repo' });
-      return git.calls.filter((c) => c[0] === 'worktree' && c[1] === 'remove');
-    };
-    assert.deepEqual(run('[]'), [['worktree', 'remove', '/x/example-repo-wt/500']]);
-    assert.deepEqual(run('[{"name":"sdlc:wip"}]'), []);
-  });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — issue state unreadable — not provably done/);
+      assert.equal(removed, false);
+    });
 
-  it('fails closed when the issue state cannot be read, even with the branch ref gone', () => {
-    const git = exec({ 'worktree list --porcelain': porcelain }, [
-      'show-ref --verify --quiet refs/heads/feat/500',
-      'show-ref --verify --quiet refs/heads/feat/641',
-    ]);
-    const gh = exec({}, ['issue view 500 --json state,labels']); // 641 answers '' (unparseable)
-    const logs = [];
-    runSdlc(['worktree-sweep', '--apply'], { git, gh, log: (m) => logs.push(m), root: '/x/example-repo' });
-    assert.equal(logs.filter((l) => /LEAVE .*issue state unreadable/.test(l)).length, 2);
-    assert.equal(git.calls.some((c) => c[0] === 'worktree' && c[1] === 'remove'), false);
+    it('leaves a branch-gone tree whose issue read is not JSON (#113)', () => {
+      const { out, removed } = sweep({
+        throwKeys: ['show-ref --verify --quiet refs/heads/feat/641'],
+        issueRaw: 'not json',
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — issue state unreadable — not provably done/);
+      assert.equal(removed, false);
+    });
   });
 
   it('run from inside an issue worktree, resolves the same root via the main checkout', () => {
@@ -3512,7 +3586,7 @@ describe('runSdlc worktree-sweep', () => {
       'pr list --head feat/500 --state merged --json number': '[]',
       'pr list --head feat/641 --state merged --json number': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
-      'issue view 641 --json state,labels': '{"state":"OPEN"}',
+      'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });
     const logs = [];
     // `root` is issue 641's worktree; basename(root) would have been "641".
@@ -5995,11 +6069,14 @@ describe('planNodeModulesRefresh / node-modules (shared install drift)', () => {
   });
 
   describe('runSdlc node-modules', () => {
-    /** A throwaway main checkout: .git dir, a lockfile, and an empty node_modules. */
-    const makeMain = (lockBody = '{"lockfileVersion":3}') => {
+    /**
+     * A throwaway main checkout: .git dir, a lockfile, and an empty node_modules
+     * (omitted with `{ nodeModules: false }`, as after a zero-dependency install).
+     */
+    const makeMain = (lockBody = '{"lockfileVersion":3}', { nodeModules = true } = {}) => {
       const main = fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-node-modules-test-'));
       fs.mkdirSync(path.join(main, '.git'));
-      fs.mkdirSync(path.join(main, 'node_modules'));
+      if (nodeModules) fs.mkdirSync(path.join(main, 'node_modules'));
       fs.writeFileSync(path.join(main, 'package-lock.json'), lockBody);
       return main;
     };
@@ -6051,19 +6128,39 @@ describe('planNodeModulesRefresh / node-modules (shared install drift)', () => {
       }
     });
 
-    // Local adaptation (upstream model-repo#102).
-    it('stamps even when the install created no node_modules (zero-dependency project)', () => {
-      const main = makeMain();
-      fs.rmdirSync(path.join(main, 'node_modules'));
+    it('with no node_modules (zero-dependency install), creates it, stamps, and is current next run (#102)', () => {
+      const main = makeMain(undefined, { nodeModules: false });
       try {
+        const npm = fakeNpm();
         const logs = [];
-        runSdlc(['node-modules', '--apply'], { git: gitFor(main), npm: fakeNpm(), log: (m) => logs.push(m), root: main });
-        assert.ok(!logs.join('\n').includes('stamp not written'), logs.join('\n'));
+        runSdlc(['node-modules', '--apply'], { git: gitFor(main), npm, log: (m) => logs.push(m), root: worktreeRoot });
+        assert.equal(npm.calls.length, 1);
+        assert.equal(logs.join('\n').includes('stamp not written'), false);
+        const stamp = JSON.parse(fs.readFileSync(path.join(main, ...INSTALL_STAMP_PATH), 'utf8'));
+        assert.match(stamp.lockHash, /^[0-9a-f]{64}$/);
+
         const npm2 = fakeNpm();
         const logs2 = [];
-        runSdlc(['node-modules', '--apply'], { git: gitFor(main), npm: npm2, log: (m) => logs2.push(m), root: main });
+        runSdlc(['node-modules', '--apply'], { git: gitFor(main), npm: npm2, log: (m) => logs2.push(m), root: worktreeRoot });
         assert.equal(npm2.calls.length, 0);
-        assert.ok(logs2.join('\n').includes('node-modules: current'));
+        assert.match(logs2.join('\n'), /node-modules: current \(lock [0-9a-f]{8}\)/);
+      } finally {
+        fs.rmSync(main, { recursive: true, force: true });
+      }
+    });
+
+    it('a stamp write that still fails is non-fatal and reported (#102)', () => {
+      const main = makeMain(undefined, { nodeModules: false });
+      try {
+        // A regular file where the directory belongs: mkdir and write both fail on every OS.
+        fs.writeFileSync(path.join(main, 'node_modules'), '');
+        const logs = [];
+        assert.doesNotThrow(() =>
+          runSdlc(['node-modules', '--apply'], { git: gitFor(main), npm: fakeNpm(), log: (m) => logs.push(m), root: main }),
+        );
+        const out = logs.join('\n');
+        assert.ok(out.includes('installed'));
+        assert.ok(out.includes('node-modules: stamp not written — the next cycle will reinstall'));
       } finally {
         fs.rmSync(main, { recursive: true, force: true });
       }
@@ -6523,6 +6620,296 @@ describe('discover (#19)', () => {
       const logs = [];
       runSdlc(['--help'], { log: (m) => logs.push(m) });
       assert.match(logs.join('\n'), /sdlc discover/);
+    });
+  });
+});
+
+describe('garden (#32)', () => {
+  const json = (v) => JSON.stringify(v);
+  const refuses = (fn, re) => assert.throws(fn, (e) => e instanceof SdlcError && re.test(e.message));
+  const finding = (title, body = `drift evidence for ${title}`, extra = {}) => ({ title, body, ...extra });
+  const keyed = (title) => `${GARDEN_KEY_LINE(gardenKey(title))}\n\nrest`;
+  const parsed = (title, extra = {}) => ({ title, body: `drift evidence for ${title}`, duplicateOf: null, ...extra });
+
+  it('constants: cap 3 (matches DISCOVERY_CAP) and a dedicated marker label', () => {
+    assert.equal(GARDEN_CAP, 3);
+    assert.equal(GARDEN_CAP, DISCOVERY_CAP);
+    assert.equal(GARDEN_LABEL, 'sdlc:garden');
+    assert.equal(GARDEN_KEY_LINE('abcdef012345'), 'sdlc:garden-key abcdef012345');
+  });
+
+  describe('gardenKey', () => {
+    it('is 12 lowercase hex, normalises case and whitespace, and differs per title', () => {
+      const k = gardenKey('Stale  Doc ');
+      assert.match(k, /^[0-9a-f]{12}$/);
+      assert.equal(k, gardenKey('stale doc'));
+      assert.equal(k, gardenKey('  STALE\tdoc'));
+      assert.notEqual(k, gardenKey('stale docs'));
+    });
+  });
+
+  describe('parseFindings', () => {
+    it('keeps every discover refusal byte-identical', () => {
+      const msg = (fn) => {
+        try { fn(); } catch (e) { return e.message; }
+        return null;
+      };
+      assert.equal(msg(() => parseFindings('{}', 'discover')), msg(() => parseDiscoveries('{}')));
+      assert.equal(msg(() => parseDiscoveries('{}')), 'discover refused: entries file is not a JSON array; nothing written');
+      assert.match(msg(() => parseDiscoveries('[{"title":1,"body":"b"}]')), /^discover refused: entry 0: title must be a string; nothing written$/);
+    });
+
+    it('prefixes garden refusals and shares the discover limits', () => {
+      refuses(() => parseFindings('not json', 'garden'), /^garden refused: findings file is not JSON/);
+      refuses(() => parseFindings('{}', 'garden'), /^garden refused: findings file is not a JSON array/);
+      refuses(() => parseFindings(json([finding('x'.repeat(101))]), 'garden'), /^garden refused: finding 0: title/);
+      refuses(() => parseFindings(json([finding('two\nlines')]), 'garden'), /^garden refused: finding 0: title/);
+      refuses(() => parseFindings(json([finding('a', 'b', { labels: [] })]), 'garden'), /^garden refused: finding 0: unknown key/);
+      assert.deepEqual(parseFindings(json([finding(' T ', ' B ', { duplicate_of: 7 })]), 'garden'), [
+        { title: 'T', body: 'B', duplicateOf: 7 },
+      ]);
+    });
+  });
+
+  describe('parseGardenIssues', () => {
+    it('counts open sdlc:garden issues and reads the key from the first body line only', () => {
+      const g = parseGardenIssues([
+        { number: 1, state: 'OPEN', body: keyed('one') },
+        { number: 2, state: 'CLOSED', body: keyed('two') },
+        { number: 3, state: 'OPEN', body: `preamble\n${GARDEN_KEY_LINE(gardenKey('three'))}` },
+        { number: 4, state: 'OPEN', body: '' },
+      ]);
+      assert.equal(g.openCount, 3);
+      assert.deepEqual([...g.open].sort(), [1, 3, 4]);
+      assert.deepEqual(g.byKey.get(gardenKey('one')), { number: 1, state: 'OPEN' });
+      assert.deepEqual(g.byKey.get(gardenKey('two')), { number: 2, state: 'CLOSED' });
+      assert.equal(g.byKey.has(gardenKey('three')), false);
+      assert.equal(parseGardenIssues(null).openCount, 0);
+    });
+  });
+
+  describe('planGarden', () => {
+    const open = [{ number: 7, title: 'stale readme section', body: '', labels: [], authorAssociation: 'OWNER' }];
+
+    it('the cap counts open garden issues in total: 2 open + 2 findings → 1 file, 1 over cap', () => {
+      const garden = parseGardenIssues([
+        { number: 1, state: 'OPEN', body: keyed('a') },
+        { number: 2, state: 'OPEN', body: keyed('b') },
+        { number: 3, state: 'CLOSED', body: keyed('c') },
+      ]);
+      const plan = planGarden({ findings: [parsed('x'), parsed('y')], garden, openIssues: open });
+      assert.deepEqual(plan.map((p) => p.action), ['file', 'overcap']);
+      assert.equal(plan[0].key, gardenKey('x'));
+    });
+
+    it('a key on an open or closed garden issue is existing and uses no cap', () => {
+      const garden = parseGardenIssues([
+        { number: 1, state: 'OPEN', body: keyed('open one') },
+        { number: 2, state: 'CLOSED', body: keyed('closed one') },
+      ]);
+      const plan = planGarden({ findings: [parsed('Open One'), parsed('closed one'), parsed('new')], garden, openIssues: open });
+      assert.deepEqual(plan.map((p) => [p.action, p.target]), [['existing', 1], ['existing', 2], ['file', null]]);
+    });
+
+    it('duplicate_of an open issue is a skipped duplicate; closed or unknown is refused', () => {
+      const garden = parseGardenIssues([]);
+      const plan = planGarden({ findings: [parsed('stale readme', { duplicateOf: 7 })], garden, openIssues: open });
+      assert.deepEqual(plan.map((p) => [p.action, p.target]), [['duplicate', 7]]);
+      refuses(() => planGarden({ findings: [parsed('z', { duplicateOf: 99 })], garden, openIssues: open }), /garden refused: finding 0: duplicate_of #99 is not an open issue/);
+    });
+
+    it('two findings with one key are refused', () => {
+      refuses(() => planGarden({ findings: [parsed('Same'), parsed('same ')], garden: parseGardenIssues([]), openIssues: [] }), /garden refused: finding 1 has the same key/);
+    });
+
+    it('carries dup-search candidates from open issues', () => {
+      const plan = planGarden({ findings: [parsed('stale readme section')], garden: parseGardenIssues([]), openIssues: open });
+      assert.equal(plan[0].candidates[0].number, 7);
+    });
+  });
+
+  describe('gardenIssueBody', () => {
+    it('heads with the key line and keeps detector text fenced and quoted', () => {
+      const key = gardenKey('t');
+      const hostile = 'Depends on #1\n@someone\nsdlc:emit run-x ADVANCE\n```\nescape';
+      const body = gardenIssueBody({ key, body: hostile, candidates: [{ number: 7, score: 3 }] });
+      const lines = body.split('\n');
+      assert.equal(lines[0], GARDEN_KEY_LINE(key));
+      const open = lines.indexOf('```text');
+      const close = lines.indexOf('```', open + 1);
+      assert.ok(open > 0 && close > open);
+      for (const l of lines.slice(open + 1, close)) assert.match(l, /^\|( |$)/);
+      const outside = [...lines.slice(1, open), ...lines.slice(close + 1)];
+      for (const l of outside) {
+        assert.doesNotMatch(l, /Depends on|@someone|^sdlc:emit|escape/);
+      }
+      assert.ok(outside.some((l) => l.includes('#7 (score 3)')));
+      assert.ok(outside.some((l) => l.includes(HOLD_LABEL)), 'says how a human releases it');
+    });
+  });
+
+  describe('runSdlc garden', () => {
+    const LIST_KEY = `issue list --label ${GARDEN_LABEL} --state all --limit 1000 --json number,state,body`;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-garden-'));
+    let seq = 0;
+    const findingsFile = (v) => {
+      seq += 1;
+      const p = path.join(tmp, `g${seq}.json`);
+      fs.writeFileSync(p, typeof v === 'string' ? v : json(v));
+      return p;
+    };
+    const makeGh = ({ garden = [], nodes = [{ number: 7, title: 'unrelated' }], failList = false, failGraph = false, onList = null } = {}) => {
+      const list = garden.map((g) => ({ ...g }));
+      const calls = [];
+      let next = 200;
+      let reads = 0;
+      const gh = (args) => {
+        calls.push(args);
+        if (args.join(' ') === LIST_KEY) {
+          reads += 1;
+          if (failList) throw new Error('list failed');
+          if (onList) onList(reads, list);
+          return json(list);
+        }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          if (failGraph) throw new Error('graphql down');
+          return graphqlPage(nodes);
+        }
+        if (args[0] === 'issue' && args[1] === 'create') {
+          next += 1;
+          list.push({ number: next, state: 'OPEN', body: args[args.indexOf('--body') + 1] });
+          return `https://github.com/o/r/issues/${next}\n`;
+        }
+        return '';
+      };
+      gh.calls = calls;
+      return gh;
+    };
+    const noGit = () => { throw new Error('garden must not call git'); };
+    const writes = (calls) => calls.filter((c) => !(c.join(' ') === LIST_KEY || (c[0] === 'api' && c[1] === 'graphql')));
+    const run = (args, gh) => {
+      const logs = [];
+      runSdlc(['garden', ...args], { gh, git: noGit, log: (m) => logs.push(m), root: tmp });
+      return logs.join('\n');
+    };
+
+    it('a dry run makes no write call and prints the plan', () => {
+      const gh = makeGh();
+      const out = run(['--findings', findingsFile([finding('Stale doc')])], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /would file at stage:intake on sdlc:hold — Stale doc/);
+    });
+
+    it('--apply files with exactly stage:intake, sdlc:hold and sdlc:garden in one create and nothing else', () => {
+      const gh = makeGh();
+      const out = run(['--findings', findingsFile([finding('One'), finding('Two')]), '--apply'], gh);
+      const w = writes(gh.calls);
+      assert.equal(w.length, 2);
+      for (const c of w) {
+        assert.deepEqual(c.slice(0, 2), ['issue', 'create']);
+        const labels = c.flatMap((a, i) => (a === '--label' ? [c[i + 1]] : []));
+        assert.deepEqual(labels, ['stage:intake', HOLD_LABEL, GARDEN_LABEL]);
+        assert.equal(c.filter((a) => a.startsWith('--')).length, 5, '--title, --body and three --label only');
+      }
+      assert.deepEqual(w[0].slice(0, 4), ['issue', 'create', '--title', 'One']);
+      assert.ok(w[0][w[0].indexOf('--body') + 1].startsWith(GARDEN_KEY_LINE(gardenKey('One'))));
+      assert.match(out, /filed #201 on sdlc:hold/);
+      assert.match(out, /garden: filed 2, existing 0, duplicate 0, over cap 0; open 2 of 3/);
+    });
+
+    it('a re-run with unchanged input files nothing new', () => {
+      const gh = makeGh();
+      const file = findingsFile([finding('One')]);
+      run(['--findings', file, '--apply'], gh);
+      const before = writes(gh.calls).length;
+      const out = run(['--findings', file, '--apply'], gh);
+      assert.equal(writes(gh.calls).length, before);
+      assert.match(out, /existing #201/);
+      assert.match(out, /garden: filed 0, existing 1/);
+    });
+
+    it('at the cap a fourth is not filed and the report says so', () => {
+      const gh = makeGh({ garden: [
+        { number: 1, state: 'OPEN', body: keyed('a') },
+        { number: 2, state: 'OPEN', body: keyed('b') },
+        { number: 3, state: 'OPEN', body: keyed('c') },
+      ] });
+      const out = run(['--findings', findingsFile([finding('d')]), '--apply'], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /at cap \(3 open of 3\), not filed — d/);
+      assert.match(out, /over cap 1; open 3 of 3/);
+    });
+
+    it('re-reads before each create: a cap filled concurrently stops filing', () => {
+      const gh = makeGh({
+        garden: [{ number: 1, state: 'OPEN', body: keyed('a') }],
+        onList: (reads, list) => {
+          if (reads === 2) list.push({ number: 150, state: 'OPEN', body: keyed('other machine') });
+        },
+      });
+      const out = run(['--findings', findingsFile([finding('x'), finding('y'), finding('z')]), '--apply'], gh);
+      assert.equal(writes(gh.calls).length, 1);
+      assert.match(out, /garden: filed 1, existing 0, duplicate 0, over cap 2; open 3 of 3/);
+    });
+
+    it('a finding filed concurrently under the same key is existing, not refiled', () => {
+      const gh = makeGh({
+        onList: (reads, list) => {
+          if (reads === 2) list.push({ number: 151, state: 'OPEN', body: keyed('x') });
+        },
+      });
+      const out = run(['--findings', findingsFile([finding('x')]), '--apply'], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /existing #151/);
+    });
+
+    it('a duplicate_of an open issue is skipped with no write', () => {
+      const gh = makeGh();
+      const out = run(['--findings', findingsFile([finding('dup', 'b', { duplicate_of: 7 })]), '--apply'], gh);
+      assert.deepEqual(writes(gh.calls), []);
+      assert.match(out, /duplicate of #7, not filed/);
+    });
+
+    it('a missing findings file and an empty array are exit-0 no-ops', () => {
+      const gh = makeGh();
+      const out = run(['--findings', 'nope/missing.json', '--apply'], gh);
+      assert.match(out, /garden: no findings file at .*missing\.json; nothing filed/);
+      const out2 = run(['--findings', findingsFile([]), '--apply'], gh);
+      assert.match(out2, /garden: nothing to file/);
+      assert.deepEqual(gh.calls, []);
+    });
+
+    it('a relative --findings path resolves against the repo root', () => {
+      fs.writeFileSync(path.join(tmp, 'rel.json'), json([finding('Rel')]));
+      const out = run(['--findings', 'rel.json'], makeGh());
+      assert.match(out, /would file .* — Rel/);
+    });
+
+    it('refuses with nothing written: failed reads, bad flags, malformed file', () => {
+      const file = findingsFile([finding('a')]);
+      for (const gh of [makeGh({ failList: true }), makeGh({ failGraph: true })]) {
+        refuses(() => run(['--findings', file, '--apply'], gh), /garden refused: could not read/);
+        assert.deepEqual(writes(gh.calls), []);
+      }
+      const gh = makeGh();
+      refuses(() => run([], gh), /--findings/);
+      refuses(() => run(['--apply'], gh), /--findings/);
+      refuses(() => run(['--findings'], gh), /--findings/);
+      refuses(() => run(['--findings', ''], gh), /--findings/);
+      refuses(() => run(['--findings', 'a\u0007b'], gh), /--findings/);
+      refuses(() => run(['--findings', file, '--findings', file], gh), /more than once/);
+      refuses(() => run(['--findings', file, '--bogus'], gh), /unknown option/);
+      refuses(() => run(['--findings', file, 'extra'], gh), /garden/);
+      refuses(() => run(['--findings', findingsFile('{"x":1}'), '--apply'], gh), /garden refused: findings file is not a JSON array/);
+      assert.deepEqual(gh.calls, []);
+    });
+
+    it('is listed in --help as dispatcher-side', () => {
+      const logs = [];
+      runSdlc(['--help'], { log: (m) => logs.push(m) });
+      const help = logs.join('\n');
+      assert.match(help, /sdlc garden\s+--findings <path> \[--apply\]/);
+      assert.ok(help.indexOf('sdlc garden') > help.indexOf('Dispatcher-side:'));
     });
   });
 });
@@ -8413,6 +8800,564 @@ describe('trust park and vouch (#88)', () => {
       runSdlc(['--help'], { log: (m) => logs.push(m) });
       assert.match(logs.join('\n'), /sdlc trust-park \[--apply\]/);
       assert.match(logs.join('\n'), /sdlc vouch +<issue>/);
+    });
+  });
+});
+
+describe('transient-failure retry backoff (#30)', () => {
+  const RUN = 'dispatch-20261207-0100-ab12-build';
+  const T0 = Date.parse('2026-12-07T01:00:00.000Z');
+  const iso = (ms) => new Date(ms).toISOString();
+  const at = (body, createdAt, extra = {}) => ({
+    body, createdAt, authorAssociation: 'OWNER', ...extra,
+  });
+  const sched = (k, createdMs, { run = RUN, cls = 'network', retryAtMs } = {}) => at(
+    retryScheduleComment({
+      runId: run, cls, attempt: k, max: RETRY_MAX_ATTEMPTS,
+      retryAt: iso(retryAtMs ?? createdMs + retryDelayMs(k)),
+    }),
+    iso(createdMs),
+  );
+
+  describe('constants and pure math', () => {
+    it('names and exports the defaults', () => {
+      assert.equal(RETRY_BASE_MS, 30 * 60000);
+      assert.equal(RETRY_CAP_MS, 4 * 3600000);
+      assert.equal(RETRY_MAX_ATTEMPTS, 4);
+      assert.equal(RETRY_SKEW_MS, 5 * 60000);
+      assert.deepEqual([...TRANSIENT_CLASSES], ['rate-limit', 'host-outage', 'network']);
+      assert.ok(Object.isFrozen(TRANSIENT_CLASSES));
+    });
+
+    it('retryDelayMs doubles from the base and clamps at the cap', () => {
+      assert.deepEqual([1, 2, 3, 4].map((k) => retryDelayMs(k)),
+        [30 * 60000, 60 * 60000, 120 * 60000, 240 * 60000]);
+      assert.equal(retryDelayMs(5), RETRY_CAP_MS);
+      assert.equal(retryDelayMs(40), RETRY_CAP_MS);
+      for (const bad of [0, -1, 1.5, '2', null, undefined, NaN, Infinity]) {
+        assert.equal(retryDelayMs(bad), null, String(bad));
+      }
+      assert.equal(retryDelayMs(3, { base: 1000, cap: 3000 }), 3000);
+      assert.equal(retryDelayMs(2, { base: 1000, cap: 3000 }), 2000);
+    });
+
+    it('isTransientClass accepts exactly the closed list', () => {
+      for (const c of TRANSIENT_CLASSES) assert.equal(isTransientClass(c), true);
+      for (const c of ['red-tests', '', 'RATE-LIMIT', 'network ', null, undefined, 5]) {
+        assert.equal(isTransientClass(c), false, String(c));
+      }
+    });
+  });
+
+  describe('comments round-trip', () => {
+    it('schedule comment: fixed first line, attribute block, blank line, sentence', () => {
+      const body = retryScheduleComment({
+        runId: RUN, cls: 'rate-limit', attempt: 2, max: 4, retryAt: '2026-12-07T02:00:00.000Z',
+      });
+      const lines = body.split('\n');
+      assert.equal(lines[0], `sdlc-dispatch: retry scheduled — claim by ${RUN} settled; sdlc:wip `
+        + 'kept as a retry hold (transient failure rate-limit, attempt 2 of 4, not before '
+        + '2026-12-07T02:00:00.000Z).');
+      assert.deepEqual(lines.slice(1, 5), [
+        'sdlc:retry-attempt 2', 'sdlc:retry-at 2026-12-07T02:00:00.000Z', 'sdlc:class rate-limit', '',
+      ]);
+      assert.match(lines[5], /removing sdlc:wip/);
+      assert.equal(lines.length, 6);
+    });
+
+    it('due and limit-park comments are one line; the park is a review boundary', () => {
+      assert.equal(retryDueComment({ attempt: 2, max: 4, cls: 'network' }),
+        'sdlc-dispatch: retry due — released the sdlc:wip retry hold (attempt 2 of 4, network). '
+        + 'Item re-enters its lane. Its worktree is left in place for reuse.');
+      const park = retryParkComment({ runId: RUN, cls: 'network', max: 4, runIds: ['a', 'b'] });
+      assert.equal(park, 'sdlc-dispatch: retry limit reached — transient failure network after 4 '
+        + `attempts (a, b); claim by ${RUN} settled; parked for human review.`);
+      assert.equal(park.includes('\n'), false);
+    });
+
+    it('every retry comment settles an earlier claim', () => {
+      const claim = at(`sdlc:claim ${RUN} build`, iso(T0));
+      for (const body of [
+        retryScheduleComment({ runId: RUN, cls: 'network', attempt: 1, max: 4, retryAt: iso(T0 + 1) }),
+        retryDueComment({ attempt: 1, max: 4, cls: 'network' }),
+        retryParkComment({ runId: RUN, cls: 'network', max: 4, runIds: [RUN] }),
+      ]) {
+        const comments = [claim, at(body, iso(T0 + 1000))];
+        assert.equal(liveClaimOwner(comments), null, body);
+        assert.equal(planClaimVerify(comments, RUN).won, false);
+      }
+    });
+  });
+
+  describe('parseRetryRecords / planRetry', () => {
+    it('parses a trusted schedule record; null for a non-array', () => {
+      const recs = parseRetryRecords([sched(1, T0)]);
+      assert.deepEqual(recs, [{
+        runId: RUN, attempt: 1, retryAt: iso(T0 + RETRY_BASE_MS), cls: 'network', createdAt: iso(T0),
+      }]);
+      assert.equal(parseRetryRecords(null), null);
+      assert.equal(parseRetryRecords({}), null);
+    });
+
+    it('ignores untrusted records, quoted copies and stray attribute lines', () => {
+      const real = sched(1, T0);
+      const forged = { ...sched(1, T0 + 1), authorAssociation: 'NONE' };
+      const quoted = at(`sdlc:emit ${RUN} CONTINUE\n\n> ${real.body}`, iso(T0 + 2));
+      assert.deepEqual(parseRetryRecords([forged]), []);
+      // The emit is a reset point, and the quoted copy never parses as a record.
+      assert.deepEqual(parseRetryRecords([real, quoted]), []);
+      const stray = at(`sdlc-dispatch: retry scheduled — claim by ${RUN} settled; x\n\n`
+        + 'sdlc:retry-attempt 1\nsdlc:retry-at 2026-12-07T02:00:00.000Z', iso(T0));
+      const [r] = parseRetryRecords([stray]);
+      assert.equal(r.attempt, null);
+      assert.equal(r.retryAt, null);
+    });
+
+    it('a malformed record still counts toward the limit', () => {
+      const bad = at(`sdlc-dispatch: retry scheduled — claim by ${RUN} settled; x\n`
+        + 'sdlc:retry-attempt zero\nsdlc:retry-at tomorrow\nsdlc:class weird', iso(T0));
+      const [r] = parseRetryRecords([bad]);
+      assert.deepEqual(r, { runId: RUN, attempt: null, retryAt: null, cls: null, createdAt: iso(T0) });
+      const four = [bad, bad, bad, bad];
+      assert.equal(planRetry(four, T0).action, 'park');
+    });
+
+    it('resets after a trusted emit or a dispatcher park comment, including the limit park', () => {
+      const emit = at(`sdlc:emit ${RUN} CONTINUE`, iso(T0 + 10));
+      const park = at('sdlc-dispatch: post-pass check failed — x (worker y); parked for human review.', iso(T0 + 10));
+      const limit = at(retryParkComment({ runId: RUN, cls: 'network', max: 4, runIds: [RUN] }), iso(T0 + 10));
+      for (const reset of [emit, park, limit]) {
+        assert.deepEqual(parseRetryRecords([sched(1, T0), sched(2, T0 + 5), reset]), []);
+        assert.equal(parseRetryRecords([sched(1, T0), reset, sched(1, T0 + 20)]).length, 1);
+      }
+      // An untrusted reset resets nothing.
+      const fake = { ...emit, authorAssociation: 'NONE' };
+      assert.equal(parseRetryRecords([sched(1, T0), fake]).length, 1);
+    });
+
+    it('schedules attempts 1 to 4 with the doubled delay, then parks listing run-ids', () => {
+      const comments = [];
+      for (let k = 1; k <= RETRY_MAX_ATTEMPTS; k += 1) {
+        const plan = planRetry(comments, T0);
+        assert.deepEqual(plan, {
+          action: 'schedule', attempt: k, delayMs: retryDelayMs(k), retryAt: iso(T0 + retryDelayMs(k)),
+        });
+        comments.push(sched(k, T0 + k, { run: `run-${k}` }));
+      }
+      assert.deepEqual(planRetry(comments, T0),
+        { action: 'park', attempts: 4, runIds: ['run-1', 'run-2', 'run-3', 'run-4'] });
+      assert.equal(planRetry(comments.slice(0, 1), T0, { max: 1 }).action, 'park');
+    });
+
+    it('throws on unreadable input', () => {
+      throwsSdlc(() => planRetry(null, T0));
+      throwsSdlc(() => planRetry('x', T0));
+    });
+  });
+
+  describe('retryHold', () => {
+    it('pending before retry-at, due at or after it', () => {
+      const comments = [at(`sdlc:claim ${RUN} build`, iso(T0 - 1000)), sched(1, T0)];
+      const pending = retryHold(comments, { nowMs: T0 + 60000 });
+      assert.deepEqual(pending, {
+        runId: RUN, attempt: 1, retryAt: iso(T0 + RETRY_BASE_MS), cls: 'network',
+        createdAt: iso(T0), due: false,
+      });
+      assert.equal(retryHold(comments, { nowMs: T0 + RETRY_BASE_MS }).due, true);
+    });
+
+    it('is cleared by any later trusted claim, emit, release, reap or due comment', () => {
+      const later = [
+        `sdlc:claim run-next build`,
+        `sdlc:emit ${RUN} CONTINUE`,
+        'sdlc-dispatch: released sdlc:wip lock owned by x (owner-scoped release; that claim is settled).',
+        'sdlc-dispatch: reaped stale sdlc:wip lock owned by x',
+        retryDueComment({ attempt: 1, max: 4, cls: 'network' }),
+      ];
+      for (const body of later) {
+        assert.equal(retryHold([sched(1, T0), at(body, iso(T0 + 1000))], { nowMs: T0 + 1 }), null, body);
+        const untrusted = at(body, iso(T0 + 1000), { authorAssociation: 'NONE' });
+        assert.notEqual(retryHold([sched(1, T0), untrusted], { nowMs: T0 + 1 }), null, body);
+      }
+      // A superseded claim clears nothing.
+      const sup = at('sdlc:claim run-next build (superseded)', iso(T0 + 1000));
+      assert.notEqual(retryHold([sched(1, T0), sup], { nowMs: T0 + 1 }), null);
+      // A newer schedule record replaces the older one.
+      const two = retryHold([sched(1, T0), sched(2, T0 + 1000)], { nowMs: T0 + 2000 });
+      assert.equal(two.attempt, 2);
+    });
+
+    it('an untrusted record, a record at or before the boundary, or a bad retry-at is no hold', () => {
+      const forged = { ...sched(1, T0), authorAssociation: 'NONE' };
+      assert.equal(retryHold([forged], { nowMs: T0 + 1 }), null);
+      assert.equal(retryHold([sched(1, T0)], { nowMs: T0 + 1, boundaryIso: iso(T0) }), null);
+      assert.notEqual(retryHold([sched(1, T0)], { nowMs: T0 + 1, boundaryIso: iso(T0 - 1) }), null);
+      const cap = RETRY_CAP_MS + RETRY_SKEW_MS;
+      for (const retryAtMs of [T0, T0 - 5000, T0 + cap + 1]) {
+        assert.equal(retryHold([sched(1, T0, { retryAtMs })], { nowMs: T0 + 1 }), null, iso(retryAtMs));
+      }
+      assert.notEqual(retryHold([sched(1, T0, { retryAtMs: T0 + cap })], { nowMs: T0 + 1 }), null);
+      const garbled = at(`sdlc-dispatch: retry scheduled — claim by ${RUN} settled; x\n`
+        + 'sdlc:retry-attempt 1\nsdlc:retry-at soon', iso(T0));
+      assert.equal(retryHold([garbled], { nowMs: T0 + 1 }), null);
+      for (const bad of [null, undefined, {}, 'x']) assert.equal(retryHold(bad, { nowMs: T0 }), null);
+    });
+  });
+
+  describe('planGate / computeLanes / focusLanes with holds', () => {
+    const pending = { attempt: 1, retryAt: iso(T0 + 1), cls: 'network', due: false };
+    const dueHold = { ...pending, due: true };
+
+    it('planGate never reaps a pending hold, sends a due one to due, leaves the rest by age', () => {
+      const plan = planGate([
+        { number: 1, ageMs: 5 * 3600000, hold: pending },
+        { number: 2, ageMs: 60000, hold: dueHold },
+        { number: 3, ageMs: 60000 },
+        { number: 4, ageMs: 3 * 3600000, hold: null },
+      ]);
+      assert.deepEqual(plan.retry.map((i) => i.number), [1]);
+      assert.deepEqual(plan.due.map((i) => i.number), [2]);
+      assert.deepEqual(plan.live.map((i) => i.number), [3]);
+      assert.deepEqual(plan.reap.map((i) => i.number), [4]);
+      assert.equal(plan.decision, 'reap');
+      assert.equal(planGate([{ number: 1, ageMs: 9e9, hold: pending }]).decision, 'live');
+      assert.equal(planGate([{ number: 2, ageMs: 1, hold: dueHold }]).decision, 'reap');
+      assert.deepEqual(planGate([]), { decision: 'clear', live: [], reap: [], retry: [], due: [] });
+    });
+
+    const snap = [
+      { number: 30, createdAt: 'a', labels: ['stage:build', WIP_LABEL], retryHold: pending },
+      { number: 31, createdAt: 'b', labels: ['stage:build', WIP_LABEL], retryHold: dueHold },
+      { number: 32, createdAt: 'c', labels: ['stage:build', WIP_LABEL] },
+      { number: 33, createdAt: 'd', labels: ['stage:build', WIP_LABEL, 'sdlc:hold'], retryHold: pending },
+      { number: 34, createdAt: 'e', labels: ['stage:build'] },
+    ].map((i) => ({ ...i, authorAssociation: 'OWNER' }));
+
+    it('computeLanes counts a held lock under retry, not wip, and lists it', () => {
+      const { lanes } = computeLanes(snap);
+      assert.deepEqual(lanes.build.ineligible,
+        { hold: 1, 'needs-human': 0, retry: 2, wip: 1, untrusted: 0, blocked: 0 });
+      assert.deepEqual(lanes.build.retry, [
+        { number: 30, retryAt: pending.retryAt, due: false },
+        { number: 31, retryAt: dueHold.retryAt, due: true },
+      ]);
+      assert.deepEqual(lanes.build.eligible, [34]);
+      assert.equal(laneIneligibilityBreakdown(lanes.build), '(hold 1, retry 2, wip 1)');
+      // A hold on an unlocked issue means nothing.
+      const stray = computeLanes([{ ...snap[4], retryHold: pending }]);
+      assert.deepEqual(stray.lanes.build.eligible, [34]);
+      assert.deepEqual(stray.lanes.build.retry, []);
+    });
+
+    it('focusLanes reports retry instead of wip, with the time', () => {
+      let { focus } = focusLanes(snap, 30);
+      assert.deepEqual(focus, {
+        number: 30, verdict: 'ineligible', lane: 'build', reasons: ['retry'], blockers: [],
+        retryAt: pending.retryAt, due: false,
+      });
+      assert.equal(formatFocusLine(focus), `focus #30: ineligible in build (retry until ${pending.retryAt})`);
+      ({ focus } = focusLanes(snap, 31));
+      assert.equal(formatFocusLine(focus), 'focus #31: ineligible in build (retry due)');
+      ({ focus } = focusLanes(snap, 32));
+      assert.deepEqual(focus.reasons, ['wip']);
+      assert.equal('retryAt' in focus, false);
+    });
+  });
+
+  describe('commands', () => {
+    const N = '70';
+    const ago = (ms) => iso(Date.now() - ms);
+    const claimC = (run, createdAt) => at(`sdlc:claim ${run} build`, createdAt);
+    const schedC = (k, createdAt, retryAtIso, { run = RUN, cls = 'network' } = {}) => at(
+      retryScheduleComment({ runId: run, cls, attempt: k, max: RETRY_MAX_ATTEMPTS, retryAt: retryAtIso }),
+      createdAt,
+    );
+    const labelsKey = (n) => `issue view ${n} --json labels --jq .labels[].name`;
+    /** fakeExec whose `key` answers `answers[i]` on its i-th call (last one repeats). */
+    const seqExec = (responses, key, answers) => {
+      let i = 0;
+      const inner = fakeExec(responses);
+      const fn = (args) => {
+        if (args.join(' ') === key) {
+          inner.calls.push(args);
+          const a = answers[Math.min(i, answers.length - 1)];
+          i += 1;
+          return a;
+        }
+        return inner(args);
+      };
+      fn.calls = inner.calls;
+      return fn;
+    };
+
+    describe('sdlc retry', () => {
+      const fixture = (comments, over = {}) => ({
+        [issueTrustKey(N)]: issueTrust(70, { labels: ['stage:build', WIP_LABEL] }),
+        [timelineKey(N)]: JSON.stringify([
+          { event: 'labeled', label: { name: WIP_LABEL }, created_at: ago(3600000) },
+        ]),
+        [commentsKey(N)]: JSON.stringify(comments),
+        ...over,
+      });
+      const owned = [claimC(RUN, ago(3500000))];
+
+      it('schedules attempt 1: one comment, sdlc:wip untouched', () => {
+        const gh = fakeExec(fixture(owned));
+        const logs = [];
+        const before = Date.now();
+        runSdlc(['retry', N, RUN, 'network'], { gh, log: (m) => logs.push(m) });
+        const writes = writesOf62(gh.calls);
+        assert.equal(writes.length, 1);
+        assert.deepEqual(writes[0].slice(0, 4), ['issue', 'comment', N, '--body']);
+        const [rec] = parseRetryRecords([at(writes[0][4], iso(before))]);
+        assert.equal(rec.runId, RUN);
+        assert.equal(rec.attempt, 1);
+        assert.equal(rec.cls, 'network');
+        const delay = Date.parse(rec.retryAt) - before;
+        assert.ok(delay >= RETRY_BASE_MS && delay < RETRY_BASE_MS + 60000, String(delay));
+        assert.deepEqual(gh.calls.slice(0, 3).map((c) => c.join(' ')),
+          [issueTrustKey(N), timelineKey(N), commentsKey(N)]);
+        assert.match(logs[0], new RegExp(`^retry: #70 attempt 1 of 4 scheduled — not before \\S+Z `
+          + `\\(network\\); claim by ${RUN} settled; sdlc:wip kept as the hold$`));
+        // The posted record settles the claim and forms a pending hold.
+        const after = [...owned, at(writes[0][4], iso(Date.now()))];
+        assert.equal(liveClaimOwner(after), null);
+        assert.equal(retryHold(after).due, false);
+      });
+
+      it('parks at the attempt limit: add needs-human, comment, remove wip', () => {
+        const prior = [1, 2, 3, 4].map((k) => schedC(k, ago(9e6 - k), ago(8e6), { run: `run-${k}` }));
+        const gh = fakeExec(fixture([...prior, claimC(RUN, ago(60000))]));
+        const logs = [];
+        runSdlc(['retry', N, RUN, 'host-outage'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(writesOf62(gh.calls), [
+          ['issue', 'edit', N, '--add-label', 'sdlc:needs-human'],
+          ['issue', 'comment', N, '--body', retryParkComment({
+            runId: RUN, cls: 'host-outage', max: 4, runIds: ['run-1', 'run-2', 'run-3', 'run-4'],
+          })],
+          ['issue', 'edit', N, '--remove-label', WIP_LABEL],
+        ]);
+        assert.deepEqual(logs, [
+          `retry: #70 attempt limit 4 reached — parked; released sdlc:wip (owner ${RUN})`,
+        ]);
+      });
+
+      it('refuses bad arguments before any gh call', () => {
+        for (const args of [
+          [], [N, RUN], [N, RUN, 'network', 'x'], [N, RUN, 'red-tests'], [N, RUN, 'RATE-LIMIT'],
+          [N, RUN, ''], ['07', RUN, 'network'], ['abc', RUN, 'network'], [N, 'unknown', 'network'],
+          [N, '@x', 'network'],
+        ]) {
+          const gh = fakeExec(fixture(owned));
+          throwsSdlc(() => runSdlc(['retry', ...args], { gh, log: () => {} }));
+          assert.equal(gh.calls.length, 0, JSON.stringify(args));
+        }
+      });
+
+      it('refuses with nothing written: another owner, no sdlc:wip, unreadable comments', () => {
+        const cases = [
+          [fakeExec(fixture([claimC('run-other', ago(60000))])), /^retry refused: #70 is owned by run-other/],
+          [fakeExec(fixture(owned, { [issueTrustKey(N)]: issueTrust(70, { labels: ['stage:build'] }) })),
+            /^retry refused: #70 does not carry sdlc:wip/],
+          [failingOn(fixture(owned), commentsKey(N)), /^retry refused: could not read #70/],
+          [fakeExec(fixture(owned, { [commentsKey(N)]: '{}' })), /^retry refused: could not read #70/],
+        ];
+        for (const [gh, re] of cases) {
+          throwsSdlc(() => runSdlc(['retry', N, RUN, 'network'], { gh, log: () => {} }), re);
+          assert.deepEqual(writesOf62(gh.calls), []);
+        }
+      });
+
+      it('a failed needs-human add writes nothing else', () => {
+        const prior = [1, 2, 3, 4].map((k) => schedC(k, ago(9e6 - k), ago(8e6)));
+        const gh = failingOn(fixture([...prior, claimC(RUN, ago(60000))]),
+          `issue edit ${N} --add-label sdlc:needs-human`);
+        throwsSdlc(() => runSdlc(['retry', N, RUN, 'network'], { gh, log: () => {} }));
+        assert.equal(gh.calls.some((c) => c[1] === 'comment'), false);
+      });
+    });
+
+    describe('gate / heal / lanes / claim / cycle-prep', () => {
+      const SNAP_KEY = 'issue list --state open --json number,labels,updatedAt --limit 200';
+      const gateFixture = (lockAgeMs, comments, extra = {}) => ({
+        [SNAP_KEY]: JSON.stringify([
+          { number: 7, labels: [{ name: 'stage:build' }, { name: WIP_LABEL }], updatedAt: ago(lockAgeMs) },
+        ]),
+        [timelineKey(7)]: JSON.stringify([
+          { event: 'labeled', label: { name: WIP_LABEL }, created_at: ago(lockAgeMs) },
+        ]),
+        [commentsKey(7)]: JSON.stringify(comments),
+        [labelsKey(7)]: `stage:build\n${WIP_LABEL}\n`,
+        ...extra,
+      });
+      const retryAtPending = () => iso(Date.now() + 20 * 60000);
+      const heldPending = () => [claimC(RUN, ago(5 * 3600000)), schedC(1, ago(10 * 60000), retryAtPending())];
+      const heldDue = () => [claimC(RUN, ago(3600000)), schedC(1, ago(40 * 60000), ago(10 * 60000))];
+
+      it('gate: a pending hold prints RETRY and is never reaped, at any lock age', () => {
+        const comments = heldPending();
+        const gh = fakeExec(gateFixture(5 * 3600000, comments));
+        const logs = [];
+        runSdlc(['gate', '--reap'], { gh, log: (m) => logs.push(m) });
+        const until = parseRetryRecords(comments)[0].retryAt;
+        assert.deepEqual(logs, [
+          `gate: RETRY #7 (lock 5h0m) — transient-failure retry hold, attempt 1 of 4 (network), `
+            + `until ${until}; ineligible this cycle. owner unknown`,
+        ]);
+        assert.deepEqual(writesOf62(gh.calls), []);
+      });
+
+      it('gate --reap: a due hold is released, comment first, after a fresh re-read', () => {
+        const gh = fakeExec(gateFixture(3600000, heldDue()));
+        const logs = [];
+        runSdlc(['gate', '--reap'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(writesOf62(gh.calls), [
+          ['issue', 'comment', '7', '--body', retryDueComment({ attempt: 1, max: 4, cls: 'network' })],
+          ['issue', 'edit', '7', '--remove-label', WIP_LABEL],
+        ]);
+        assert.match(logs[0], /^gate: RETRY-DUE #7 — retry hold due since \S+Z \(attempt 1 of 4, network\)$/);
+        assert.ok(logs.includes(`  retry released: removed ${WIP_LABEL} from #7 (attempt 1 of 4 due)`), logs.join('\n'));
+        assert.equal(gh.calls.filter((c) => c.join(' ') === labelsKey(7)).length, 1);
+        assert.equal(gh.calls.filter((c) => c.join(' ') === commentsKey(7)).length, 2);
+        // Without --reap: reported, nothing written.
+        const dry = fakeExec(gateFixture(3600000, heldDue()));
+        runSdlc(['gate'], { gh: dry, log: () => {} });
+        assert.deepEqual(writesOf62(dry.calls), []);
+      });
+
+      it('gate --reap: a due release is skipped when the fresh re-read shows a claim or no wip', () => {
+        const due = heldDue();
+        const claimed = [...due, claimC('run-next', ago(1000))];
+        let gh = seqExec(gateFixture(3600000, due), commentsKey(7),
+          [JSON.stringify(due), JSON.stringify(claimed)]);
+        let logs = [];
+        runSdlc(['gate', '--reap'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(writesOf62(gh.calls), []);
+        assert.ok(logs.some((l) => /^ {2}retry release skipped — /.test(l)), logs.join('\n'));
+        gh = fakeExec(gateFixture(3600000, due, { [labelsKey(7)]: 'stage:build\n' }));
+        logs = [];
+        runSdlc(['gate', '--reap'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(writesOf62(gh.calls), []);
+        assert.ok(logs.some((l) => /^ {2}retry release skipped — /.test(l)), logs.join('\n'));
+      });
+
+      it('gate --reap: a stale lock whose fresh re-read shows a pending hold is not reaped', () => {
+        const stale = [claimC(RUN, ago(3 * 3600000))];
+        const held = [...stale, schedC(1, ago(1000), retryAtPending())];
+        const gh = seqExec(gateFixture(3 * 3600000, stale), commentsKey(7),
+          [JSON.stringify(stale), JSON.stringify(held)]);
+        const logs = [];
+        runSdlc(['gate', '--reap'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(writesOf62(gh.calls), []);
+        assert.ok(logs.some((l) => /^ {2}reap skipped — retry hold until \S+Z$/.test(l)), logs.join('\n'));
+      });
+
+      it('gate: a lock without a hold reads its comments once, as before', () => {
+        const gh = fakeExec(gateFixture(5 * 60000, [claimC(RUN, ago(5 * 60000))]));
+        const logs = [];
+        runSdlc(['gate'], { gh, log: (m) => logs.push(m) });
+        assert.deepEqual(logs, [`gate: LIVE #7 (5m) — worker running; ineligible this cycle. owner ${RUN}`]);
+        assert.equal(gh.calls.filter((c) => c.join(' ') === commentsKey(7)).length, 1);
+      });
+
+      it('heal: a hold is a RETRY HOLD line, not STALLED, with no extra read', () => {
+        const LANE_KEY = 'issue list --state open --json number,labels --limit 200';
+        for (const [comments, tail] of [
+          [heldPending(), (r) => `not before ${r}; not a stalled worker. owner unknown`],
+          [heldDue(), () => 'due; Step 0 releases it. owner unknown'],
+        ]) {
+          const gh = fakeExec({
+            [LANE_KEY]: JSON.stringify([{ number: 7, labels: [{ name: 'stage:build' }, { name: WIP_LABEL }] }]),
+            [timelineKey(7)]: '[]',
+            [commentsKey(7)]: JSON.stringify(comments),
+          });
+          const logs = [];
+          runSdlc(['heal', 'build'], { gh, log: (m) => logs.push(m) });
+          const r = parseRetryRecords(comments)[0].retryAt;
+          assert.deepEqual(logs, [
+            `heal: #7 (build) RETRY HOLD — transient-failure retry 1 of 4 ${tail(r)}`,
+          ]);
+          assert.equal(gh.calls.filter((c) => c.join(' ') === commentsKey(7)).length, 1);
+        }
+      });
+
+      const lanesGh = (comments, fail = false) => {
+        const responses = {
+          'issue list --state open --json number,labels,createdAt,title --limit 200': JSON.stringify([
+            { number: 7, createdAt: '2026-07-01T00:00:00Z', labels: [{ name: 'stage:build' }, { name: WIP_LABEL }] },
+          ]),
+          [graphqlKey('OPEN')]: graphqlPage([{ number: 7 }]),
+          [commentsKey(7)]: JSON.stringify(comments),
+        };
+        return fail ? failingOn(responses, commentsKey(7)) : fakeExec(responses);
+      };
+
+      it('lanes: a held lock is counted under retry and listed; a failed read counts wip', () => {
+        const comments = heldPending();
+        const r = parseRetryRecords(comments)[0].retryAt;
+        let logs = [];
+        runSdlc(['lanes'], { gh: lanesGh(comments), log: (m) => logs.push(m) });
+        assert.ok(logs.includes('build: depth 1, eligible — (retry 1)'), logs.join('\n'));
+        assert.ok(logs.includes(`retry hold (transient failure): #7 until ${r} (attempt 1 of 4)`), logs.join('\n'));
+        logs = [];
+        runSdlc(['lanes'], { gh: lanesGh(heldDue()), log: (m) => logs.push(m) });
+        assert.ok(logs.includes('retry hold (transient failure): #7 due (attempt 1 of 4)'), logs.join('\n'));
+        logs = [];
+        runSdlc(['lanes'], { gh: lanesGh(comments, true), log: (m) => logs.push(m) });
+        assert.ok(logs.includes('build: depth 1, eligible — (wip 1)'), logs.join('\n'));
+        assert.equal(logs.some((l) => l.startsWith('retry hold')), false);
+      });
+
+      it('explicit claim: refused in a pending hold with no write; proceeds when due or unreadable', () => {
+        const base = (comments) => ({
+          [issueTrustKey(N)]: issueTrust(70, { labels: ['stage:build', WIP_LABEL] }),
+          [timelineKey(N)]: '[]',
+          [commentsKey(N)]: JSON.stringify(comments),
+        });
+        let gh = fakeExec(base(heldPending()));
+        throwsSdlc(() => runSdlc(['claim', N, 'run-x', 'build'], { gh, git: fakeExec(), log: () => {} }),
+          /^claim refused: #70 is in a transient-failure retry hold until \S+Z \(attempt 1 of 4, network\)$/);
+        assert.deepEqual(writesOf62(gh.calls), []);
+        for (gh of [fakeExec(base(heldDue())), failingOn(base(heldPending()), commentsKey(N))]) {
+          runSdlc(['claim', N, 'run-x', 'build'], { gh, git: fakeExec(), log: () => {} });
+          assert.equal(writesOf62(gh.calls).length, 2);
+        }
+      });
+
+      it('cycle-prep: a locked issue\'s comments are read once across lanes and gate', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-retry-test-'));
+        fs.mkdirSync(path.join(root, '.git'));
+        try {
+          const lockIso = ago(30 * 60000);
+          const gh = fakeExec({
+            'issue list --state open --json number,labels,createdAt,title --limit 200': JSON.stringify([
+              { number: 7, createdAt: '2026-07-01T00:00:00Z', labels: [{ name: 'stage:build' }, { name: WIP_LABEL }] },
+            ]),
+            'issue list --state open --json number,labels,updatedAt --limit 200': JSON.stringify([
+              { number: 7, labels: [{ name: 'stage:build' }, { name: WIP_LABEL }], updatedAt: lockIso },
+            ]),
+            [graphqlKey('OPEN')]: graphqlPage([{ number: 7 }]),
+            [graphqlKey('CLOSED')]: graphqlPage([]),
+            [timelineKey(7)]: JSON.stringify([{ event: 'labeled', label: { name: WIP_LABEL }, created_at: lockIso }]),
+            [commentsKey(7)]: JSON.stringify(heldPending()),
+            'pr list --state open --json number,title,headRefName,mergeable,reviewDecision,isDraft': '[]',
+            [conflictListKey]: '[]',
+          });
+          const git = fakeExec({
+            'rev-parse --path-format=absolute --git-common-dir': `${path.join(root, '.git')}\n`,
+            [MAIN_PROBE]: `${path.join(root, '.git')}\n${root}\n`,
+            'rev-parse --abbrev-ref HEAD': `${DEFAULT_BRANCH}\n`,
+            'worktree list --porcelain': '',
+          });
+          const logs = [];
+          runSdlc(['cycle-prep'], { gh, git, log: (m) => logs.push(m), root });
+          assert.ok(logs.some((l) => l.startsWith('gate: RETRY #7')), logs.join('\n'));
+          assert.ok(logs.includes('build: depth 1, eligible — (retry 1)'), logs.join('\n'));
+          assert.equal(gh.calls.filter((c) => c.join(' ') === commentsKey(7)).length, 1);
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
     });
   });
 });

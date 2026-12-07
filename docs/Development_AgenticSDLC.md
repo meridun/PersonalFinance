@@ -2,8 +2,8 @@
 
 This is the *why* behind the prompts. Read it once; the prompts are self-contained after that.
 
-> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`094f40d`**
-> (2026-12-06; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
+> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`ff49cd6`**
+> (2026-12-07; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
 > re-sync, read model-repo's `CHANGELOG.md` Porting notes since the pin, then diff its `sdlc/`,
 > `test/sdlc.test.mjs`, `test/fixtures/`, `.github/agents/sdlc-worker.agent.md`,
 > `docs/Development_AgenticSDLC.md` and `docs/Development_Sdlc*.md` against the same paths here
@@ -12,10 +12,9 @@ This is the *why* behind the prompts. Read it once; the prompts are self-contain
 > prefix; the filled profile at `.sdlc/PROFILE.md` (`sdlc/PROFILE.md` is upstream's blank
 > template); CI in `.github/workflows/ci.yml` adds a `pytest` job; the `ado-feature` / `ado-pbi`
 > bindings and their profile examples and the `sdlc/tools/` lint ratchet **declined** (declared
-> in `.sdlc/PROFILE.md` § Known deviations), with the links to them pointed at model-repo; two
-> fixes in `sdlc.mjs` ahead of upstream (the `worktree-sweep` live-claim and unreadable-issue
-> guards, model-repo#113; the install-stamp directory, model-repo#102), to drop once upstream
-> lands them. Seeded
+> in `.sdlc/PROFILE.md` § Known deviations), with the links to them pointed at model-repo; the
+> gardening generator carried but off (`GARDEN_FINDINGS` unbound). `sdlc.mjs` and
+> `test/sdlc.test.mjs` are upstream-verbatim. Seeded
 > originally from [meridun/agentic-sdlc](https://github.com/meridun/agentic-sdlc) `34b769e`
 > (2026-09-05, retired).
 
@@ -96,7 +95,14 @@ merge-and-close. Multi-repo forks make the tail explicit; both forms conform.
    owner-scoped, not a reap: it works on a young lock but only while that worker's run-id still
    owns the live claim (trusted comments only; gh-issue: `sdlc release <issue> <run-id>`), and it
    settles the claim so the worker's late `emit` is refused. A tripped budget cap skips that
-   resume (the dispatcher's budget caps, below). Human-set labels (`sdlc:needs-human`,
+   resume (the dispatcher's budget caps, below). A stall the dispatcher classifies as transient
+   (a rate limit, a host outage or a network failure) is spaced instead of resumed: an optional
+   `retry` op records a trusted retry-at, doubling per attempt up to a cap, and the issue parks
+   after a fixed number of attempts (gh-issue: 30 min doubling to 4 h, 4 attempts). Until
+   retry-at the item stays locked as a **retry hold**: an `sdlc:wip` lock with no live worker
+   that the reaper leaves alone, for at most the cap plus one cycle. Only trusted comments form
+   or clear a hold, and a human can end one early by removing `sdlc:wip`. A fork's reaper must
+   skip a pending hold. Human-set labels (`sdlc:needs-human`,
    `sdlc:hold`) are never touched by any automation.
 
 5. **Bounce to the lane that owns the failure; park for the human.** A red test bounces to build; a
@@ -480,8 +486,9 @@ or unknown lane labels routes to a human instead of being interpreted.
   (its recursive delete next to junctioned worktrees can empty the shared install), skipped while
   `package.json`/`package-lock.json` are dirty in the main checkout (human dependency WIP), and a
   failed install is one greppable `node-modules: install FAILED (…)` line, never a failed cycle.
-  It sits after `git-maint` (which is what brings a merged lockfile into the main tree) and before
-  `worktree-sweep`.
+  The stamp write creates `node_modules/` when it is missing (a zero-dependency repo's install
+  makes none), so the repo must git-ignore `node_modules/`. It sits after `git-maint` (which is what brings a
+  merged lockfile into the main tree) and before `worktree-sweep`.
 - **`maint-lock` / `maint-release` — serialize the local half only.** Tracker writes are
   idempotent and deconflict themselves; the filesystem does not. The per-machine lock covers
   git/worktree/artifact maintenance and nothing else, and *held* means skip, never abort.

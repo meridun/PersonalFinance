@@ -50,7 +50,7 @@ Two Claude Code notes:
 | You have | Bind | Then |
 |---|---|---|
 | GitHub issues, one repo | [`gh-issue`](../sdlc/bindings/gh-issue/BINDING.md) | create the labels: run the `gh` script in [`labels.md`](../sdlc/bindings/gh-issue/labels.md) |
-| Azure DevOps | [`ado-feature`](https://github.com/meridun/model-repo/blob/094f40d/sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](https://github.com/meridun/model-repo/blob/094f40d/sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) — **model-repo only**, not carried in this repo | copy the binding directory from model-repo into `sdlc/bindings/` first; no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
+| Azure DevOps | [`ado-feature`](https://github.com/meridun/model-repo/blob/ff49cd6/sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](https://github.com/meridun/model-repo/blob/ff49cd6/sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) — **model-repo only**, not carried in this repo | copy the binding directory from model-repo into `sdlc/bindings/` first; no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
 
 The binding is read at runtime, not edited: every abstract operation the core names (`claim`,
 `emit`, `dep-edge`, …) is a row in its table. If your substrate needs something different, that
@@ -106,7 +106,7 @@ does):
 |---|---|---|
 | `DESIGN_ARTIFACTS` | *(design UX track)* the fork's conventions for design artifacts — what storyboards/mockups are, where they live, how they're authored; leave unbound to run spec-track only | `docs/mockups/ per its README` |
 | `KNOWN_ENV_LIMITS` | *(verify)* declared environment limitations: the gate that can't run, its accepted substitute, and the report wording | `integration suite needs local MySQL — covered via Docker e2e` |
-| `LINT_RATCHET_CMD` | *(build, verify)* the lint ratchet's invocation, read only where `LINT_CMD` is bound to the ratchet (§ 5); leave unbound otherwise | `node sdlc/tools/check-lint-baseline.mjs` · `npm run lint:baseline` |
+| `LINT_RATCHET_CMD` | *(build, verify)* the lint ratchet's invocation, read only where `LINT_CMD` is bound to the ratchet (§ 5); leave unbound otherwise; pass `--baseline` pointing at the instance layer so a re-sync of `sdlc/` cannot overwrite it | `node sdlc/tools/check-lint-baseline.mjs --baseline .sdlc/lint-baseline.json` · `npm run lint:baseline` |
 | `DEP_AUDIT_CMD` | dependency-vulnerability scanner; binds intake's per-pass sweep (one batch issue, never a per-issue gate) and audit's lockfile-diff check | `npm audit --json` · `pip-audit` · `cargo audit` |
 | `MIGRATIONS_DIR` | schema-migrations directory; when a diff touches it, verify runs the migration checks and audit checks the diff shape | `db/migrations/` |
 | `MIGRATE_DOWN_CMD` / `MIGRATE_UP_CMD` | *(with `MIGRATIONS_DIR`)* roll the newest migration(s) back / forward against a disposable DB | `dbmate down` / `dbmate up` · `alembic downgrade -1` / `alembic upgrade head` |
@@ -123,6 +123,7 @@ does):
 | `VERIFY_STANCE` | *(verify)* an extra review stance or checklist the lane applies **inline**, never spawned or delegated; leave unbound to skip that clause | `the verifier role's checklist in .claude/agents/verifier.md` |
 | `AUDIT_STANCE` | *(audit)* an extra review stance or checklist the lane applies **inline**, adversarially, never spawned or delegated; leave unbound to skip that clause | `OWASP ASVS L1 checklist in docs/Security.md` |
 | `TELEMETRY_ENV` | *(dispatch)* where the dispatcher's launch environment enables Claude Code telemetry, plus the static resource tag; never the secret itself. Unbound → no telemetry and the digest says `telemetry: off`. Content stays redacted (§ 8a) | `scheduled task environment: CLAUDE_CODE_ENABLE_TELEMETRY=1, OTLP exporters, OTEL_RESOURCE_ATTRIBUTES=sdlc.project=acme` |
+| `GARDEN_FINDINGS` | *(dispatch Step 0c)* path, relative to the repo root, of a drift detector's findings file (the `discover` schema). Bound → the `garden` op files each new finding as a `stage:intake` issue on the hold marker with a gardening marker, at most 3 open at once; a human removes the hold to release each. Unbound → the step is skipped and the digest says `garden: off`. You supply the detector; none ships | `.sdlc/garden-findings.json` |
 
 `INVARIANTS` is the one that most repays effort — it is the shared acceptance criterion build
 implements to, verify exercises, and audit reviews for. Be specific and concrete.
@@ -131,9 +132,9 @@ Then fill the profile's variation-point lines and **known deviations** (skeleton
 [Development_SdlcComposability.md](Development_SdlcComposability.md#the-conformance-profile)).
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoFeature.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoFeature.md)
 (multi-repo Azure DevOps Features) and
-[Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/094f40d/docs/Development_SdlcProfileExample_AdoPbi.md) (single-repo
+[Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoPbi.md) (single-repo
 Azure DevOps PBIs).
 
 ## 4. The gh-issue deterministic core (recommended)
@@ -164,6 +165,14 @@ The dependency gate needs `gh` ≥ 2.86 (native issue-dependency fields in Graph
 with `repo` scope; on a failure the `lanes` / `cycle-prep` report says `deps: edge query FAILED`
 and that cycle degrades to the label-only gate rather than aborting. The same query carries each
 issue's author trust, so on that failure only `sdlc:vouched` issues stay eligible.
+
+**Retry holds (#30).** The optional `retry` op (gh-issue: `sdlc retry`) spaces a transient
+stall's retries. Its constants sit at the top of `sdlc.mjs` (`RETRY_BASE_MS`, `RETRY_CAP_MS`,
+`RETRY_MAX_ATTEMPTS`, `RETRY_SKEW_MS`, `TRANSIENT_CLASSES`); adapt them if the defaults (30 min
+doubling to 4 h, 4 attempts) don't suit. A pending hold is an `sdlc:wip` lock with no live
+worker, kept for at most the cap plus one cycle. A fork on another binding without `retry` keeps
+today's resume-once-then-park behavior; a fork with its own reaper must make it skip a pending
+hold, or it strips the lock the hold depends on.
 
 ### 4a. Migrate prose dependencies to native edges (on adoption, then every cycle)
 
@@ -206,15 +215,25 @@ Prose lines may stay as a human mirror; the edge is authoritative from here.
 A lane gate of "`<LINT_CMD>` clean" is unenforceable when `<DEFAULT_BRANCH>` is already red: a
 worker can't tell its own breakage from inherited errors, so the gate is either ignored or blocks
 everything. `sdlc/tools/check-lint-baseline.mjs` is a per-rule-id **ratchet**: it grandfathers the
-current ESLint error counts in a committed `sdlc/tools/lint-baseline.json` and fails only on
+current ESLint error counts in a committed baseline file and fails only on
 growth — counts may hold or shrink, never grow — and a rule id absent from the baseline (a new
 error class) also fails. It resolves `eslint` from *your* repo (a devDependency there; the script
 itself has no dependencies) and runs through the ESLint Node API with `cache: false`, so a stale
-`.eslintcache` can't produce phantom counts on one host and not another.
+`.eslintcache` can't produce phantom counts on one host and not another. It always lints the
+repository it lives in (the root above `sdlc/tools/`), from any working directory, so a run from a
+subdirectory gives the same verdict as a run from the root.
 
-1. Add `"lint:baseline": "node sdlc/tools/check-lint-baseline.mjs"` to `package.json` scripts.
+**Keep the baseline in your instance layer.** The default `sdlc/tools/lint-baseline.json` sits
+inside the copied `sdlc/` tree, which a re-sync from upstream can overwrite. Pass `--baseline`
+pointing outside it — for example `--baseline .sdlc/lint-baseline.json`, next to your profile — in
+the `lint:baseline` script, so the seed step, the CI step and every `--update` use it. The default
+path stays for compatibility. A relative `--baseline` resolves against the working directory, so
+run the script from the repository root.
+
+1. Add `"lint:baseline": "node sdlc/tools/check-lint-baseline.mjs --baseline .sdlc/lint-baseline.json"`
+   to `package.json` scripts.
 2. From a clean, fully installed checkout of `<DEFAULT_BRANCH>`, seed the baseline:
-   `npm run lint:baseline -- --update` and commit `sdlc/tools/lint-baseline.json`.
+   `npm run lint:baseline -- --update` and commit `.sdlc/lint-baseline.json`.
 3. Add a CI step on every PR (deterministic across hosts — `npm ci` first):
    ```yaml
    - name: Lint ratchet — ESLint error counts must not grow
@@ -228,10 +247,14 @@ itself has no dependencies) and runs through the ESLint Node API with `cache: fa
    counts with `--update` (a re-baseline that *raises* a count is a review flag, not a fix).
 
 A malformed, unreadable or wrong-shaped baseline file exits 2 with a one-line reason and a final
-`lint-baseline: next:` line, like every other failure. When more than 20 rules fail, the full list
-is written to `detail.txt` in a fresh `os.tmpdir()/lint-baseline-XXXXXX/` directory (created
-exclusively, never overwriting an existing path); the path is printed. One small directory is left
-per failing run, so clear them on shared runners.
+`lint-baseline: next:` line, like every other failure. So does a missing baseline file in check
+mode (`lint-baseline: baseline not found — <file>`; seed it with `--update`, which creates it) and
+a `--baseline` with no value (`lint-baseline: bad arguments — …`). When a non-default
+`--baseline` is in use, every re-baseline hint the script prints carries it. On every failing run
+the full per-rule list is written to `detail.txt` in a fresh `os.tmpdir()/lint-baseline-XXXXXX/`
+directory (created exclusively, never overwriting an existing path) and the path is printed; the
+console list itself is capped at 20 rules. One small directory is left per failing run, so clear
+them on shared runners.
 
 Non-ESLint stacks: the pure helpers (`aggregateCounts` / `compareToBaseline` / `reportCheck`)
 are generic — swap `lintRepo` for your linter's JSON output and keep the same baseline shape.
@@ -512,6 +535,21 @@ several conforming branches (it used to pass if the reported head matched any on
 the reported head equals only the design branch's head; zero branches stays `unavailable`. A fork
 re-copies the five lane prompts, `BINDING.md` and `sdlc.mjs`; the `ado-feature` and `ado-pbi`
 bindings apply the same rule by hand. `emit` is unchanged.
+
+**Gardening generator (#32).** Non-breaking: with the new optional key `GARDEN_FINDINGS` unbound,
+a dispatch cycle is unchanged and the digest gains only `garden: off`. The dispatcher gained an
+optional Step 0c and the binding contract an optional dispatcher op, `garden`, which files a
+drift detector's findings as `stage:intake` issues on `sdlc:hold`, never a branch or a pull
+request. To turn it on: create the `sdlc:garden` label (`labels.md`), bind `GARDEN_FINDINGS` to
+the path of a findings file (the `discover` schema), and supply a detector that writes it; none
+ships. The `gh-issue` core implements the op as `sdlc garden --findings <path> [--apply]`, capped
+at 3 open `sdlc:garden` issues in total (the `GARDEN_CAP` constant at the top of `sdlc.mjs`).
+Each filed issue waits on the hold until a human removes it, exactly like a discovery. A detector
+must never write a security-sensitive finding to the file, because the filed text is tracker
+text. Retiring lint-ratchet entries is a possible detector for forks that bind
+`LINT_RATCHET_CMD`; none ships. The `ado-feature` and `ado-pbi` bindings have no `garden` op, so
+Step 0c is skipped there. A fork re-copies `dispatch.md`, `README.md`, the template `PROFILE.md`,
+`bindings/README.md`, its binding and, on `gh-issue`, `sdlc.mjs` and `labels.md`.
 
 **Known downstreams (optional).** model-repo's `README.md` keeps a `## Known downstreams` section,
 one line per fork: the repo, its pinned version, and optionally the date it pinned. A fork adds

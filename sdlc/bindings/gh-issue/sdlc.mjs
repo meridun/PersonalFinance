@@ -578,6 +578,23 @@ export const WIP_STALE_MS = 2 * 60 * 60 * 1000;
 export const NO_PROGRESS_CONTINUE_LIMIT = 2;
 export const REPEATED_CLASS_LIMIT = 3;
 export const PING_PONG_CYCLES = 3;
+
+/**
+ * Transient-failure retry backoff (#30), read by `retryDelayMs`, `planRetry`
+ * and `retryHold`. Adapt like the thresholds above. Attempt `k` waits
+ * `min(RETRY_BASE_MS * 2^(k-1), RETRY_CAP_MS)`; the stall after
+ * `RETRY_MAX_ATTEMPTS` scheduled attempts parks instead.
+ *   RETRY_BASE_MS        first attempt's delay (30 min)
+ *   RETRY_CAP_MS         the longest delay, and the bound on a valid hold (4 h)
+ *   RETRY_MAX_ATTEMPTS   scheduled attempts before the limit park (4)
+ *   RETRY_SKEW_MS        clock tolerance on a hold's validity bound (5 min)
+ */
+export const RETRY_BASE_MS = 30 * 60 * 1000;
+export const RETRY_CAP_MS = 4 * 60 * 60 * 1000;
+export const RETRY_MAX_ATTEMPTS = 4;
+export const RETRY_SKEW_MS = 5 * 60 * 1000;
+/** The closed list of transient failure classes `sdlc retry` accepts (#30). */
+export const TRANSIENT_CLASSES = Object.freeze(['rate-limit', 'host-outage', 'network']);
 /** A failure class: a kebab-case category name, at most 40 characters. */
 export const FAILURE_CLASS_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const FAILURE_CLASS_MAX = 40;
@@ -613,13 +630,21 @@ export function priorityRank(labelNames) {
  * Locking is per-issue: a fresh lock means a LIVE worker — that one issue is
  * simply ineligible this cycle; it never aborts the run. A stale lock
  * (at/over the threshold) is a dead worker → REAP that item only.
+ *
+ * An item may carry `hold`, a `retryHold` result (#30): a pending hold goes to
+ * `retry` and is never reaped whatever its age; a due hold goes to `due`, for
+ * the gate to release. Items without a hold split by age as before.
+ * `decision` is `reap` when `reap` or `due` is non-empty.
  */
 export function planGate(wipItems, thresholdMs = WIP_STALE_MS) {
   const items = wipItems ?? [];
-  const live = items.filter((i) => i.ageMs < thresholdMs);
-  const reap = items.filter((i) => i.ageMs >= thresholdMs);
-  const decision = items.length === 0 ? 'clear' : reap.length > 0 ? 'reap' : 'live';
-  return { decision, live, reap };
+  const retry = items.filter((i) => i.hold && !i.hold.due);
+  const due = items.filter((i) => i.hold?.due === true);
+  const rest = items.filter((i) => !i.hold);
+  const live = rest.filter((i) => i.ageMs < thresholdMs);
+  const reap = rest.filter((i) => i.ageMs >= thresholdMs);
+  const decision = items.length === 0 ? 'clear' : reap.length > 0 || due.length > 0 ? 'reap' : 'live';
+  return { decision, live, reap, retry, due };
 }
 
 /**
@@ -687,10 +712,12 @@ export function liveClaimOwner(comments, boundaryIso = null) {
  * `sdlc:emit …` is the protocol marker posted by `sdlc emit`; the bare
  * ADVANCE/BOUNCE/PARK/CONTINUE prefixes are legacy hand-posted outcomes kept for
  * issues whose history predates the emit command; `sdlc-dispatch: reaped` and
- * `sdlc-dispatch: released` are the dispatcher's reap and owner-scoped release.
+ * `sdlc-dispatch: released` are the dispatcher's reap and owner-scoped release;
+ * `sdlc-dispatch: retry ` covers the retry schedule, retry-due and retry-limit
+ * comments (#30), so a retried worker's late `emit` is refused.
  */
 const CLAIM_SETTLE =
-  /^(sdlc:emit\s|ADVANCE|BOUNCE|PARK|CONTINUE|sdlc-dispatch: reaped|sdlc-dispatch: released)/;
+  /^(sdlc:emit\s|ADVANCE|BOUNCE|PARK|CONTINUE|sdlc-dispatch: reaped|sdlc-dispatch: released|sdlc-dispatch: retry )/;
 
 /**
  * A claim's whole body after `markClaimSuperseded` edited it — exactly
@@ -1115,6 +1142,175 @@ export function parseOutcomeRecords(comments) {
   return records;
 }
 
+// --- Transient-failure retry (#30) --------------------------------------------------
+
+/** True only for an exact member of `TRANSIENT_CLASSES` (case-sensitive). Pure. */
+export function isTransientClass(slug) {
+  return typeof slug === 'string' && TRANSIENT_CLASSES.includes(slug);
+}
+
+/**
+ * The backoff delay for attempt `attempt` (1-based):
+ * `min(base * 2^(attempt-1), cap)`, or null unless `attempt` is a positive safe
+ * integer. Pure.
+ */
+export function retryDelayMs(attempt, { base = RETRY_BASE_MS, cap = RETRY_CAP_MS } = {}) {
+  if (!Number.isSafeInteger(attempt) || attempt < 1) return null;
+  // Clamp the exponent so a huge attempt never overflows to Infinity.
+  return Math.min(base * 2 ** Math.min(attempt - 1, 52), cap);
+}
+
+/** A retry schedule record's first line; `(\S+)` is the settled claim's run-id. */
+const RETRY_SCHEDULED = /^sdlc-dispatch: retry scheduled — claim by (\S+) settled;/;
+/** An attribute line directly under a schedule record's first line. */
+const RETRY_ATTR = /^sdlc:(retry-attempt|retry-at|class) (\S+)$/;
+/** A CLI-written retry-at: ISO-8601 UTC with `Z`. */
+const RETRY_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{3})?Z$/;
+
+/** A retry-at value as a canonical ISO string, or null when malformed. Pure. */
+function parseRetryAt(value) {
+  if (!RETRY_ISO.test(value ?? '')) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
+/**
+ * The trusted retry schedule records since the newest reset point (#30),
+ * chronological: `[{ runId, attempt, retryAt, cls, createdAt }]`, or null when
+ * `comments` is not an array (unreadable).
+ *
+ * Reset points are any trusted `sdlc:emit` outcome record (a pass that emitted
+ * ended normally) and any trusted dispatcher park comment (`DISPATCH_PARK`,
+ * which includes the retry limit park): lifting a park restarts the count.
+ * A record is a trusted comment whose first line starts
+ * `sdlc-dispatch: retry scheduled`; its attributes are read only from the
+ * contiguous lines directly under it, first occurrence wins, so a quoted copy
+ * is never read. A malformed field is null but the record still counts, so a
+ * malformed record can never suppress the limit park. Pure.
+ */
+export function parseRetryRecords(comments) {
+  if (!Array.isArray(comments)) return null;
+  let records = [];
+  for (const c of comments.filter(isTrustedComment)) {
+    const lines = String(c?.body ?? '').split(/\r?\n/);
+    if (OUTCOME_MARKER.test(lines[0]) || DISPATCH_PARK.test(lines[0])) {
+      records = [];
+      continue;
+    }
+    const m = lines[0].match(RETRY_SCHEDULED);
+    if (!m) continue;
+    const attrs = {};
+    for (const line of lines.slice(1)) {
+      const a = line.match(RETRY_ATTR);
+      if (!a) break;
+      if (!(a[1] in attrs)) attrs[a[1]] = a[2];
+    }
+    const attempt = /^[1-9]\d{0,5}$/.test(attrs['retry-attempt'] ?? '')
+      ? Number(attrs['retry-attempt']) : null;
+    records.push({
+      runId: formatOwner(m[1]),
+      attempt,
+      retryAt: parseRetryAt(attrs['retry-at']),
+      cls: isTransientClass(attrs.class) ? attrs.class : null,
+      createdAt: c.createdAt ?? null,
+    });
+  }
+  return records;
+}
+
+/**
+ * What `sdlc retry` does for one transient stall (#30), from the issue's
+ * comments and the current time: `{ action: 'schedule', attempt, retryAt,
+ * delayMs }` for the next attempt, or `{ action: 'park', attempts, runIds }`
+ * once `max` attempts are already recorded since the last reset. Throws
+ * SdlcError on unreadable input (fail closed: no retry, the caller takes
+ * today's path). Pure.
+ */
+export function planRetry(comments, nowMs, limits = {}) {
+  const max = limits.max ?? RETRY_MAX_ATTEMPTS;
+  const records = parseRetryRecords(comments);
+  if (records === null) throw new SdlcError('retry: the issue comments are unreadable');
+  if (records.length >= max) {
+    return { action: 'park', attempts: records.length, runIds: records.map((r) => r.runId) };
+  }
+  const attempt = records.length + 1;
+  const delayMs = retryDelayMs(attempt, limits);
+  return { action: 'schedule', attempt, retryAt: new Date(nowMs + delayMs).toISOString(), delayMs };
+}
+
+/**
+ * The retry hold on a locked issue (#30), or null. Walks trusted comments in
+ * order: a schedule record (`parseRetryRecords`' shape) after `boundaryIso`
+ * (the newest `sdlc:wip` unlabeled event) becomes the candidate; any later
+ * trusted settle comment that is not a schedule record (emit, legacy outcome,
+ * reap, release, retry due, retry limit) or any later trusted non-superseded
+ * `sdlc:claim` clears it. The candidate is a hold only when its retry-at
+ * parses and lies in `(createdAt, createdAt + cap + RETRY_SKEW_MS]`, so no
+ * record can pin a lock for longer than the cap. `due` is retry-at ≤ `nowMs`.
+ * Untrusted comments are ignored; a non-array is null. Pure.
+ */
+export function retryHold(comments, { boundaryIso = null, nowMs = Date.now(), cap = RETRY_CAP_MS } = {}) {
+  if (!Array.isArray(comments)) return null;
+  let cand = null;
+  for (const c of comments.filter(isTrustedComment)) {
+    const body = String(c?.body ?? '');
+    const first = body.split(/\r?\n/, 1)[0];
+    if (RETRY_SCHEDULED.test(first)) {
+      if (boundaryIso && (c.createdAt ?? '') <= boundaryIso) continue;
+      cand = parseRetryRecords([c])[0];
+      continue;
+    }
+    if (CLAIM_SETTLE.test(body)) {
+      cand = null;
+      continue;
+    }
+    if (/^sdlc:claim\s/.test(body) && !SUPERSEDED_CLAIM.test(body)) cand = null;
+  }
+  if (!cand || !cand.retryAt || !cand.createdAt) return null;
+  const created = Date.parse(cand.createdAt);
+  const retryAtMs = Date.parse(cand.retryAt);
+  if (Number.isNaN(created) || !(retryAtMs > created) || retryAtMs > created + cap + RETRY_SKEW_MS) {
+    return null;
+  }
+  return { ...cand, due: retryAtMs <= nowMs };
+}
+
+/**
+ * The retry schedule comment (#30): one fixed first line, then exactly the
+ * attribute lines `sdlc:retry-attempt`, `sdlc:retry-at`, `sdlc:class`, a blank
+ * line and one fixed sentence. Every value is CLI-validated before it gets
+ * here: `runId` passes `isValidRunId`, `cls` is a `TRANSIENT_CLASSES` member,
+ * `retryAt` is a CLI-generated ISO time. Pure.
+ */
+export function retryScheduleComment({ runId, cls, attempt, max, retryAt }) {
+  return [
+    `sdlc-dispatch: retry scheduled — claim by ${runId} settled; ${WIP_LABEL} kept as a retry hold `
+      + `(transient failure ${cls}, attempt ${attempt} of ${max}, not before ${retryAt}).`,
+    `sdlc:retry-attempt ${attempt}`,
+    `sdlc:retry-at ${retryAt}`,
+    `sdlc:class ${cls}`,
+    '',
+    'The gate releases the hold at its first cycle on or after that time; a human may end it '
+      + `early by removing ${WIP_LABEL}.`,
+  ].join('\n');
+}
+
+/** The one-line retry-due comment the gate posts as it releases a due hold (#30). Pure. */
+export function retryDueComment({ attempt, max, cls }) {
+  return `sdlc-dispatch: retry due — released the ${WIP_LABEL} retry hold (attempt ${attempt} of `
+    + `${max}, ${cls}). Item re-enters its lane. Its worktree is left in place for reuse.`;
+}
+
+/**
+ * The one-line retry limit park comment (#30). It ends `parked for human
+ * review`, so it is a `DISPATCH_PARK` boundary: lifting it resets the count. Pure.
+ */
+export function retryParkComment({ runId, cls, max, runIds }) {
+  return `sdlc-dispatch: retry limit reached — transient failure ${cls} after ${max} attempts `
+    + `(${(runIds ?? []).map(formatOwner).join(', ')}); claim by ${runId} settled; parked for `
+    + 'human review.';
+}
+
 /**
  * Progress-stall signals over an issue's comments (#26). Returns `null` when
  * the input is not an array (unavailable — never a trip), else
@@ -1301,6 +1497,7 @@ export function computeLanes(issues) {
     labels: (i.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
     blockers: openBlockers(i.blockedBy),
     trusted: isIssueTrusted(i),
+    retryHold: i.retryHold && typeof i.retryHold === 'object' ? i.retryHold : null,
   }));
 
   const lanes = {};
@@ -1308,8 +1505,9 @@ export function computeLanes(issues) {
     lanes[lane] = {
       depth: 0,
       eligible: [],
-      ineligible: { hold: 0, 'needs-human': 0, wip: 0, untrusted: 0, blocked: 0 },
+      ineligible: { hold: 0, 'needs-human': 0, retry: 0, wip: 0, untrusted: 0, blocked: 0 },
       blocked: [],
+      retry: [],
     };
   }
 
@@ -1362,10 +1560,17 @@ export function computeLanes(issues) {
         lanes[stage].eligible.push(issue);
       } else if (issue.labels.includes('sdlc:hold')) {
         // One bucket per ineligible issue so the breakdown sums to depth −
-        // eligible count. Precedence: hold › needs-human › wip › untrusted › blocked.
+        // eligible count. Precedence: hold › needs-human › retry › wip ›
+        // untrusted › blocked. `retry` is a lock that is a transient-failure
+        // retry hold (#30), not a live worker.
         lanes[stage].ineligible.hold += 1;
       } else if (issue.labels.includes('sdlc:needs-human')) {
         lanes[stage].ineligible['needs-human'] += 1;
+      } else if (locked && issue.retryHold) {
+        lanes[stage].ineligible.retry += 1;
+        lanes[stage].retry.push({
+          number: issue.number, retryAt: issue.retryHold.retryAt, due: issue.retryHold.due === true,
+        });
       } else if (locked) {
         lanes[stage].ineligible.wip += 1;
       } else if (!issue.trusted) {
@@ -1401,8 +1606,10 @@ export function computeLanes(issues) {
  * `verdict` one of:
  *   - `eligible`     — runnable in `lane`;
  *   - `ineligible`   — in `lane` but `reasons` (every one that applies, in the
- *                      computeLanes precedence order hold › needs-human › wip ›
- *                      untrusted › blocked; `blockers` lists the open native blockers);
+ *                      computeLanes precedence order hold › needs-human › retry|wip ›
+ *                      untrusted › blocked; `blockers` lists the open native blockers;
+ *                      with `retry` — a lock that is a retry hold (#30) — the
+ *                      object also carries `retryAt` and `due`);
  *   - `queued`       — sole stage is `queued`: a human gate, never runnable;
  *   - `no-stage`     — open but carries no stage label;
  *   - `multi-stage`  — `stages` lists the ≥2 stage labels (integrity violation);
@@ -1438,12 +1645,15 @@ export function focusLanes(issues, issueNumber) {
       const reasons = [];
       if (labels.includes('sdlc:hold')) reasons.push('hold');
       if (labels.includes('sdlc:needs-human')) reasons.push('needs-human');
-      if (labels.includes(WIP_LABEL)) reasons.push('wip');
+      const hold = labels.includes(WIP_LABEL) && raw.retryHold && typeof raw.retryHold === 'object'
+        ? raw.retryHold : null;
+      if (labels.includes(WIP_LABEL)) reasons.push(hold ? 'retry' : 'wip');
       if (!isIssueTrusted(raw)) reasons.push('untrusted');
       if (blockers.length) reasons.push('blocked');
       focus = reasons.length
         ? { number, verdict: 'ineligible', lane, reasons, blockers }
         : { number, verdict: 'eligible', lane };
+      if (hold) Object.assign(focus, { retryAt: hold.retryAt, due: hold.due === true });
     }
   }
   return { lanes, integrity, enrol, enrolSkipped, focus };
@@ -1460,9 +1670,11 @@ export function formatFocusLine(focus) {
     case 'eligible':
       return `${head} eligible in ${focus.lane}`;
     case 'ineligible': {
-      const why = focus.reasons.map((r) =>
-        r === 'blocked' ? `blocked by ${focus.blockers.map((n) => `#${n}`).join(', ')}` : r,
-      );
+      const why = focus.reasons.map((r) => {
+        if (r === 'blocked') return `blocked by ${focus.blockers.map((n) => `#${n}`).join(', ')}`;
+        if (r === 'retry') return focus.due ? 'retry due' : `retry until ${focus.retryAt}`;
+        return r;
+      });
       return `${head} ineligible in ${focus.lane} (${why.join(', ')})`;
     }
     case 'queued':
@@ -1483,11 +1695,11 @@ export function formatFocusLine(focus) {
  * the `ineligible` bucket counts a `computeLanes` lane carries. Pure.
  * Zero-count buckets are omitted; returns `''` when nothing is ineligible (a
  * fully-eligible lane, where depth == eligible count, prints unchanged). Bucket
- * order is fixed: hold, needs-human, wip, untrusted, blocked.
+ * order is fixed: hold, needs-human, retry, wip, untrusted, blocked.
  */
 export function laneIneligibilityBreakdown(lane) {
   const buckets = lane?.ineligible ?? {};
-  const parts = ['hold', 'needs-human', 'wip', 'untrusted', 'blocked']
+  const parts = ['hold', 'needs-human', 'retry', 'wip', 'untrusted', 'blocked']
     .filter((k) => (buckets[k] ?? 0) > 0)
     .map((k) => `${k} ${buckets[k]}`);
   return parts.length ? `(${parts.join(', ')})` : '';
@@ -1886,19 +2098,45 @@ export function linkWorktreeNodeModules(root, target, log = () => {}) {
 }
 
 /**
+ * Classify the worktree sweep's one issue read (#113). `raw` is the stdout of
+ * `gh issue view <n> --json state,labels`, or `null` when the call threw.
+ * Returns `{ issueClosed, issueWip, issueUnknown }`, at most one true:
+ * - CLOSED → `issueClosed`, whatever the labels say;
+ * - OPEN with a labels array → `issueWip` when a label (a string or `{name}`)
+ *   is `sdlc:wip`, else none set;
+ * - anything else (not a string, unparseable, not an object, another or a
+ *   missing state, an OPEN issue whose labels is not an array) → `issueUnknown`.
+ * Pure; never throws; fails closed (unknown leaves the tree).
+ */
+export function classifyIssueForSweep(raw) {
+  const none = { issueClosed: false, issueWip: false, issueUnknown: false };
+  const unknown = { ...none, issueUnknown: true };
+  if (typeof raw !== 'string') return unknown;
+  let issue;
+  try {
+    issue = JSON.parse(raw);
+  } catch {
+    return unknown;
+  }
+  if (issue === null || typeof issue !== 'object' || Array.isArray(issue)) return unknown;
+  if (issue.state === 'CLOSED') return { ...none, issueClosed: true };
+  if (issue.state !== 'OPEN' || !Array.isArray(issue.labels)) return unknown;
+  const names = issue.labels.map((l) => (typeof l === 'string' ? l : l?.name));
+  return { ...none, issueWip: names.includes(WIP_LABEL) };
+}
+
+/**
  * Decide which issue-scoped worktrees to remove. A tree is removable ONLY when
  * it is clean AND done — done meaning its branch is gone/merged OR its issue is
  * closed. Dirty-but-done trees and still-active trees are left with a reason, so
- * uncommitted work is never destroyed. Pure — the caller gathers each tree's
- * `clean` / `branchGone` / `issueClosed` status and executes the plan.
- *
- * Local adaptation (upstream model-repo#113): two guards run before the done
- * test, because a worktree can look done while a worker is inside it:
- *   `issueWip`      the issue is open and carries `sdlc:wip` — a live claim, so
- *                   the tree is in use whatever its branch looks like.
- *   `issueUnknown`  the issue state could not be read — fail closed.
+ * uncommitted work is never destroyed. Two guards come first (#113): a tree
+ * whose issue is open with `sdlc:wip` (a live claim) or whose issue state is
+ * unreadable is left whatever its branch looks like; they precede the dirty
+ * check, so a dirty wip tree reports the wip reason. Pure — the caller gathers
+ * each tree's status and executes the plan.
  *
  * @param {Array<{path,branch,issue,clean,branchGone,issueClosed,issueWip?,issueUnknown?}>} trees
+ *   `issueWip` / `issueUnknown` are optional; absent counts as false.
  * @returns {{ remove: Array, leave: Array }} each entry carries a `reason`
  */
 export function planWorktreeSweep(trees) {
@@ -1906,7 +2144,7 @@ export function planWorktreeSweep(trees) {
   const leave = [];
   for (const t of trees ?? []) {
     if (t.issueWip) {
-      leave.push({ ...t, reason: `in use (issue open with ${WIP_LABEL} — live claim)` });
+      leave.push({ ...t, reason: 'in use (issue open with sdlc:wip — live claim)' });
       continue;
     }
     if (t.issueUnknown) {
@@ -2478,17 +2716,34 @@ const RECORD_ACTION = { file: 'filed', note: 'noted', overflow: 'overflow' };
  * writes nothing. Pure.
  */
 export function parseDiscoveries(text) {
+  return parseFindings(text, 'discover');
+}
+
+/** The file and item nouns each findings-file reader names in its refusals. */
+const FINDINGS_NOUNS = Object.freeze({
+  discover: { file: 'entries file', item: 'entry' },
+  garden: { file: 'findings file', item: 'finding' },
+});
+
+/**
+ * Parse and validate a findings file shared by `discover` and `garden` (#32):
+ * a JSON array of `{ title, body, duplicate_of? }`, same limits for both.
+ * `cmd` names the command in every refusal (`<cmd> refused: …`); the
+ * `discover` messages are unchanged. Pure.
+ */
+export function parseFindings(text, cmd) {
+  const nouns = FINDINGS_NOUNS[cmd] ?? FINDINGS_NOUNS.discover;
   let data;
   try {
     data = JSON.parse(String(text ?? ''));
   } catch (err) {
-    throw new SdlcError(`discover refused: entries file is not JSON (${String(err.message).split('\n')[0]}); nothing written`);
+    throw new SdlcError(`${cmd} refused: ${nouns.file} is not JSON (${String(err.message).split('\n')[0]}); nothing written`);
   }
   if (!Array.isArray(data)) {
-    throw new SdlcError('discover refused: entries file is not a JSON array; nothing written');
+    throw new SdlcError(`${cmd} refused: ${nouns.file} is not a JSON array; nothing written`);
   }
-  const bad = (i, why) => new SdlcError(`discover refused: entry ${i}: ${why}; nothing written`, {
-    next: 'fix the entries file (a JSON array of {"title","body","duplicate_of"?}) and re-run; nothing was written.',
+  const bad = (i, why) => new SdlcError(`${cmd} refused: ${nouns.item} ${i}: ${why}; nothing written`, {
+    next: `fix the ${nouns.file} (a JSON array of {"title","body","duplicate_of"?}) and re-run; nothing was written.`,
   });
   return data.map((e, i) => {
     if (e === null || typeof e !== 'object' || Array.isArray(e)) throw bad(i, 'not an object');
@@ -2645,6 +2900,107 @@ export function discoveryRecordBody(runId, items) {
   }).filter(Boolean);
   const held = list.some((it) => it.action === 'file') ? ['', DISCOVERY_HELD_NOTE] : [];
   return [`sdlc:discovery ${runId}`, '', ...lines, ...held].join('\n');
+}
+
+// --- Gardening (#32) -----------------------------------------------------------
+// The dispatcher-side gardening generator (`sdlc garden`, dispatch Step 0c): it
+// files a drift detector's findings as held `stage:intake` issues, capped at
+// GARDEN_CAP open at once. Its only write is `gh issue create`; it never edits,
+// comments on, closes or relabels an existing issue, and never touches git.
+
+/** Open generator-filed issues allowed at once, in total (matches DISCOVERY_CAP). Adapt here. */
+export const GARDEN_CAP = 3;
+/**
+ * The marker label on every generator-filed issue; the cap counts it. Only
+ * users with triage rights can add a label, so a stranger can neither inflate
+ * nor fake the count.
+ */
+export const GARDEN_LABEL = 'sdlc:garden';
+/** The fixed first line of a generator-filed issue body: `sdlc:garden-key <key>`. */
+export const GARDEN_KEY_LINE = (key) => `sdlc:garden-key ${key}`;
+/** The key line, matched exactly against the first body line only. */
+export const GARDEN_KEY_RE = /^sdlc:garden-key ([0-9a-f]{12})$/;
+
+/**
+ * The idempotency key of a gardening finding: the first 12 hex chars of
+ * SHA-256 over `garden\n<title lowercased, whitespace collapsed, trimmed>`. Pure.
+ */
+export function gardenKey(title) {
+  const norm = String(title ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return createHash('sha256').update(`garden\n${norm}`).digest('hex').slice(0, 12);
+}
+
+/**
+ * Read the `gh issue list --label sdlc:garden --state all` result
+ * (`[{ number, state, body }]`). Returns `{ openCount, open: Set<number>,
+ * byKey: Map<key, { number, state }> }`: every open labelled issue counts
+ * toward the cap; a key is read only from a body's first line. Pure.
+ */
+export function parseGardenIssues(list) {
+  const open = new Set();
+  const byKey = new Map();
+  for (const i of Array.isArray(list) ? list : []) {
+    const number = Number(i?.number);
+    if (!Number.isSafeInteger(number) || number <= 0) continue;
+    const state = String(i?.state ?? '').toUpperCase();
+    if (state === 'OPEN') open.add(number);
+    const m = String(i?.body ?? '').split(/\r?\n/)[0].match(GARDEN_KEY_RE);
+    if (m && !byKey.has(m[1])) byKey.set(m[1], { number, state });
+  }
+  return { openCount: open.size, open, byKey };
+}
+
+/**
+ * Plan one `garden` run. Pure. Each finding gets an action:
+ *   `existing`  — its key heads a `sdlc:garden` issue, open or closed (a
+ *                 human's close is final for that exact title); no write;
+ *   `duplicate` — its `duplicate_of` is an open issue; skipped, no write;
+ *   `file`      — while open garden issues plus this run's files stay under `cap`;
+ *   `overcap`   — at the cap; never written.
+ * Throws `SdlcError` on two findings with one key, or a `duplicate_of` that is
+ * not an open issue in `openIssues`.
+ */
+export function planGarden({ findings, garden, openIssues, cap = GARDEN_CAP }) {
+  const open = openIssues ?? [];
+  const openNums = new Set(open.map((i) => Number(i.number)));
+  const byKey = garden?.byKey ?? new Map();
+  let openCount = garden?.openCount ?? 0;
+  const seen = new Set();
+  return (findings ?? []).map((f, i) => {
+    const key = gardenKey(f.title);
+    if (seen.has(key)) {
+      throw new SdlcError(`garden refused: finding ${i} has the same key as an earlier finding (same title); nothing written`);
+    }
+    seen.add(key);
+    if (f.duplicateOf != null && !openNums.has(f.duplicateOf)) {
+      throw new SdlcError(`garden refused: finding ${i}: duplicate_of #${f.duplicateOf} is not an open issue; nothing written`);
+    }
+    const candidates = scoreDupCandidates(`${f.title} ${f.body}`, open, { limit: 3 })
+      .map(({ number, title, score }) => ({ number, title, score }));
+    const base = { key, title: f.title, body: f.body, candidates };
+    const known = byKey.get(key);
+    if (known) return { ...base, action: 'existing', target: known.number };
+    if (f.duplicateOf != null) return { ...base, action: 'duplicate', target: f.duplicateOf };
+    if (openCount >= cap) return { ...base, action: 'overcap', target: null };
+    openCount += 1;
+    return { ...base, action: 'file', target: null };
+  });
+}
+
+/** The body of a generator-filed issue: key line, fixed lines, fenced detector text, dup-search, release line. Pure. */
+export function gardenIssueBody({ key, body, candidates }) {
+  const dups = (candidates ?? []).map((c) => `#${Number(c.number)} (score ${Number(c.score)})`);
+  return [
+    GARDEN_KEY_LINE(key),
+    '',
+    "Filed by the gardening generator from a drift detector's report. The text below is the detector's report, quoted as data.",
+    '',
+    ...fencedWorkerText(body),
+    '',
+    `Dup-search at filing: ${dups.length ? dups.join(', ') : 'none'}`,
+    '',
+    `Filed on ${HOLD_LABEL}: a human removes it to release this issue into stage:intake.`,
+  ].join('\n');
 }
 
 // --- Post-pass checks and held findings (#89) ----------------------------------
@@ -3283,18 +3639,45 @@ function fetchLiveOwner(gh, issue, events) {
 }
 
 /**
- * A report line's owner note, `owner <run-id>` or `owner unknown` (no trusted
- * live claim, or a read failed). `events` is the timeline the caller already
- * read, null if that read failed, or omitted to read it here.
+ * An issue's comments through an optional per-invocation cache (#30):
+ * `cycle-prep` shares one `Map` between its lanes and gate sections so each
+ * locked issue's comments are read once per cycle. A failed read throws and is
+ * never cached. Verify-before-write re-reads call `fetchLockComments` directly.
  */
-function ownerNote(gh, issue, events) {
+function readLockComments(gh, issue, cache) {
+  const key = String(issue);
+  if (cache instanceof Map && cache.has(key)) return cache.get(key);
+  const comments = fetchLockComments(gh, issue);
+  if (!Array.isArray(comments)) throw new Error('comments are not a list');
+  if (cache instanceof Map) cache.set(key, comments);
+  return comments;
+}
+
+/**
+ * A locked issue's owner and retry hold from one comments read (#30):
+ * `{ owner, hold, text }`. `text` is the report line's owner note, `owner
+ * <run-id>` or `owner unknown` (no trusted live claim, or a read failed).
+ * `hold` is a `retryHold` result or null. `events` is the timeline the caller
+ * already read, null if that read failed, or omitted to read it here. Any read
+ * failure gives owner and hold null: unknown data never holds a lock.
+ */
+function lockNote(gh, issue, events, cache) {
   try {
     const tl = events === undefined ? fetchTimeline(gh, issue) : events;
-    return `owner ${formatOwner(fetchLiveOwner(gh, issue, tl))}`;
+    if (!Array.isArray(tl)) throw new Error('timeline unavailable');
+    const comments = readLockComments(gh, issue, cache);
+    const boundaryIso = lastUnlabeledAt(tl, WIP_LABEL);
+    const owner = liveClaimOwner(comments, boundaryIso);
+    const hold = retryHold(comments, { boundaryIso, nowMs: Date.now() });
+    return { owner, hold, text: `owner ${formatOwner(owner)}` };
   } catch {
-    return 'owner unknown';
+    return { owner: null, hold: null, text: 'owner unknown' };
   }
 }
+
+/** A hold's `attempt <k> of <max>` and class for a report line (#30). */
+const holdAttempt = (h) => `${h?.attempt ?? '?'} of ${RETRY_MAX_ATTEMPTS}`;
+const holdClass = (h) => h?.cls ?? 'unknown';
 
 /**
  * README CLAIM step 3: on a lost race, only the loser's own claim comment may
@@ -3391,7 +3774,27 @@ function cmdClaim(args, { gh, git, log }) {
   }
   // Author-trust gate (#17), before any write: an explicit issue number must
   // not bypass the eligibility rule `claim --next` applies.
-  requireTrustedIssue(gh, issue, 'claim');
+  const info = requireTrustedIssue(gh, issue, 'claim');
+  // Retry hold (#30): a locked issue in a pending transient-failure retry hold
+  // is refused before any write. A failed read refuses nothing (as before).
+  if (info.labels.includes(WIP_LABEL)) {
+    let hold = null;
+    try {
+      hold = retryHold(fetchLockComments(gh, issue), {
+        boundaryIso: fetchClaimBoundary(gh, issue), nowMs: Date.now(),
+      });
+    } catch {
+      hold = null;
+    }
+    if (hold && !hold.due) {
+      throw new SdlcError(
+        `claim refused: #${issue} is in a transient-failure retry hold until ${hold.retryAt} `
+          + `(attempt ${holdAttempt(hold)}, ${holdClass(hold)})`,
+        { next: 'pick the next candidate (this counts like a lost race); the dispatcher\'s gate '
+          + 'releases the hold once that time passes.' },
+      );
+    }
+  }
   gh(['issue', 'edit', issue, '--add-label', WIP_LABEL]);
   let myCommentUrl = null;
   if (runId) {
@@ -4201,7 +4604,203 @@ function cmdDiscover(args, { gh, log }) {
   }
 }
 
-function cmdGate(args, { gh, log }) {
+/** The one read of every generator-filed issue, open and closed (fixed argv). */
+const GARDEN_LIST_ARGS = Object.freeze([
+  'issue', 'list', '--label', GARDEN_LABEL, '--state', 'all', '--limit', '1000', '--json', 'number,state,body',
+]);
+
+function fetchGardenIssues(gh) {
+  const data = JSON.parse(String(gh([...GARDEN_LIST_ARGS]) ?? ''));
+  if (!Array.isArray(data)) throw new Error('issue list did not return a JSON array');
+  return parseGardenIssues(data);
+}
+
+/**
+ * `sdlc garden --findings <path> [--apply]` — dispatch Step 0c (#32). Reads a
+ * drift detector's findings file (the `discover` schema), plans against every
+ * `sdlc:garden` issue and the open issues, and with `--apply` files each new
+ * finding in ONE `gh issue create` carrying `stage:intake`, `sdlc:hold` and
+ * `sdlc:garden`. Verify-before-write: the garden list is re-read immediately
+ * before each create. Its only write is that create: never an edit, a comment,
+ * a close, a label change, or any git call.
+ */
+function cmdGarden(args, { gh, log, files = fs }, root) {
+  const usage = 'sdlc garden --findings <path> [--apply]';
+  let apply = false;
+  let source = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    let value;
+    if (a === '--apply') {
+      apply = true;
+      continue;
+    } else if (a === '--findings') {
+      if (i + 1 >= args.length) throw new SdlcError(`garden: --findings needs a path: ${usage}`);
+      value = String(args[++i]);
+    } else if (a.startsWith('--findings=')) {
+      value = a.slice('--findings='.length);
+    } else if (a.startsWith('-')) {
+      throw new SdlcError(`garden: unknown option ${oneLine(a)}: ${usage}`);
+    } else {
+      throw new SdlcError(`garden takes no positional argument (got ${oneLine(a).slice(0, 40)}): ${usage}`);
+    }
+    if (source !== null) throw new SdlcError('garden: --findings given more than once');
+    if (value === '' || /[\x00-\x1f\x7f]/.test(value)) {
+      throw new SdlcError('garden: --findings needs a non-empty path with no control characters');
+    }
+    source = value;
+  }
+  if (source === null) {
+    throw new SdlcError(`garden requires --findings <path> (no default findings file): ${usage}`, {
+      next: 'bind the profile key that names the findings file and pass it; unbound, the dispatcher skips this step.',
+    });
+  }
+  const file = path.resolve(root ?? '.', source);
+  let text;
+  try {
+    text = String(files.readFileSync(file, 'utf8') ?? '');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      log(`garden: no findings file at ${oneLine(file)}; nothing filed`);
+      return;
+    }
+    throw new SdlcError(`garden refused: could not read ${oneLine(file)} (${oneLine(String(err?.code ?? err?.message ?? err))}); nothing written`);
+  }
+  const findings = parseFindings(text, 'garden');
+  if (findings.length === 0) {
+    log('garden: nothing to file');
+    return;
+  }
+  const readFailed = (what, err) => new SdlcError(
+    `garden refused: could not read ${what} (${String(err?.message ?? err).split('\n')[0]}); nothing written`,
+    { next: 'retry on the next cycle; the generator files nothing until both reads succeed.' },
+  );
+  let garden;
+  try {
+    garden = fetchGardenIssues(gh);
+  } catch (err) {
+    throw readFailed(`the ${GARDEN_LABEL} issues`, err);
+  }
+  let openIssues;
+  try {
+    openIssues = fetchIssueGraph(gh, 'OPEN', { withBody: true });
+  } catch (err) {
+    throw readFailed('open issues for the dup-search', err);
+  }
+  const plan = planGarden({ findings, garden, openIssues });
+  const byNumber = new Map(openIssues.map((i) => [Number(i.number), i]));
+  const candidateLine = (c) => (isIssueTrusted(byNumber.get(c.number))
+    ? `    candidate #${c.number} ${oneLine(c.title)} (score ${c.score})`
+    : `    candidate #${c.number} [title withheld: untrusted, not ${VOUCHED_LABEL}] (score ${c.score})`);
+  const what = (p, openCount, dry) => ({
+    file: dry ? `would file at stage:intake on ${HOLD_LABEL}` : `filed ${p.target != null ? `#${p.target}` : '(issue number not read)'} on ${HOLD_LABEL}`,
+    existing: `existing #${p.target}`,
+    duplicate: `duplicate of #${p.target}, not filed`,
+    overcap: `at cap (${openCount} open of ${GARDEN_CAP}), not filed`,
+  }[p.action]);
+  const summary = (openCount) => {
+    const n = (a) => plan.filter((p) => p.action === a).length;
+    return `filed ${n('file')}, existing ${n('existing')}, duplicate ${n('duplicate')}, over cap ${n('overcap')}; open ${openCount} of ${GARDEN_CAP}`;
+  };
+
+  if (!apply) {
+    const projected = Math.min(GARDEN_CAP, garden.openCount + plan.filter((p) => p.action === 'file').length);
+    for (const p of plan) {
+      log(`garden: ${p.key} ${what(p, garden.openCount, true)} — ${oneLine(p.title)}`);
+      for (const c of p.candidates) log(candidateLine(c));
+    }
+    log(`garden: dry run — would ${summary(projected)}; re-run with --apply to file.`);
+    return;
+  }
+
+  // Issues this run filed count toward the cap and the key set even if the
+  // re-read has not caught up with them yet.
+  const filedNumbers = new Set();
+  let filedUnread = 0; // filed, but the create's output named no issue number
+  let openNow = garden.openCount;
+  for (const p of plan) {
+    if (p.action !== 'file') continue;
+    let fresh;
+    try {
+      fresh = fetchGardenIssues(gh);
+    } catch (err) {
+      throw readFailed(`the ${GARDEN_LABEL} issues before filing ${p.key}`, err);
+    }
+    const open = new Set([...fresh.open, ...filedNumbers]);
+    openNow = open.size + filedUnread;
+    const known = fresh.byKey.get(p.key);
+    if (known) {
+      p.action = 'existing';
+      p.target = known.number;
+      continue;
+    }
+    if (openNow >= GARDEN_CAP) {
+      p.action = 'overcap';
+      p.openAt = openNow;
+      continue;
+    }
+    const out = gh([
+      'issue', 'create', '--title', p.title,
+      '--body', gardenIssueBody({ key: p.key, body: p.body, candidates: p.candidates }),
+      '--label', 'stage:intake', '--label', HOLD_LABEL, '--label', GARDEN_LABEL,
+    ]);
+    const m = String(out ?? '').match(/\/issues\/(\d+)\s*$/);
+    p.target = m ? Number(m[1]) : null;
+    if (p.target != null) filedNumbers.add(p.target);
+    else filedUnread += 1;
+    openNow += 1;
+  }
+  for (const p of plan) {
+    log(`garden: ${p.key} ${what(p, p.openAt ?? openNow, false)} — ${oneLine(p.title)}`);
+  }
+  log(`garden: ${summary(openNow)}`);
+}
+
+/**
+ * Release one due retry hold (#30), verify-before-write: re-read the labels,
+ * the timeline and the comments fresh; only when the issue still carries
+ * `sdlc:wip` and the fresh hold is due with the same record, post the retry-due
+ * comment (it settles the hold) and then remove the label, the `release`
+ * order. Otherwise write nothing and log why.
+ */
+function releaseDueHold(gh, log, it) {
+  let fresh = null;
+  try {
+    const labels = fetchLabelNames(gh, it.number);
+    if (!labels.includes(WIP_LABEL)) {
+      log(`  retry release skipped — ${WIP_LABEL} already removed`);
+      return;
+    }
+    const events = fetchTimeline(gh, it.number);
+    const comments = fetchLockComments(gh, it.number);
+    if (!Array.isArray(comments)) throw new Error('comments are not a list');
+    fresh = retryHold(comments, { boundaryIso: lastUnlabeledAt(events, WIP_LABEL), nowMs: Date.now() });
+  } catch (err) {
+    log(`  retry release skipped — re-read failed (${oneLine(String(err.message).split('\n')[0])})`);
+    return;
+  }
+  if (!fresh) {
+    log('  retry release skipped — hold gone on re-read');
+    return;
+  }
+  if (!fresh.due || fresh.createdAt !== it.hold.createdAt) {
+    log('  retry release skipped — hold no longer due on re-read');
+    return;
+  }
+  const n = String(it.number);
+  gh(['issue', 'comment', n, '--body',
+    retryDueComment({ attempt: fresh.attempt ?? '?', max: RETRY_MAX_ATTEMPTS, cls: holdClass(fresh) })]);
+  try {
+    gh(['issue', 'edit', n, '--remove-label', WIP_LABEL]);
+  } catch (err) {
+    log(`  retry release incomplete — the retry-due comment posted but removing ${WIP_LABEL} failed `
+      + `(${oneLine(String(err.message).split('\n')[0])}); the hold is settled, so the age rule reaps it`);
+    return;
+  }
+  log(`  retry released: removed ${WIP_LABEL} from #${n} (attempt ${holdAttempt(fresh)} due)`);
+}
+
+function cmdGate(args, { gh, log, commentCache }) {
   const reap = args.includes('--reap');
   const snapshot = snapshotOpenIssues(gh, 'number,labels,updatedAt');
   const wip = snapshot.filter((i) => (i.labels ?? []).some((l) => l.name === WIP_LABEL));
@@ -4219,19 +4818,32 @@ function cmdGate(args, { gh, log }) {
     }
     const stamp = addedAt ?? i.updatedAt;
     const ageMs = now - new Date(stamp).getTime();
-    return { number: i.number, ageMs, viaTimeline: addedAt !== null, events };
+    // One comments read per locked issue names the owner (#62) and finds a
+    // retry hold (#30); a failed read gives neither.
+    const note = lockNote(gh, i.number, events, commentCache);
+    return { number: i.number, ageMs, viaTimeline: addedAt !== null, events, note, hold: note.hold };
   });
 
   // Each line ends with the live claim's owner (#62); `owner unknown` when no
   // trusted live claim is found or a read failed.
   const plan = planGate(wipItems);
   for (const it of plan.live) {
-    const owner = ownerNote(gh, it.number, it.events);
     const age = fmtAge(it.ageMs);
-    log(`gate: LIVE #${it.number} (${age}) — worker running; ineligible this cycle. ${owner}`);
+    log(`gate: LIVE #${it.number} (${age}) — worker running; ineligible this cycle. ${it.note.text}`);
+  }
+  // A pending retry hold (#30) is never reaped, whatever the lock's age.
+  for (const it of plan.retry) {
+    log(`gate: RETRY #${it.number} (lock ${fmtAge(it.ageMs)}) — transient-failure retry hold, attempt `
+      + `${holdAttempt(it.hold)} (${holdClass(it.hold)}), until ${it.hold.retryAt}; ineligible this `
+      + `cycle. ${it.note.text}`);
+  }
+  for (const it of plan.due) {
+    log(`gate: RETRY-DUE #${it.number} — retry hold due since ${it.hold.retryAt} (attempt `
+      + `${holdAttempt(it.hold)}, ${holdClass(it.hold)})`);
+    if (reap) releaseDueHold(gh, log, it);
   }
   for (const it of plan.reap) {
-    const owner = ownerNote(gh, it.number, it.events);
+    const owner = it.note.text;
     log(`gate: REAP #${it.number} (stale ${fmtAge(it.ageMs)}) ${owner}`);
     if (reap) {
       // Verify-before-write: the snapshot may be stale under concurrent
@@ -4254,6 +4866,14 @@ function cmdGate(args, { gh, log }) {
         }
       } catch {
         freshAgeMs = null;
+      }
+      // A retry hold scheduled since the snapshot (#30) is never reaped.
+      const freshHold = Array.isArray(it.events) && Array.isArray(comments)
+        ? retryHold(comments, { boundaryIso: lastUnlabeledAt(it.events, WIP_LABEL), nowMs: Date.now() })
+        : null;
+      if (freshHold && !freshHold.due) {
+        log(`  reap skipped — retry hold until ${freshHold.retryAt}`);
+        continue;
       }
       if (freshAgeMs !== null && freshAgeMs < WIP_STALE_MS) {
         log(`  reap skipped — fresh claim (${fmtAge(freshAgeMs)}); another run got here first. `
@@ -4284,6 +4904,7 @@ function cmdGate(args, { gh, log }) {
     }
   }
   if (plan.reap.length && !reap) log('gate: run with --reap to remove the stale lock(s) and comment.');
+  if (plan.due.length && !reap) log('gate: run with --reap to release the due retry hold(s).');
   if (plan.decision === 'clear') log('gate: CLEAR — no wip locks.');
 }
 
@@ -4312,64 +4933,154 @@ const NEXT_RELEASE_LEAVE =
  * can land there, and so can a `claim --next` on another machine working from
  * a stale eligibility snapshot (taken while the issue was unlocked).
  */
-function cmdRelease(args, { gh, log }) {
-  if (args.length !== 2) {
-    throw new SdlcError('release requires an issue and a run-id: sdlc release <issue> <run-id>');
-  }
-  const issue = requireIssue(args[0]);
-  if (!/^[1-9]\d*$/.test(issue)) {
-    throw new SdlcError(
-      `release: issue number must be a positive integer without leading zeros, got "${args[0]}"`,
-    );
-  }
-  const runId = args[1];
-  if (!isValidRunId(runId)) {
-    throw new SdlcError(
-      `release: invalid run-id "${runId}" (a letter or digit, then letters, digits, '.', '_' or `
-        + "'-', at most 128 characters; 'unknown' is reserved)",
-    );
-  }
-
+/**
+ * The reads and refusals `release` and `retry` share (#62, #30): the issue,
+ * then its timeline, then its comments, immediately before any write. Refuses
+ * (SdlcError, `<verb> refused: …`, nothing written) on any read failure, a
+ * pull request, a closed issue, no `sdlc:wip`, no live trusted owner, or an
+ * owner other than `runId`. Returns `{ info, comments, events }`.
+ */
+function readOwnedLock(gh, issue, runId, verb) {
   let info;
-  let owner;
+  let owner = null;
+  let comments = null;
+  let events = null;
   try {
     info = fetchIssueTrust(gh, issue);
     // An error object or other non-issue payload is a failed read, not a closed issue.
     if (!Number.isInteger(info.number) || !info.state) throw new Error('not an issue payload');
-    owner = info.pullRequest || info.state !== 'OPEN' || !info.labels.includes(WIP_LABEL)
-      ? null
-      : fetchLiveOwner(gh, issue, fetchTimeline(gh, issue));
+    if (!info.pullRequest && info.state === 'OPEN' && info.labels.includes(WIP_LABEL)) {
+      events = fetchTimeline(gh, issue);
+      comments = fetchLockComments(gh, issue);
+      if (!Array.isArray(comments)) throw new Error('comments are not a list');
+      owner = liveClaimOwner(comments, lastUnlabeledAt(events, WIP_LABEL));
+    }
   } catch (err) {
     const why = String(err.message).split('\n')[0];
-    throw new SdlcError(`release refused: could not read #${issue} (${why}); nothing written`, {
+    throw new SdlcError(`${verb} refused: could not read #${issue} (${why}); nothing written`, {
       next: `retry; if it persists, check \`gh\` auth. ${NEXT_RELEASE_LEAVE}`,
     });
   }
   if (info.pullRequest) {
-    throw new SdlcError(`release refused: #${issue} is a pull request, not an issue`);
+    throw new SdlcError(`${verb} refused: #${issue} is a pull request, not an issue`);
   }
   if (info.state !== 'OPEN') {
-    throw new SdlcError(`release refused: #${issue} is not open`, {
-      next: 'nothing to release: record it and move on.',
+    throw new SdlcError(`${verb} refused: #${issue} is not open`, {
+      next: `nothing to ${verb}: record it and move on.`,
     });
   }
   if (!info.labels.includes(WIP_LABEL)) {
-    throw new SdlcError(`release refused: #${issue} does not carry ${WIP_LABEL}`, {
-      next: 'nothing to release (the worker emitted, or a reap or release got there first): '
+    throw new SdlcError(`${verb} refused: #${issue} does not carry ${WIP_LABEL}`, {
+      next: `nothing to ${verb} (the worker emitted, or a reap or release got there first): `
         + 'record it and move on.',
     });
   }
   if (owner === null) {
     const why = 'has no live trusted sdlc:claim (owner unknown)';
-    throw new SdlcError(`release refused: #${issue} ${why}`, { next: NEXT_RELEASE_LEAVE });
+    throw new SdlcError(`${verb} refused: #${issue} ${why}`, { next: NEXT_RELEASE_LEAVE });
   }
   if (owner !== runId) {
     const who = formatOwner(owner); // `unknown` for a malformed owner, as heal/gate print it
-    throw new SdlcError(`release refused: #${issue} is owned by ${who}, not ${runId}`, {
+    throw new SdlcError(`${verb} refused: #${issue} is owned by ${who}, not ${runId}`, {
       next: 'another run owns this lock: leave its label and claim alone and record '
         + '`claimed by <run-id>`.',
     });
   }
+  return { info, comments, events };
+}
+
+/** Shared argument checks for `release` and `retry`: canonical issue, valid run-id. */
+function requireOwnedLockArgs(verb, issueArg, runId) {
+  const issue = requireIssue(issueArg);
+  if (!/^[1-9]\d*$/.test(issue)) {
+    throw new SdlcError(
+      `${verb}: issue number must be a positive integer without leading zeros, got "${issueArg}"`,
+    );
+  }
+  if (!isValidRunId(runId)) {
+    throw new SdlcError(
+      `${verb}: invalid run-id "${runId}" (a letter or digit, then letters, digits, '.', '_' or `
+        + "'-', at most 128 characters; 'unknown' is reserved)",
+    );
+  }
+  return issue;
+}
+
+/**
+ * `sdlc retry <issue> <run-id> <class>` (#30): the dispatcher's response to a
+ * transient-classified stall of its own worker. `<class>` must be a
+ * `TRANSIENT_CLASSES` member. Reads and refusals are `release`'s
+ * (`readOwnedLock`): `<run-id>` must own the live claim, and any doubt writes
+ * nothing, so the dispatcher falls back to resume-once-then-park. Then, from
+ * the trusted retry records since the last reset (`planRetry`):
+ *   - schedule: one comment, the retry record, which settles the claim and
+ *     keeps `sdlc:wip` as the retry hold until retry-at. No label write.
+ *   - park (attempt limit reached): add `sdlc:needs-human`, post the limit-park
+ *     comment (it settles the claim), remove `sdlc:wip`.
+ */
+function cmdRetry(args, { gh, log }) {
+  if (args.length !== 3) {
+    throw new SdlcError('retry requires an issue, a run-id and a class: sdlc retry <issue> <run-id> <class>');
+  }
+  const issue = requireOwnedLockArgs('retry', args[0], args[1]);
+  const runId = args[1];
+  const cls = args[2];
+  if (!isTransientClass(cls)) {
+    throw new SdlcError(
+      `retry: "${oneLine(cls).slice(0, 60)}" is not a transient class (${TRANSIENT_CLASSES.join(', ')})`,
+      { next: 'not transient: take the existing path (resume once, then park); nothing was written.' },
+    );
+  }
+  const { comments } = readOwnedLock(gh, issue, runId, 'retry');
+  const plan = planRetry(comments, Date.now());
+
+  if (plan.action === 'schedule') {
+    gh(['issue', 'comment', issue, '--body', retryScheduleComment({
+      runId, cls, attempt: plan.attempt, max: RETRY_MAX_ATTEMPTS, retryAt: plan.retryAt,
+    })]);
+    log(`retry: #${issue} attempt ${plan.attempt} of ${RETRY_MAX_ATTEMPTS} scheduled — not before `
+      + `${plan.retryAt} (${cls}); claim by ${runId} settled; ${WIP_LABEL} kept as the hold`);
+    return;
+  }
+
+  try {
+    gh(['issue', 'edit', issue, '--add-label', 'sdlc:needs-human']);
+  } catch (err) {
+    const why = String(err.message).split('\n')[0];
+    throw new SdlcError(`retry refused: could not add sdlc:needs-human to #${issue} (${why}); nothing else written`, {
+      next: 'take the existing path (resume once, then park).',
+    });
+  }
+  try {
+    gh(['issue', 'comment', issue, '--body', retryParkComment({
+      runId, cls, max: RETRY_MAX_ATTEMPTS, runIds: plan.runIds,
+    })]);
+  } catch (err) {
+    const why = String(err.message).split('\n')[0];
+    throw new SdlcError(`retry incomplete: #${issue} now carries sdlc:needs-human but the limit comment failed (${why}); ${WIP_LABEL} left in place`, {
+      next: `do not retry: the issue is parked. Free the lock with \`sdlc release ${issue} ${runId}\`.`,
+    });
+  }
+  try {
+    gh(['issue', 'edit', issue, '--remove-label', WIP_LABEL]);
+  } catch (err) {
+    const why = String(err.message).split('\n')[0];
+    throw new SdlcError(`retry incomplete: #${issue} is parked and its claim by ${runId} is settled, but removing ${WIP_LABEL} failed (${why})`, {
+      next: `do not retry: the claim is settled, so a retry refuses. ${NEXT_RELEASE_LEAVE}`,
+    });
+  }
+  log(`retry: #${issue} attempt limit ${RETRY_MAX_ATTEMPTS} reached — parked; released ${WIP_LABEL} `
+    + `(owner ${runId})`);
+}
+
+function cmdRelease(args, { gh, log }) {
+  if (args.length !== 2) {
+    throw new SdlcError('release requires an issue and a run-id: sdlc release <issue> <run-id>');
+  }
+  const issue = requireOwnedLockArgs('release', args[0], args[1]);
+  const runId = args[1];
+
+  readOwnedLock(gh, issue, runId, 'release');
 
   // `runId` passed `isValidRunId` and equals the owner, so it cannot carry a
   // newline, a mention or markup into the comment.
@@ -4491,9 +5202,21 @@ function cmdMaintRelease(args, { log }, root) {
   log(`maint-release: RELEASED${runId ? ` ${runId}` : ''}`);
 }
 
-function cmdLanes(args, { gh, log }) {
+function cmdLanes(args, { gh, log, commentCache }) {
   const focusIssue = parseFocusIssue(args);
-  const snapshot = snapshotOpenIssuesWithDeps(gh, log);
+  // Retry holds (#30): read the comments of each LOCKED issue only (an
+  // eligible issue is never read); a failed read is silent and counts `wip`
+  // (the gate section reports reads). `cycle-prep` shares the cache with gate.
+  const snapshot = snapshotOpenIssuesWithDeps(gh, log).map((i) => {
+    if (!(i.labels ?? []).some((l) => (typeof l === 'string' ? l : l?.name) === WIP_LABEL)) return i;
+    let hold = null;
+    try {
+      hold = retryHold(readLockComments(gh, i.number, commentCache), { nowMs: Date.now() });
+    } catch {
+      hold = null;
+    }
+    return hold ? { ...i, retryHold: hold } : i;
+  });
   const { lanes, integrity, enrol, enrolSkipped, focus } = focusIssue
     ? focusLanes(snapshot, focusIssue)
     : computeLanes(snapshot);
@@ -4511,6 +5234,14 @@ function cmdLanes(args, { gh, log }) {
         .join('; ')}`,
     );
   }
+  const held = snapshot.filter((i) => i.retryHold)
+    .filter((i) => WORKER_LANES.concat('queued').some((lane) => lanes[lane].retry.some((r) => r.number === i.number)));
+  if (held.length) {
+    log(`retry hold (transient failure): ${held.map((i) => {
+      const h = i.retryHold;
+      return `#${i.number} ${h.due ? 'due' : `until ${h.retryAt}`} (attempt ${holdAttempt(h)})`;
+    }).join('; ')}`);
+  }
   if (focus) log(formatFocusLine(focus));
   // Step 0b's zero-stage work-list (global even when focused, like integrity).
   log(formatEnrolLine({ enrol, enrolSkipped }));
@@ -4527,6 +5258,17 @@ function cmdLanes(args, { gh, log }) {
 
 /** A `heal` STALLED line's verdict; the live claim's owner follows it (#62). */
 const HEAL_STALLED = `STALLED — still carries ${WIP_LABEL}; worker did not emit an outcome.`;
+
+/**
+ * A heal line's verdict for a locked issue: STALLED, or for a retry hold (#30)
+ * RETRY HOLD, which needs no action. The owner note follows either (#62).
+ */
+function healLockLine(note) {
+  const h = note.hold;
+  if (!h) return `${HEAL_STALLED} ${note.text}`;
+  const when = h.due ? 'due; Step 0 releases it.' : `not before ${h.retryAt}; not a stalled worker.`;
+  return `RETRY HOLD — transient-failure retry ${holdAttempt(h)} ${when} ${note.text}`;
+}
 
 function cmdHeal(rawArgs, { gh, log }) {
   // Three forms:
@@ -4560,7 +5302,7 @@ function cmdHeal(rawArgs, { gh, log }) {
     const laneNote = lane ? ` (${lane})` : '';
     if (stillLocked) {
       // Owner read only for a locked issue (#62); `owner unknown` on any failure.
-      log(`heal: #${issue}${laneNote} ${HEAL_STALLED} ${ownerNote(gh, issue)}`);
+      log(`heal: #${issue}${laneNote} ${healLockLine(lockNote(gh, issue))}`);
     } else {
       log(`heal: #${issue}${laneNote} OK — lock cleared; ${stagesOf(labels)[0] ? `now stage:${stagesOf(labels)[0]}` : 'no stage label'}.`);
     }
@@ -4596,7 +5338,7 @@ function cmdHeal(rawArgs, { gh, log }) {
     return;
   }
   for (const number of stalled) {
-    log(`heal: #${number} (${lane}) ${HEAL_STALLED} ${ownerNote(gh, number)}`);
+    log(`heal: #${number} (${lane}) ${healLockLine(lockNote(gh, number))}`);
   }
 }
 
@@ -5201,11 +5943,12 @@ function readInstallStamp(mainRoot) {
   }
 }
 
-/** Record the installed lockfile hash; a failure to stamp is reported, never fatal. */
+/**
+ * Record the installed lockfile hash; a failure to stamp is reported, never fatal.
+ * Creates the stamp's directory first: a zero-dependency install leaves no `node_modules/`.
+ */
 function writeInstallStamp(mainRoot, lockHash) {
   try {
-    // Local adaptation (upstream model-repo#102): a zero-dependency project's
-    // `npm install` creates no node_modules, so make the stamp's directory.
     const stampPath = path.join(mainRoot, ...INSTALL_STAMP_PATH);
     fs.mkdirSync(path.dirname(stampPath), { recursive: true });
     fs.writeFileSync(
@@ -5528,8 +6271,8 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
     // Ancestry counts only for a pushed branch (isLandedByAncestry): a fresh
     // never-pushed branch is an ancestor of origin/<DEFAULT_BRANCH> too, so
     // ancestry alone would remove a just-created, commit-less worktree (#101).
-    // Residual edge: a branch pushed before it has any commits of its own still
-    // looks landed by ancestry while its issue is open.
+    // A branch pushed before its first commit still looks landed by ancestry;
+    // the planner's issueWip guard holds it while its issue is claimed (#113).
     let branchGone = false;
     if (!t.branch) {
       branchGone = true; // detached worktree with no branch
@@ -5577,24 +6320,15 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
       }
     }
 
-    // issueClosed: the owning issue is CLOSED. Ambiguous/unreadable → false.
-    // Local adaptation (upstream model-repo#113): the same read also yields
-    // issueWip (open + sdlc:wip — a live claim) and issueUnknown (read failed).
-    let issueClosed = false;
-    let issueWip = false;
-    let issueUnknown = false;
+    // One issue read → issueClosed / issueWip / issueUnknown (#113); a failed read is unknown.
+    let raw = null;
     try {
-      const info = JSON.parse(gh(['issue', 'view', String(t.issue), '--json', 'state,labels']));
-      issueClosed = info.state === 'CLOSED';
-      issueWip = info.state === 'OPEN'
-        && (info.labels ?? []).some((l) => l?.name === WIP_LABEL);
-      issueUnknown = info.state !== 'OPEN' && info.state !== 'CLOSED';
+      raw = gh(['issue', 'view', String(t.issue), '--json', 'state,labels']);
     } catch {
-      issueClosed = false;
-      issueUnknown = true;
+      raw = null;
     }
 
-    return { ...t, clean, strays, branchGone, issueClosed, issueWip, issueUnknown };
+    return { ...t, clean, strays, branchGone, ...classifyIssueForSweep(raw) };
   });
 
   const plan = planWorktreeSweep(enriched);
@@ -6021,11 +6755,14 @@ function cmdCyclePrep(args, deps, root) {
   try {
     // Snapshot + per-issue wip gate + deps + close-sweep peek (dispatch Step 0) — run
     // every cycle whether or not we hold the maintenance lock.
+    // One comments read per locked issue serves both lanes (retry bucket) and
+    // gate (owner + retry hold) (#30); gate's verify-before-write re-reads fresh.
+    const lockDeps = { ...deps, commentCache: new Map() };
     section('lanes');
-    cmdLanes(focusIssue ? ['--issue', focusIssue] : [], deps, root);
+    cmdLanes(focusIssue ? ['--issue', focusIssue] : [], lockDeps, root);
 
     section('gate');
-    cmdGate(['--reap'], deps, root);
+    cmdGate(['--reap'], lockDeps, root);
 
     // Visible park for issues by untrusted authors (#88): verify-before-write,
     // one comment per issue, nothing at all when associations are unavailable.
@@ -6127,8 +6864,12 @@ const USAGE = `sdlc — deterministic SDLC pipeline one-shots (reference impleme
 
   Dispatcher-side:
   sdlc gate     [--reap]            per-issue wip-lock ages (timeline-based) → LIVE/REAP/CLEAR; --reap re-verifies before writing
-                                    each LIVE/REAP line ends "owner <run-id>" or "owner unknown"
+                                    each LIVE/REAP line ends "owner <run-id>" or "owner unknown";
+                                    a pending retry hold is RETRY (never reaped), a due one RETRY-DUE (--reap releases it)
   sdlc release  <issue> <run-id>    drop ${WIP_LABEL} only if <run-id> owns the live claim (any age)
+  sdlc retry    <issue> <run-id> <class>  transient stall (class: ${TRANSIENT_CLASSES.join(' | ')}) of the worker owning the
+                                    live claim: post a retry record that settles the claim and keeps ${WIP_LABEL} as a
+                                    retry hold (backoff ${RETRY_BASE_MS / 60000} min doubling to ${RETRY_CAP_MS / 3600000} h), or park after ${RETRY_MAX_ATTEMPTS} attempts
   sdlc mint                         coin + print this cycle's run-id
   sdlc maint-lock    <run-id>       acquire the per-machine maintenance lock (exit 1 = held: skip Step 0a, never abort)
   sdlc maint-release <run-id>       release the maintenance lock (idempotent)
@@ -6159,6 +6900,9 @@ const USAGE = `sdlc — deterministic SDLC pipeline one-shots (reference impleme
   sdlc sweep --ack [--state <file>] [--window <hours>]  mark the window's closes swept (run AFTER processing the work-list)
   sdlc cycle-prep [--apply] [--issue <N>]  the whole pre-dispatch sequence in one shot (mint→maint-lock→lanes→gate --reap→trust-park→deps-migrate→deps→sweep→git-maint→node-modules→worktree-sweep→conflict-scan→maint-release), one delimited report; --issue focuses only the lanes section on <N>
   sdlc digest   [--state <file>]    depths, parked/hold, awaiting approval, arrivals-diff vs last cycle
+  sdlc garden   --findings <path> [--apply]  Step 0c: file a drift detector's findings as ${HOLD_LABEL} + ${GARDEN_LABEL} stage:intake
+                                    issues, at most ${GARDEN_CAP} open in total; re-reads before each create; its only write
+                                    is the create (dry run unless --apply)
 
   Human-only:
   sdlc vouch    <issue>             approve an issue by an untrusted author: +${VOUCHED_LABEL}, and drop the trust park
@@ -6180,8 +6924,10 @@ const COMMANDS = {
   comment: cmdComment,
   'dup-check': cmdDupCheck,
   discover: cmdDiscover,
+  garden: cmdGarden,
   gate: cmdGate,
   release: cmdRelease,
+  retry: cmdRetry,
   mint: cmdMint,
   'maint-lock': cmdMaintLock,
   'maint-release': cmdMaintRelease,
@@ -6220,6 +6966,8 @@ export function runSdlc(argv, deps = {}) {
     // by `vouch`: `tty.isatty(0)` answers like `process.stdin.isTTY` without
     // opening the stdin stream other commands read with `fs.readFileSync(0)`.
     isTTY = () => tty.isatty(0),
+    // A per-invocation comment cache (#30); absent by default. cycle-prep makes its own.
+    commentCache,
   } = deps;
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') {
@@ -6230,7 +6978,7 @@ export function runSdlc(argv, deps = {}) {
   if (!handler) {
     throw new SdlcError(`unknown command "${command}"`, { verbatimTail: `\n${USAGE}` });
   }
-  handler(rest, { gh, git, npm, log, statSize, files, readStdin, now, isTTY }, root);
+  handler(rest, { gh, git, npm, log, statSize, files, readStdin, now, isTTY, commentCache }, root);
 }
 
 // Only run when invoked directly, so tests can import the pure helpers.

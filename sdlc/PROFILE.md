@@ -45,7 +45,7 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 |---|---|---|
 | `DESIGN_ARTIFACTS` | | design UX track: the project's conventions for storyboards/mockups — what they are, where they live, how they're authored; unbound → spec track only |
 | `KNOWN_ENV_LIMITS` | | verify: a gate that can't run here, its accepted substitute, and the report wording |
-| `LINT_RATCHET_CMD` | | build, verify: the lint ratchet's invocation, read only where `LINT_CMD` is bound to the ratchet; leave unbound otherwise |
+| `LINT_RATCHET_CMD` | | build, verify: the lint ratchet's invocation, read only where `LINT_CMD` is bound to the ratchet; leave unbound otherwise. Pass `--baseline` pointing at the instance layer (e.g. `--baseline .sdlc/lint-baseline.json`), so a re-sync of `sdlc/` cannot overwrite the baseline |
 | `DEP_AUDIT_CMD` | | dependency-vulnerability scanner (intake's per-pass sweep; audit's lockfile-diff check) |
 | `MIGRATIONS_DIR` | | schema-migrations directory (verify migration checks; audit diff-shape check) |
 | `MIGRATE_DOWN_CMD` / `MIGRATE_UP_CMD` | | with `MIGRATIONS_DIR`: roll the newest migration back / forward on a disposable DB |
@@ -62,6 +62,7 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 | `VERIFY_STANCE` | | verify: an extra review stance or checklist the lane applies **inline** — never spawned, never delegated. Unbound → that clause is skipped |
 | `AUDIT_STANCE` | | audit: an extra review stance or checklist the lane applies **inline**, adversarially — never spawned, never delegated. Unbound → that clause is skipped |
 | `TELEMETRY_ENV` | | dispatch: where the dispatcher's launch environment enables Claude Code telemetry, and the static resource tag it sets (variable list in `docs/Development_SdlcAdoption.md`); never the secret itself. Unbound → no telemetry, and the digest says `telemetry: off`. Prompt, response and tool content stay redacted; never bind a content-logging variable |
+| `GARDEN_FINDINGS` | | dispatch Step 0c: path, relative to `<REPO_PATH>`, of a drift detector's findings file (a JSON array of `{"title", "body", "duplicate_of"?}`, the `discover` schema). Bound → the binding's `garden` op files each new finding as a `stage:intake` issue on `sdlc:hold`, at most the binding's cap open at once; a human removes the hold to release each one. Unbound → Step 0c is skipped and the digest says `garden: off`. A detector must never write a security-sensitive finding there |
 
 ## Variation points (`docs/Development_SdlcComposability.md`)
 
