@@ -263,6 +263,39 @@ def test_rule_tags_removed_and_relabelled(tagged, rules_path):
     assert _links(tagged) == {}
 
 
+def _tag_change(tag, change, old, new):
+    return {"tag": tag, "change": change, "old_rule": old, "new_rule": new}
+
+
+def test_dry_run_lists_tag_removed_and_relabelled(tagged, rules_path):
+    other = {"label": "other-trip", "match": "kiosk", "tags": ["trip"]}
+    rules.categorize(tagged, rules_file=rules_path(TRIP, other))
+    before = _links(tagged)
+    dry = rules.categorize(tagged, rules_file=rules_path(other, HSA), dry_run=True)
+    assert _links(tagged) == before
+    listed = {r["txn_id"]: r for r in dry["rows"]}
+    assert [r["txn_id"] for r in dry["rows"]] == [1, 4]
+    assert listed[1]["tag_changes"] == [_tag_change("hsa", "added", None, "hsa-tag"),
+                                        _tag_change("trip", "removed", "trip-tag", None)]
+    assert listed[4]["tag_changes"] == [_tag_change("hsa", "added", None, "hsa-tag"),
+                                        _tag_change("trip", "relabelled", "trip-tag",
+                                                    "other-trip")]
+    assert all(r["category_change"] is None and r["old_category"] is None
+               and r["new_category"] is None for r in dry["rows"])
+
+
+def test_dry_run_manual_category_row_only_for_tags(tagged, rules_path):
+    ledger.set_txn_category(tagged, txn_ids=[1, 2], category="Food:Groceries")
+    dry = rules.categorize(tagged, rules_file=rules_path(TRIP, COFFEE), dry_run=True)
+    listed = {r["txn_id"]: r for r in dry["rows"]}
+    assert set(listed) == {1, 4}
+    assert listed[1]["category_change"] is None
+    assert (listed[1]["old_category"], listed[1]["new_category"]) == (None, None)
+    assert listed[1]["tag_changes"] == [_tag_change("trip", "added", None, "trip-tag")]
+    assert listed[4]["category_change"] == "assigned"
+    assert listed[4]["new_category"] == "Food:Coffee" and listed[4]["new_rule"] == "coffee"
+
+
 def test_manual_tags_win(tagged, rules_path):
     ledger.set_txn_tags(tagged, txn_ids=[1, 2], add=["trip"])
     result = rules.categorize(tagged, rules_file=rules_path(TRIP))

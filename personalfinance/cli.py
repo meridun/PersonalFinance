@@ -397,6 +397,8 @@ _RULES_FILE_HINT = (
     "(--config / PF_CONFIG; see config.example.toml and rules.example.toml)"
 )
 
+DRY_RUN_ROW_CAP = 50  # row lines a text `categorize --dry-run` prints; --json lists all
+
 
 def _rules_file(args: argparse.Namespace, *, required: bool) -> Path | None:
     """The configured rules file; None when there is none, unless ``required``."""
@@ -764,7 +766,30 @@ def _cmd_categorize(args: argparse.Namespace) -> int:
         print(f"  tags: added {g['added']}, removed {g['removed']}, relabelled "
               f"{g['relabelled']}, unchanged {g['unchanged']}, manual (kept) "
               f"{g['manual_kept']}")
+    rows = result.get("rows") or []
+    if rows:
+        print(f"  rows that would change: {len(rows)}")
+        for row in rows[:DRY_RUN_ROW_CAP]:
+            print(_row_change_text(row))
+        if len(rows) > DRY_RUN_ROW_CAP:
+            print(f"  ... and {len(rows) - DRY_RUN_ROW_CAP} more")
     return 0
+
+
+def _row_change_text(r: dict) -> str:
+    """One dry-run categorize row: id, date, account, payee - description, then the category
+    change and each tag change (old -> new), joined with '; '."""
+    def side(path, rule):
+        return f"{path} [{rule}]" if path is not None else "none"
+    parts = []
+    if r["category_change"]:
+        parts.append(f"category {side(r['old_category'], r['old_rule'])} -> "
+                     f"{side(r['new_category'], r['new_rule'])}")
+    parts += [f"tag {c['tag']} {c['old_rule'] or 'none'} -> {c['new_rule'] or 'none'}"
+              for c in r["tag_changes"]]
+    text = " - ".join(x for x in (r["payee"], r["description"]) if x)
+    return sanitize_text(f"    #{r['txn_id']}  {r['posted_on']}  {r['account']}  {text}  "
+                         + "; ".join(parts))
 
 
 def _leg_text(t: dict) -> str:
