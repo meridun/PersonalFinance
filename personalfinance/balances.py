@@ -8,7 +8,8 @@ card balance owed is negative):
 * ``statement`` - the ledger balance an imported statement stated, recorded by the import
   inside its own transaction (:func:`record_snapshot`). Never removed or changed.
 * ``manual`` - entered by the owner (:func:`add_snapshot`, ``pf balance add``).
-* ``backfill`` - from a historical balance file (written by a later feature; accepted here).
+* ``backfill`` - from a historical balance file (:func:`backfill`, ``pf balance backfill``,
+  CLI only).
 
 Rows are never updated in place: a different value for a stored key is a conflict and the
 stored value is kept. A mistyped ``manual`` or ``backfill`` value is corrected by removing it
@@ -17,16 +18,27 @@ stored value is kept. A mistyped ``manual`` or ``backfill`` value is corrected b
 
 from __future__ import annotations
 
+import csv
+import io
 import sqlite3
+import stat
 from datetime import date
+from pathlib import Path
 
-from . import db, money
+from . import csvfile, db, money
 from .accounts import _account_id, clean_date
+from .text import sanitize_text
 
 SOURCES = ("statement", "manual", "backfill")
 # Which source wins when one account has several on the same date (first wins).
 PRECEDENCE = SOURCES
 REMOVABLE = ("manual", "backfill")
+
+# The historical balance file (:func:`backfill`): untrusted input, so it is capped.
+BACKFILL_MAX_BYTES = 5 * 1024 * 1024
+BACKFILL_MAX_ROWS = 10_000
+BACKFILL_HEADER = ("account", "date", "balance")
+BACKFILL_MAX_FIELD_CHARS = csvfile.MAX_FIELD_CHARS
 
 
 def _check_source(source: str, allowed: tuple[str, ...] = SOURCES) -> str:
@@ -161,3 +173,140 @@ def list_snapshots(conn: sqlite3.Connection, *, account: str | None = None) -> l
         rows = conn.execute(_SELECT + " WHERE s.account_id = ?" + _ORDER,
                             (_account_id(conn, account),))
     return [dict(row) for row in rows.fetchall()]
+
+
+
+def _read_backfill_file(path: str | Path) -> list[tuple[int, str, str, str]]:
+    """The data rows of the balance file at ``path`` as ``(line, account, date, balance)``
+    text, with no database access. UTF-8 (a BOM allowed), at most :data:`BACKFILL_MAX_BYTES`
+    and :data:`BACKFILL_MAX_ROWS` data rows; the header is exactly ``account,date,balance``
+    (any case, trimmed); a blank line is skipped; every other row has exactly three fields of
+    at most :data:`BACKFILL_MAX_FIELD_CHARS` characters. Errors never echo the file's content.
+    """
+    path = Path(path)
+    where = f"backfill file {sanitize_text(str(path))}"
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise ValueError(f"{where} not found") from None
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise ValueError(f"cannot read {where}: {reason}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{where} is not a regular file")
+    too_big = ValueError(f"{where} is larger than {BACKFILL_MAX_BYTES} bytes")
+    if info.st_size > BACKFILL_MAX_BYTES:
+        raise too_big
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(BACKFILL_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"cannot read {where}: {exc.strerror or type(exc).__name__}") \
+            from None
+    if len(raw) > BACKFILL_MAX_BYTES:
+        raise too_big
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"{where} is not UTF-8 text") from None
+    reader = csv.reader(io.StringIO(text, newline=""))
+    header_seen = False
+    rows: list[tuple[int, str, str, str]] = []
+    try:
+        for record in reader:
+            line = reader.line_num
+            if not record:  # a blank line
+                continue
+            if not header_seen:
+                if [field.strip().lower() for field in record] != list(BACKFILL_HEADER):
+                    raise ValueError(f"{where} line {line}: the header must be "
+                                     f"{','.join(BACKFILL_HEADER)}")
+                header_seen = True
+                continue
+            if len(record) != len(BACKFILL_HEADER):
+                raise ValueError(f"{where} line {line}: expected {len(BACKFILL_HEADER)} "
+                                 f"fields, got {len(record)}")
+            if any(len(field) > BACKFILL_MAX_FIELD_CHARS for field in record):
+                raise ValueError(f"{where} line {line}: a field is longer than "
+                                 f"{BACKFILL_MAX_FIELD_CHARS} characters")
+            if len(rows) >= BACKFILL_MAX_ROWS:
+                raise ValueError(f"{where} has more than {BACKFILL_MAX_ROWS} balance rows")
+            rows.append((line, record[0], record[1], record[2]))
+    except csv.Error as exc:
+        raise ValueError(f"{where} line {reader.line_num}: not valid CSV "
+                         f"({sanitize_text(str(exc))})") from None
+    if not header_seen:
+        raise ValueError(f"{where} has no header (expected {','.join(BACKFILL_HEADER)})")
+    if not rows:
+        raise ValueError(f"{where} has no balance rows")
+    return rows
+
+
+def backfill(conn: sqlite3.Connection, path: str | Path, *, apply: bool = False) -> dict:
+    """Load historical balances from the CSV file at ``path`` as ``backfill`` snapshots.
+
+    CLI only (``pf balance backfill``), owner-run, a dry run unless ``apply``. The file is
+    read and checked (:func:`_read_backfill_file`) before any database work; then, in one
+    ``BEGIN IMMEDIATE``, every row is validated before the first write: an existing account,
+    a real date not in the future, a balance :func:`money.parse_amount` accepts in the
+    account's currency, and no (account, date) repeated with a different balance (an
+    identical repeat is collapsed into the first and counted in ``duplicate_rows``). Any bad
+    row is a ``ValueError`` naming its line, and nothing is written. The rows are then
+    recorded in file order (:func:`record_snapshot`); a different value for a stored
+    (account, date, ``backfill``) key is a conflict, reported and skipped (the stored value
+    is kept). A dry run rolls back.
+
+    Returns ``{"file", "applied", "rows" (data rows read), "duplicate_rows", "recorded"
+    (would be recorded, on a dry run), "unchanged", "conflicts"}``; each item is ``{"line",
+    "account_id", "account", "currency", "as_of", "balance_minor"}``, and a conflict adds
+    ``"existing_minor"``.
+    """
+    db.require_migrated(conn)
+    data = _read_backfill_file(path)
+    result = {"file": sanitize_text(str(path)), "applied": bool(apply), "rows": len(data),
+              "duplicate_rows": 0, "recorded": [], "unchanged": [], "conflicts": []}
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        today = date.today().isoformat()
+        known: dict[str, tuple[int, str, str]] = {}
+        unique: dict[tuple[int, str], dict] = {}
+        for line, account_text, date_text, amount_text in data:
+            try:
+                if account_text not in known:
+                    aid = _account_id(conn, account_text)
+                    acct = conn.execute("SELECT name, currency FROM account "
+                                        "WHERE account_id = ?", (aid,)).fetchone()
+                    known[account_text] = (aid, acct["name"], acct["currency"])
+                aid, name, currency = known[account_text]
+                as_of = clean_date(date_text.strip(), "balance date")
+                if as_of > today:
+                    raise ValueError(f"balance date {as_of} is in the future")
+                balance_minor = money.parse_amount(amount_text, currency)
+            except ValueError as exc:
+                raise ValueError(f"backfill file line {line}: "
+                                 f"{sanitize_text(str(exc))}") from None
+            item = {"line": line, "account_id": aid, "account": name, "currency": currency,
+                    "as_of": as_of, "balance_minor": balance_minor}
+            first = unique.get((aid, as_of))
+            if first is None:
+                unique[(aid, as_of)] = item
+            elif first["balance_minor"] == balance_minor:
+                result["duplicate_rows"] += 1
+            else:
+                raise ValueError(f"backfill file line {line}: {sanitize_text(name)!r} on "
+                                 f"{as_of} has a different balance than line {first['line']}")
+        for item in unique.values():
+            status = record_snapshot(conn, account_id=item["account_id"], as_of=item["as_of"],
+                                     balance_minor=item["balance_minor"], source="backfill")
+            if status["status"] == "conflict":
+                result["conflicts"].append({**item, "existing_minor": status["existing_minor"]})
+            else:
+                result[status["status"]].append(item)
+        if apply:
+            conn.commit()
+        else:
+            conn.rollback()
+    except BaseException:
+        conn.rollback()
+        raise
+    return result

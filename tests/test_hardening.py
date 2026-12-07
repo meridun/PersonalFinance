@@ -362,7 +362,7 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["report_spending"].inputSchema["properties"]) == report_params | {
         "by", "tag"}
     assert set(tools["report_net_worth"].inputSchema["properties"]) == {
-        "as_of", "every", "from_date", "owner", "household"}
+        "as_of", "every", "from_date", "owner", "household", "stale_days"}
     assert {"report_spending", "report_cashflow", "report_owner_ledger",
             "report_net_worth"} <= set(mcp_server.READ_ONLY_TOOLS)
     # Categories: listing, filtering, applying the owner's rules and per-transaction

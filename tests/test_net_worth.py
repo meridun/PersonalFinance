@@ -297,3 +297,219 @@ def test_mcp_tool_is_registered_read_only():
     assert tools["report_net_worth"].annotations.readOnlyHint is True
     assert "report_net_worth" in mcp_server.READ_ONLY_TOOLS
 
+
+
+# --- staleness ------------------------------------------------------------------------------
+
+def test_stale_default_is_45_days(conn):
+    accounts.add_account(conn, name="Young", type="checking")
+    accounts.add_account(conn, name="Old", type="checking")
+    accounts.add_account(conn, name="None", type="checking")
+    snap(conn, 1, "2026-01-16", 100)   # 44 days before 2026-03-01
+    snap(conn, 2, "2026-01-14", 100)   # 46 days before
+    conn.commit()
+    result = reports.net_worth(conn, as_of="2026-03-01")
+    rows = by_name(result)
+    assert reports.STALE_DAYS == 45 and result["stale_days"] == 45
+    assert (rows["Young"]["age_days"], rows["Young"]["stale"]) == (44, False)
+    assert (rows["Old"]["age_days"], rows["Old"]["stale"]) == (46, True)
+    assert rows["None"]["stale"] is False
+    exact = by_name(reports.net_worth(conn, as_of="2026-03-02", stale_days=46))
+    assert exact["Young"]["stale"] is False and exact["Old"]["stale"] is True
+
+
+def test_stale_days_zero_flags_any_balance_older_than_the_report_date(conn):
+    accounts.add_account(conn, name="Today", type="checking")
+    accounts.add_account(conn, name="Yesterday", type="checking")
+    snap(conn, 1, "2026-03-01", 100)
+    snap(conn, 2, "2026-02-28", 100)
+    conn.commit()
+    rows = by_name(reports.net_worth(conn, as_of="2026-03-01", stale_days=0))
+    assert rows["Today"]["stale"] is False and rows["Yesterday"]["stale"] is True
+
+
+@pytest.mark.parametrize("value", [-1, True, "5", 1.5])
+def test_bad_stale_days_is_refused(books, value):
+    with pytest.raises(ValueError, match="stale days"):
+        reports.net_worth(books, as_of="2026-02-28", stale_days=value)
+
+
+def test_cli_stale_days(books, capsys, db_path):
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-02-28",
+                     "--json")
+    assert rc == 0 and by_name(json.loads(out))["House"]["stale"] is False
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-02-28",
+                     "--stale-days", "10", "--json")
+    assert rc == 0 and by_name(json.loads(out))["House"]["stale"] is True
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-02-28",
+                     "--stale-days", "10")
+    assert rc == 0
+    assert any("House" in line and line.endswith("  stale") for line in out.splitlines())
+    assert not any("Checking" in line and line.endswith("stale") for line in out.splitlines())
+    rc, _, err = run(capsys, "--db", db_path, "report", "net-worth", "--stale-days", "-1")
+    assert rc == 1 and err.startswith("error: ") and "stale days" in err
+
+
+def test_mcp_stale_days(books, db_path, monkeypatch):
+    monkeypatch.setenv("PF_DB", str(db_path))
+    conn = mcp_server._connect()
+    try:
+        got = mcp_server.report_net_worth(conn, "2026-02-28", stale_days=10)
+        assert got == reports.net_worth(books, as_of="2026-02-28", stale_days=10)
+        assert by_name(got)["House"]["stale"] is True and got["stale_days"] == 10
+        with pytest.raises(mcp_server.ToolError, match="stale days"):
+            mcp_server.report_net_worth(conn, "2026-02-28", stale_days=-1)
+    finally:
+        conn.close()
+
+
+# --- reconciliation -------------------------------------------------------------------------
+
+def txn_row(conn, account_id, posted_on, minor, currency="USD"):
+    return conn.execute(
+        "INSERT INTO txn (account_id, posted_on, amount_minor, currency, payee, dedup_key, "
+        "created_at) VALUES (?, ?, ?, ?, 'Synthetic payee', ?, ?)",
+        (account_id, posted_on, minor, currency, f"k{account_id}{posted_on}{minor}",
+         NOW)).lastrowid
+
+
+@pytest.fixture()
+def ledger_books(conn):
+    """Checking (1) matches; Savings (2) misses a transaction; Broker (3) is an investment."""
+    accounts.add_owner(conn, name="Alex")
+    accounts.add_account(conn, name="Checking", type="checking")             # 1
+    accounts.add_account(conn, name="Savings", type="savings")               # 2
+    accounts.add_account(conn, name="Broker", type="investment")             # 3
+    accounts.add_account(conn, name="Pension", type="retirement")            # 4
+    accounts.add_account(conn, name="House", type="other", valuation_only=True)  # 5
+    accounts.add_account(conn, name="Quiet", type="savings")                 # 6
+    accounts.add_account(conn, name="Alex cash", type="cash", owner="Alex")  # 7
+    accounts.add_account(conn, name="Shut", type="checking", closed_on="2026-03-15")  # 8
+    snap(conn, 1, "2026-01-31", 10000)
+    snap(conn, 1, "2026-02-28", 12000)
+    txn_row(conn, 1, "2026-01-31", -999)        # on d1: outside the window
+    txn_row(conn, 1, "2026-02-10", 3000)
+    txn_row(conn, 1, "2026-02-28", -1000)       # on d2: inside the window
+    snap(conn, 2, "2026-01-31", 5000)
+    snap(conn, 2, "2026-02-28", 4000)
+    txn_row(conn, 2, "2026-02-05", -700)        # 300 unexplained
+    for aid in (3, 4):
+        snap(conn, aid, "2026-01-31", 100000)
+        snap(conn, aid, "2026-02-28", 110000)
+        txn_row(conn, aid, "2026-02-15", 500)
+    snap(conn, 5, "2026-01-31", 300000)
+    snap(conn, 5, "2026-02-28", 310000)
+    snap(conn, 6, "2026-01-31", 100)
+    snap(conn, 6, "2026-02-28", 200)            # no transactions: not listed
+    snap(conn, 7, "2026-01-31", 100)
+    snap(conn, 7, "2026-02-28", 100)
+    txn_row(conn, 7, "2026-02-01", 50)
+    snap(conn, 8, "2026-01-31", 100)
+    snap(conn, 8, "2026-02-28", 100)
+    txn_row(conn, 8, "2026-02-01", 50)
+    conn.commit()
+    return conn
+
+
+def recon(result):
+    return {(r["account"], r["from_as_of"], r["to_as_of"]): r for r in result["reconciliation"]}
+
+
+def test_reconciliation_lists_only_unexplained_pairs(ledger_books):
+    result = reports.net_worth(ledger_books, as_of="2026-03-01")
+    assert sorted(recon(result)) == [("Alex cash", "2026-01-31", "2026-02-28"),
+                                     ("Savings", "2026-01-31", "2026-02-28"),
+                                     ("Shut", "2026-01-31", "2026-02-28")]
+    assert recon(result)[("Savings", "2026-01-31", "2026-02-28")] == {
+        "account_id": 2, "account": "Savings", "currency": "USD",
+        "from_as_of": "2026-01-31", "from_minor": 5000, "from_source": "manual",
+        "to_as_of": "2026-02-28", "to_minor": 4000, "to_source": "manual",
+        "balance_change_minor": -1000, "txn_count": 1, "txn_total_minor": -700,
+        "difference_minor": -300}
+    assert [r["account"] for r in result["reconciliation"]] == ["Alex cash", "Savings", "Shut"]
+
+
+def test_reconciliation_window_is_after_d1_up_to_and_including_d2(ledger_books):
+    # Checking: 10000 + 3000 - 1000 = 12000 matches only when the d1 txn is excluded and the
+    # d2 txn is included.
+    assert "Checking" not in {r["account"] for r in reports.net_worth(
+        ledger_books, as_of="2026-03-01")["reconciliation"]}
+    txn_row(ledger_books, 1, "2026-02-28", 1)
+    ledger_books.commit()
+    entry = recon(reports.net_worth(ledger_books, as_of="2026-03-01"))[
+        ("Checking", "2026-01-31", "2026-02-28")]
+    assert (entry["txn_count"], entry["txn_total_minor"], entry["difference_minor"]) == (
+        3, 2001, -1)
+
+
+def test_reconciliation_counts_linked_transfer_legs(ledger_books):
+    out = txn_row(ledger_books, 1, "2026-02-12", -2500)
+    into = txn_row(ledger_books, 2, "2026-02-12", 2500)
+    ledger_books.execute("INSERT INTO transfer_link (out_txn_id, in_txn_id, created_at) "
+                         "VALUES (?, ?, ?)", (out, into, NOW))
+    ledger_books.commit()
+    rows = recon(reports.net_worth(ledger_books, as_of="2026-03-01"))
+    checking = rows[("Checking", "2026-01-31", "2026-02-28")]
+    assert (checking["txn_count"], checking["txn_total_minor"]) == (3, -500)
+    savings = rows[("Savings", "2026-01-31", "2026-02-28")]
+    assert (savings["txn_total_minor"], savings["difference_minor"]) == (1800, -2800)
+
+
+def test_reconciliation_skips_market_valued_accounts(ledger_books):
+    names = {r["account"] for r in reports.net_worth(
+        ledger_books, as_of="2026-03-01")["reconciliation"]}
+    assert not names & {"Broker", "Pension", "House", "Quiet"}
+
+
+def test_reconciliation_from_date_and_as_of_bound_the_pairs(ledger_books):
+    snap(ledger_books, 2, "2026-03-31", 4000)
+    txn_row(ledger_books, 2, "2026-03-10", 25)
+    ledger_books.commit()
+    pairs = set(recon(reports.net_worth(ledger_books, as_of="2026-03-31")))
+    assert {("Savings", "2026-01-31", "2026-02-28"),
+            ("Savings", "2026-02-28", "2026-03-31")} <= pairs
+    # A pair whose second date is after as_of is not used.
+    pairs = set(recon(reports.net_worth(ledger_books, as_of="2026-03-30")))
+    assert ("Savings", "2026-02-28", "2026-03-31") not in pairs
+    # from_date drops pairs whose first date is before it.
+    pairs = set(recon(reports.net_worth(ledger_books, as_of="2026-03-31",
+                                        from_date="2026-02-01")))
+    assert ("Savings", "2026-01-31", "2026-02-28") not in pairs
+    assert ("Savings", "2026-02-28", "2026-03-31") in pairs
+
+
+def test_reconciliation_uses_the_same_date_precedence_winner(ledger_books):
+    # A statement balance on d2 wins over the manual one and explains the transactions.
+    snap(ledger_books, 2, "2026-02-28", 4300, "statement")
+    ledger_books.commit()
+    result = reports.net_worth(ledger_books, as_of="2026-03-01")
+    assert "Savings" not in {r["account"] for r in result["reconciliation"]}
+    snap(ledger_books, 1, "2026-02-28", 1, "backfill")   # loses to the manual balance
+    ledger_books.commit()
+    assert "Checking" not in {r["account"] for r in reports.net_worth(
+        ledger_books, as_of="2026-03-01")["reconciliation"]}
+
+
+def test_reconciliation_follows_the_owner_and_closed_scope(ledger_books):
+    alex = reports.net_worth(ledger_books, as_of="2026-03-01", owner="Alex")
+    assert [r["account"] for r in alex["reconciliation"]] == ["Alex cash"]
+    later = reports.net_worth(ledger_books, as_of="2026-03-15")
+    assert "Shut" not in {r["account"] for r in later["reconciliation"]}
+
+
+def test_cli_text_shows_the_reconciliation(ledger_books, capsys, db_path):
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-03-01")
+    lines = out.splitlines()
+    assert rc == 0
+    assert "reconciliation (balances that transactions do not explain):" in lines
+    assert ("  Savings  2026-01-31 -> 2026-02-28  balance change -10.00  transactions "
+            "-7.00 (1)  difference -3.00 USD") in lines
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-03-01",
+                     "--json")
+    assert json.loads(out) == reports.net_worth(ledger_books, as_of="2026-03-01")
+
+
+def test_reconciliation_writes_nothing(ledger_books):
+    before = ledger_books.total_changes
+    reports.net_worth(ledger_books, as_of="2026-03-01")
+    assert ledger_books.total_changes == before

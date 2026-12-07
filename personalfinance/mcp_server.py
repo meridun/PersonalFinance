@@ -241,12 +241,13 @@ def report_owner_ledger(conn: sqlite3.Connection, owner: str | None = None,
 def report_net_worth(conn: sqlite3.Connection, as_of: str | None = None,
                      every: str | None = None, from_date: str | None = None,
                      owner: str | None = None,
-                     household: list[str] | None = None) -> dict[str, Any]:
-    """[read] Net worth from balance snapshots, per group and currency, with a series.
-    Mirrors ``pf report net-worth --json``."""
+                     household: list[str] | None = None,
+                     stale_days: int = _reports.STALE_DAYS) -> dict[str, Any]:
+    """[read] Net worth from balance snapshots, per group and currency, with a series,
+    staleness flags and a reconciliation. Mirrors ``pf report net-worth --json``."""
     try:
         return _reports.net_worth(conn, as_of=as_of, every=every, from_date=from_date,
-                                  owner=owner, household=household)
+                                  owner=owner, household=household, stale_days=stale_days)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -627,12 +628,19 @@ def build_server():
         "end up to as_of, starting at from_date (YYYY-MM-DD) or the first balance; without "
         "it the series is each date that has a balance. owner keeps one owner's accounts "
         "(the owner on each date); household (owner names) makes up the total, and the "
-        "other owners' accounts are shown separately, outside it."))
+        "other owners' accounts are shown separately, outside it. Each account at as_of is "
+        "flagged stale when its balance is more than stale_days days old (default 45, at "
+        "least 0). reconciliation lists, per account, each pair of consecutive balances up "
+        "to as_of whose transactions in between (after the first date, up to and including "
+        "the second, linked transfers included) do not sum to the balance change; pairs with "
+        "no transactions, and investment, retirement and valuation-only accounts, are "
+        "skipped."))
     def report_net_worth_tool(as_of: str | None = None, every: StrictStr | None = None,
                               from_date: str | None = None, owner: str | None = None,
-                              household: list[StrictStr] | None = None) -> dict:
+                              household: list[StrictStr] | None = None,
+                              stale_days: StrictInt = _reports.STALE_DAYS) -> dict:
         return _run(lambda conn: report_net_worth(conn, as_of, every, from_date, owner,
-                                                  household))
+                                                  household, stale_days))
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:
