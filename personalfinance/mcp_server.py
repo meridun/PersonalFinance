@@ -417,6 +417,8 @@ def _csv_profile(name: str | None) -> csvfile.Profile | None:
 _RULES_HINT = ("set PF_RULES_FILE, or [paths].rules_file in the config.toml (see "
                "config.example.toml and rules.example.toml)")
 
+MCP_ROW_CAP = 200  # rows a dry-run categorize returns; rows_truncated counts the rest
+
 
 def _rules_file(*, required: bool) -> Path | None:
     try:
@@ -433,18 +435,23 @@ def categorize(dry_run: bool = False, account: str | None = None, since: str | N
                until: str | None = None) -> dict[str, Any]:
     """[write] Apply the owner's rules file. Mirrors ``pf categorize --json``.
 
-    Reads the rules file, never edits it; manual categories are never changed.
+    Reads the rules file, never edits it; manual categories are never changed. A dry run's
+    ``rows`` is cut to ``MCP_ROW_CAP``; ``rows_truncated`` counts the rows left out.
     """
     dry_run = _flag(dry_run, "dry_run")
     rules_file = _rules_file(required=True)
     conn = _connect(readonly=False)
     try:
-        return _rules.categorize(conn, rules_file=rules_file, dry_run=dry_run,
-                                 account=account, since=since, until=until)
+        result = _rules.categorize(conn, rules_file=rules_file, dry_run=dry_run,
+                                   account=account, since=since, until=until)
     except (ValueError, db.DbError, sqlite3.Error) as exc:
         raise ToolError(str(exc)) from exc
     finally:
         conn.close()
+    if "rows" in result:  # a dry run: bound what the agent reads
+        result["rows_truncated"] = max(0, len(result["rows"]) - MCP_ROW_CAP)
+        result["rows"] = result["rows"][:MCP_ROW_CAP]
+    return result
 
 
 def txn_set_category(txn_ids: list[int], category: str | None = None) -> list[dict[str, Any]]:
@@ -744,7 +751,9 @@ def build_server():
                         since: str | None = None, until: str | None = None) -> dict:
         """Apply the owner's private rules file (first matching rule wins) to uncategorized
         and rule-assigned transactions; manual categories are never changed. Run with
-        dry_run=true first and show the owner the counts."""
+        dry_run=true first and show the owner the counts and the listed rows (rows that would
+        be assigned, changed or cleared, or have rule tags changed; at most 200,
+        rows_truncated counts the rest)."""
         return categorize(dry_run, account, since, until)
 
     @server.tool(name="txn_set_category", annotations={"readOnlyHint": False,

@@ -40,7 +40,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download; the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
-| `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed (`pf categorize`) |
+| `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed; a dry run also lists each row whose category or rule tags would change (`rows`, at most 200, `rows_truncated`) (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
 | `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
@@ -198,8 +198,10 @@ matching rule wins. Rule-assigned categories are re-derived on every run; manual
 changed by rules.
 
 1. Run `categorize(dry_run=true)` (optionally by account and dates) and show the owner the
-   counts (assigned, changed, cleared, unchanged, manual skipped, uncategorized remaining) and
-   the per-rule matches. Run `categorize()` only after the owner agrees.
+   counts (assigned, changed, cleared, unchanged, manual skipped, uncategorized remaining),
+   the per-rule matches, and the `rows` list: in particular every cleared and changed row and
+   every tag change, with the old and new rule. When `rows_truncated` is above 0, say how many
+   more rows there are. Run `categorize()` only after the owner agrees.
 2. List what is left with `txn_list(uncategorized=true)`.
 3. Propose categories to the owner and call `txn_set_category` only for the assignments the
    owner approved.
