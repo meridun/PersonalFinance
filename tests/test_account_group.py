@@ -71,7 +71,8 @@ def test_migration_010_on_a_populated_009_database(tmp_path, db_path):
         objects = {(r["type"], r["name"]): r["sql"] for r in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
-        assert db.migrate(conn) == [MIGRATION]
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / MIGRATION, migs)
+        assert db.migrate(conn, migs) == [MIGRATION]
 
         assert [tuple(r) for r in conn.execute("SELECT * FROM account")] == [
             row + (None, 0) for row in accounts_before]

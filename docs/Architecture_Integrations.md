@@ -1,7 +1,7 @@
 # Architecture — Integrations
 
-How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet reference on
-import batches is built; this page records the seam and the facts it was designed against
+How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
+import batches and on hand-entered or backfilled balances are built; this page records the seam and the facts it was designed against
 (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
@@ -27,12 +27,13 @@ Verified facts:
 - It exposes CLI `fc find` / `fc status` and MCP tools `find` / `status` / `dupes`.
 
 Design: PersonalFinance stores the document's sha256 in `external_ref`
-(`system='filingcabinet'`, `ref_kind='sha256'`) — on an `import_batch` for a PDF statement, or on
-a `txn` for a receipt — and never copies document bytes. sha256 is preferred over `document_id`
+(`system='filingcabinet'`, `ref_kind='sha256'`) — on an `import_batch` for a PDF statement, on
+a `manual` or `backfill` `balance_snapshot` for the document a balance was read from, or on a
+`txn` for a receipt — and never copies document bytes. sha256 is preferred over `document_id`
 because it is content identity and survives a FilingCabinet re-index; `ref_kind='document_id'`
 remains available as a secondary pointer.
 
-Status: **built for import batches**; receipts on `txn` are not built.
+Status: **built for import batches and balance snapshots**; receipts on `txn` are not built.
 
 - **Filing is agent-driven.** The engine never calls FilingCabinet: the agent files the
   statement file with FilingCabinet's own tools, then records the reference here. This keeps the
@@ -46,6 +47,16 @@ Status: **built for import batches**; receipts on `txn` are not built.
 - **Order:** confirm filed by hash in FilingCabinet, record the reference, and only then clear
   the file from the inbox ([AGENTS.md](../AGENTS.md#filing-imported-statement-files)). The app
   never reads, moves or deletes inbox files for this.
+- **Balances (011).** A `manual` or `backfill` balance (a tax notice, an appraisal, a lender
+  statement) holds one `external_ref` per document (`entity_type='balance_snapshot'`), with an
+  optional note in `balance_document_note`. Record with `pf balance add ... --filed HEX [--note
+  TEXT]`, `pf balance record-filed` (MCP `balance_record_filed`) or the `sha256` / `note` columns
+  of `pf balance backfill`; look up with `pf balance lookup --sha256 HEX` (MCP
+  `balance_lookup`); correct with the CLI-only `pf balance detach`. The hash is not checked
+  against FilingCabinet or any file. Order: file the document, confirm the hash with
+  FilingCabinet, then record the balance with the reference
+  ([AGENTS.md](../AGENTS.md#documenting-a-hand-entered-balance)). A `statement` balance takes
+  none: its document is its import batch's.
 
 ## pemr (medical records)
 

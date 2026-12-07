@@ -324,7 +324,7 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert tools["paths"].inputSchema.get("properties", {}) == {}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags")
+                                      "txn_set_tags", "balance_record_filed")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile
@@ -342,6 +342,11 @@ def test_build_server_registers_exactly_the_declared_tools():
         "batch_id", "sha256"}
     assert set(tools["import_batch_lookup"].inputSchema["properties"]) == {
         "batch_id", "sha256"}
+    # A balance's FilingCabinet reference is attached and looked up by names, a date, a
+    # source, a sha256 and a note only; detaching one stays CLI-only.
+    assert set(tools["balance_record_filed"].inputSchema["properties"]) == {
+        "account", "as_of", "source", "sha256", "note"}
+    assert set(tools["balance_lookup"].inputSchema["properties"]) == {"sha256"}
     # Owners are read-only over MCP: listing, owner history, filtering and read-only owner
     # reporting, never adding, renaming, reassigning, owner changes or overrides (those stay
     # CLI-only, like account add).

@@ -106,7 +106,7 @@ def test_cli_migrate_upgrades_and_status_ignores_tags(capsys, tmp_path):
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     rc, out, _ = run(capsys, "--db", db_path, "status", "--json")
     result = json.loads(out)
-    assert rc == 0 and result["schema_version"] == "010_account_group.sql"
+    assert rc == 0 and result["schema_version"] == "011_balance_document.sql"
     assert "tag" not in result["counts"] and "txn_tag" not in result["counts"]
 
 
