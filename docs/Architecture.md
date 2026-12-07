@@ -30,7 +30,7 @@ personalfinance/        Python package (the engine)
   categories.py         category paths; category add|list|rename
   rules.py              the private rules file: load + validate, apply, categorize
   transfers.py          transfer candidates (unambiguous / ambiguous), link, bulk link,
-                        unlink, list links
+                        unlink, list links; dismiss / undismiss / list dismissed pairs
   backup.py             verified snapshots, retention pruning, restore
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
@@ -42,7 +42,7 @@ personalfinance/        Python package (the engine)
                         | unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|set-owner|set-category
-                        | transfer candidates|confirm|unlink|list
+                        | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
@@ -111,7 +111,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|unset-owner-change`, `pf category add|rename`,
   `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags`,
-  `pf transfer confirm|unlink`, `pf import`, `pf batch record-filed`) and the MCP write tools
+  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
   `txn_set_tags`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
@@ -123,7 +123,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
 `migrations/006_account_rebind.sql`, `migrations/007_tag.sql`,
 `migrations/008_balance.sql`, `migrations/009_investment.sql`,
-`migrations/010_account_group.sql`:
+`migrations/010_account_group.sql`, `migrations/011_balance_document.sql`,
+`migrations/012_import_batch_account.sql`, `migrations/013_transfer_dismissal.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -136,6 +137,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
+| `transfer_dismissal` | one pair the owner dismissed as not a transfer (013): `low_txn_id` < `high_txn_id` (the unordered pair, stored once), `created_at`; `UNIQUE(low_txn_id, high_txn_id)`; no amount or date stored; never updated, removed by `DELETE`; not counted by `status` (see "Transfers") |
 | `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
@@ -333,8 +335,21 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
   Triggers refuse invalid or duplicate links (including `REPLACE` and upserts), any update of a
   link, and changing the account, amount or currency of a linked transaction; `posted_on` stays
   editable. `pf transfer list` lists the links.
-- **Transfer writes are CLI-only**, like owner writes: the MCP surface only lists
-  (`transfer_candidates`, `transfer_list`).
+- **Dismissing a pair that is not a transfer** (`pf transfer dismiss --txn A --txn B`, migration
+  `013_transfer_dismissal`): a coincidence (a card charge and an unrelated deposit of the same
+  amount) is recorded once as one `transfer_dismissal` row, whichever order the ids are given;
+  repeating it is a no-op. It is validated like an explicit confirm (the window does not apply)
+  and changes no transaction, category, tag or link. Candidates leave dismissed pairs out of the
+  graph before components are formed, so a dismissed pair is gone from unambiguous pairs and
+  ambiguous groups alike, and a group it shrinks to one pair is unambiguous (also for
+  `confirm --all-unambiguous`). `pf transfer undismiss --txn A --txn B` deletes the row (the pair
+  is suggested again when within the window; undismissing a pair that is not dismissed is an
+  error); `pf transfer list --dismissed` lists dismissals, newest first. An explicit
+  `pf transfer confirm --txn A --txn B` still links a dismissed pair: the owner's override; the
+  dismissal stays, inert while the pair is linked.
+- **Transfer writes are CLI-only**, like owner writes (`pf transfer confirm|unlink|dismiss|
+  undismiss`): the MCP surface only lists (`transfer_candidates`, `transfer_list`; the latter
+  lists links only).
 
 ## Reports
 

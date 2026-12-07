@@ -1,7 +1,8 @@
 """Transfers between the owner's own accounts (005_transfer_link): the migration, the
 candidate rule (same-day, offset-day, window bound, ambiguous, one-sided), linking and
 unlinking (reversible, never touching txn rows), the refusals, bulk confirm, the
-database-level guards against raw SQL, the `pf transfer` verbs and the read-only MCP tools.
+database-level guards against raw SQL, the `pf transfer` verbs and the read-only MCP tools;
+dismissed pairs (013_transfer_dismissal, #63).
 
 Every account, payee and amount here is invented.
 """
@@ -58,7 +59,7 @@ def _pairs(result):
 # --- migration ------------------------------------------------------------------------------
 
 def test_migrate_applies_005(conn):
-    assert db.applied_versions(conn)[-1] == "012_import_batch_account.sql"
+    assert db.applied_versions(conn)[-1] == "013_transfer_dismissal.sql"
     names = {(r["type"], r["name"]) for r in conn.execute(
         "SELECT type, name FROM sqlite_master")}
     assert {("table", "transfer_link"), ("trigger", "transfer_link_insert_guard"),
@@ -85,7 +86,8 @@ def test_migration_from_a_populated_004_database(tmp_path, db_path):
         assert db.migrate(conn) == ["005_transfer_link.sql", "006_account_rebind.sql",
                                     "007_tag.sql", "008_balance.sql",
                                     "009_investment.sql", "010_account_group.sql",
-                                    "011_balance_document.sql", "012_import_batch_account.sql"]
+                                    "011_balance_document.sql", "012_import_batch_account.sql",
+                                    "013_transfer_dismissal.sql"]
         assert _txn_state(conn) == before
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -505,6 +507,337 @@ def test_mcp_server_registers_transfer_tools_read_only():
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
     for name in ("transfer_candidates", "transfer_list"):
         assert tools[name].annotations.readOnlyHint is True
+
+
+# --- dismissals (#63) -----------------------------------------------------------------------
+
+DISMISSAL = "013_transfer_dismissal.sql"
+
+
+def _dismissed(conn):
+    return [tuple(r) for r in conn.execute(
+        "SELECT low_txn_id, high_txn_id FROM transfer_dismissal ORDER BY 1, 2")]
+
+
+def _all_rows(conn):
+    return {table: [tuple(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY 1")]
+            for table in ("txn", "category", "tag", "txn_tag", "transfer_link")}
+
+
+def test_migrate_applies_013(conn):
+    assert db.applied_versions(conn)[-1] == DISMISSAL
+    names = {(r["type"], r["name"]) for r in conn.execute(
+        "SELECT type, name FROM sqlite_master")}
+    assert {("table", "transfer_dismissal"),
+            ("trigger", "transfer_dismissal_immutable")} <= names
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'transfer_dismissal'"
+                       ).fetchone()[0]
+    assert sql.rstrip().endswith("STRICT")
+    assert "transfer_dismissal" not in db.CORE_TABLES
+
+
+def test_migration_013_on_a_populated_012_database(tmp_path, db_path):
+    migs = tmp_path / "migs012"
+    migs.mkdir()
+    for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("0*.sql")):
+        if path.name < DISMISSAL:
+            shutil.copy(path, migs)
+    conn = db.connect(db_path)
+    try:
+        assert len(db.migrate(conn, migs)) == 12
+        for name, kind in (("Checking", "checking"), ("Savings", "savings")):
+            conn.execute("INSERT INTO account (owner_id, name, type, created_at) "
+                         "VALUES (1, ?, ?, ?)", (name, kind, NOW))
+        o = _txn(conn, 1, "2026-01-05", "k1", -2500)
+        i = _txn(conn, 2, "2026-01-05", "k2", 2500)
+        lo = _txn(conn, 1, "2026-01-06", "k3", -700)
+        li = _txn(conn, 2, "2026-01-06", "k4", 700)
+        conn.execute("INSERT INTO transfer_link (out_txn_id, in_txn_id, created_at) "
+                     "VALUES (?, ?, ?)", (lo, li, NOW))
+        conn.commit()
+        before = (_txn_state(conn), [tuple(r) for r in conn.execute(
+            "SELECT * FROM transfer_link")])
+        shutil.copy(db.DEFAULT_MIGRATIONS_DIR / DISMISSAL, migs)
+        assert db.migrate(conn, migs) == [DISMISSAL]
+        assert (_txn_state(conn), [tuple(r) for r in conn.execute(
+            "SELECT * FROM transfer_link")]) == before
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert _dismissed(conn) == []
+        assert _pairs(transfers.find_candidates(conn)) == [(o, i)]
+    finally:
+        conn.close()
+
+
+def test_dismissed_unambiguous_pair_is_not_a_candidate(books, db_path, monkeypatch):
+    o = _txn(books, 1, "2026-01-10", "o", -5000)
+    i = _txn(books, 2, "2026-01-10", "i", 5000)
+    o2 = _txn(books, 1, "2026-02-10", "o2", -600)
+    i2 = _txn(books, 3, "2026-02-11", "i2", 600)
+    assert _pairs(transfers.find_candidates(books)) == [(o, i), (o2, i2)]
+    d = transfers.dismiss_pair(books, txn_ids=[o, i])
+    assert d["already_dismissed"] is False and d["transfer_dismissal_id"] == 1
+    assert (d["out"]["txn_id"], d["in"]["txn_id"]) == (o, i)
+    assert d["days_apart"] == 0 and d["cross_owner"] is False and d["created_at"]
+    assert _dismissed(books) == [(o, i)]
+    assert _pairs(transfers.find_candidates(books, window_days=31)) == [(o2, i2)]
+    monkeypatch.setenv("PF_DB", str(db_path))
+    conn = mcp_server._connect()
+    try:
+        assert _pairs(mcp_server.transfer_candidates(conn)) == [(o2, i2)]
+    finally:
+        conn.close()
+
+
+def test_dismissal_inside_an_ambiguous_group_recomputes_the_group(books):
+    # Two options: dismissing one leaves the other as an unambiguous pair.
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i1 = _txn(books, 2, "2026-01-10", "i1", 1000)
+    i2 = _txn(books, 3, "2026-01-11", "i2", 1000)
+    # Three options: dismissing one leaves a smaller ambiguous group.
+    ao = _txn(books, 1, "2026-03-01", "ao", -2000)
+    ai1 = _txn(books, 2, "2026-03-01", "ai1", 2000)
+    ai2 = _txn(books, 3, "2026-03-02", "ai2", 2000)
+    ai3 = _txn(books, 5, "2026-03-02", "ai3", 2000)
+    before = transfers.find_candidates(books)
+    assert before["unambiguous"] == [] and len(before["ambiguous"]) == 2
+    transfers.dismiss_pair(books, txn_ids=[i2, o])
+    transfers.dismiss_pair(books, txn_ids=[ao, ai2])
+    result = transfers.find_candidates(books)
+    assert _pairs(result) == [(o, i1)]
+    (group,) = result["ambiguous"]
+    assert [leg["txn_id"] for leg in group["legs"]] == [ao, ai1, ai3]
+    assert [(p["out_txn_id"], p["in_txn_id"]) for p in group["pairs"]] == [(ao, ai1), (ao, ai3)]
+    bulk = transfers.link_unambiguous(books)
+    assert [(x["out"]["txn_id"], x["in"]["txn_id"]) for x in bulk["linked"]] == [(o, i1)]
+    assert bulk["ambiguous_skipped"] == 1
+
+
+def test_dismiss_changes_no_rows(books):
+    from personalfinance import categories, tags
+    categories.add_category(books, name="Groceries", kind="expense")
+    tags.add_tag(books, name="trip")
+    o = _txn(books, 1, "2026-01-10", "o", -1500, payee="Card charge")
+    i = _txn(books, 2, "2026-01-10", "i", 1500, payee="Deposit")
+    lo = _txn(books, 1, "2026-01-11", "lo", -300)
+    li = _txn(books, 3, "2026-01-11", "li", 300)
+    ledger.set_txn_category(books, txn_ids=[o], category="Groceries")
+    ledger.set_txn_tags(books, txn_ids=[i], add=["trip"])
+    transfers.link_pair(books, txn_ids=[lo, li])
+    before = _all_rows(books)
+    transfers.dismiss_pair(books, txn_ids=[o, i])
+    assert _dismissed(books) == [(o, i)]
+    assert _all_rows(books) == before
+    transfers.undismiss_pair(books, txn_ids=[o, i])
+    assert _all_rows(books) == before
+    assert _dismissed(books) == []
+
+
+def test_dismiss_is_idempotent_and_order_independent(books):
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i = _txn(books, 2, "2026-01-10", "i", 1000)
+    first = transfers.dismiss_pair(books, txn_ids=[i, o])
+    again = transfers.dismiss_pair(books, txn_ids=[i, o])
+    reversed_ = transfers.dismiss_pair(books, txn_ids=[o, i])
+    assert first["already_dismissed"] is False
+    assert again["already_dismissed"] is True and reversed_["already_dismissed"] is True
+    strip = {k: v for k, v in first.items() if k != "already_dismissed"}
+    for repeat in (again, reversed_):
+        assert {k: v for k, v in repeat.items() if k != "already_dismissed"} == strip
+    assert _dismissed(books) == [(o, i)]
+    assert not books.in_transaction
+
+
+@pytest.mark.parametrize(("legs", "message"), [
+    (("linked_o", "i"), r"already linked to #4 - `pf transfer unlink --txn 3`"),
+    (("o", "linked_i"), r"already linked to #3 - `pf transfer unlink --txn 4`"),
+    (("linked_o", "linked_i"), "already linked"),
+    (("o", "same_acct"), "same account"),
+    (("o", "eur"), "currencies differ"),
+    (("o", "other_amt"), "not opposite"),
+    (("zero_a", "zero_b"), "not opposite"),
+])
+def test_dismiss_refusals(refusals, legs, message):
+    conn, ids = refusals
+    before = _all_rows(conn)
+    with pytest.raises(ValueError, match=message):
+        transfers.dismiss_pair(conn, txn_ids=[ids[legs[0]], ids[legs[1]]])
+    assert _all_rows(conn) == before and _dismissed(conn) == []
+    assert not conn.in_transaction
+
+
+@pytest.mark.parametrize(("txn_ids", "message"), [
+    ([1], "exactly two"),
+    ([1, 2, 3], "exactly two"),
+    ([1, 1], "two different"),
+    ([1, 999], r"no transaction #999 - see `pf txn list`"),
+    ([1, True], "integer"),
+    ("12", "list"),
+])
+def test_dismiss_argument_refusals(refusals, txn_ids, message):
+    conn, _ = refusals
+    with pytest.raises(ValueError, match=message):
+        transfers.dismiss_pair(conn, txn_ids=txn_ids)
+    with pytest.raises(ValueError, match=message if txn_ids != [1, 999] else "999"):
+        transfers.undismiss_pair(conn, txn_ids=txn_ids)
+    assert _dismissed(conn) == []
+    assert not conn.in_transaction
+
+
+def test_undismiss_restores_the_candidate(books):
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i = _txn(books, 2, "2026-01-12", "i", 1000)
+    far_o = _txn(books, 1, "2026-05-01", "fo", -77)
+    far_i = _txn(books, 2, "2026-06-01", "fi", 77)    # 31 days: only in the widest window
+    d = transfers.dismiss_pair(books, txn_ids=[o, i])
+    transfers.dismiss_pair(books, txn_ids=[far_o, far_i])
+    assert _pairs(transfers.find_candidates(books, window_days=31)) == []
+    removed = transfers.undismiss_pair(books, txn_ids=[i, o])
+    assert {k: v for k, v in d.items() if k != "already_dismissed"} == removed
+    assert _pairs(transfers.find_candidates(books)) == [(o, i)]
+    transfers.undismiss_pair(books, txn_ids=[far_o, far_i])
+    assert _pairs(transfers.find_candidates(books)) == [(o, i)]       # outside the window
+    assert _pairs(transfers.find_candidates(books, window_days=31)) == [(o, i), (far_o, far_i)]
+
+
+def test_undismiss_of_a_pair_not_dismissed(books):
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i = _txn(books, 2, "2026-01-10", "i", 1000)
+    with pytest.raises(ValueError, match=rf"#{o} and #{i} are not a dismissed pair - see "
+                                         r"`pf transfer list --dismissed`"):
+        transfers.undismiss_pair(books, txn_ids=[i, o])
+    assert not books.in_transaction
+
+
+def test_list_dismissals_newest_first(books):
+    o1 = _txn(books, 1, "2026-01-10", "o1", -100)
+    i1 = _txn(books, 2, "2026-01-10", "i1", 100)
+    o2 = _txn(books, 1, "2026-02-10", "o2", -200)
+    i2 = _txn(books, 2, "2026-02-10", "i2", 200)
+    assert transfers.list_dismissals(books) == []
+    d2 = transfers.dismiss_pair(books, txn_ids=[o2, i2])
+    d1 = transfers.dismiss_pair(books, txn_ids=[o1, i1])
+    listed = transfers.list_dismissals(books)
+    assert [x["transfer_dismissal_id"] for x in listed] == [
+        d1["transfer_dismissal_id"], d2["transfer_dismissal_id"]]
+    assert [{k: v for k, v in d.items() if k != "already_dismissed"} for d in (d1, d2)] == listed
+    assert transfers.list_links(books) == []
+
+
+def test_confirm_links_a_dismissed_pair(books):
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i = _txn(books, 2, "2026-01-10", "i", 1000)
+    transfers.dismiss_pair(books, txn_ids=[o, i])
+    assert transfers.link_unambiguous(books) == {"linked": [], "ambiguous_skipped": 0}
+    link = transfers.link_pair(books, txn_ids=[o, i])
+    assert (link["out"]["txn_id"], link["in"]["txn_id"]) == (o, i)
+    assert transfers.list_links(books) == [link]
+    assert _dismissed(books) == [(o, i)]          # inert while linked
+    with pytest.raises(ValueError, match="already linked"):
+        transfers.dismiss_pair(books, txn_ids=[o, i])
+    transfers.unlink(books, txn_id=o)
+    assert _pairs(transfers.find_candidates(books)) == []
+
+
+def test_raw_sql_dismissal_guards(books):
+    o = _txn(books, 1, "2026-01-10", "o", -1000)
+    i = _txn(books, 2, "2026-01-10", "i", 1000)
+    transfers.dismiss_pair(books, txn_ids=[o, i])
+    insert = ("INSERT INTO transfer_dismissal (low_txn_id, high_txn_id, created_at) "
+              "VALUES (?, ?, ?)")
+    for low, high in ((o, i), (i, o), (o, o), (o, 999)):
+        with pytest.raises(sqlite3.IntegrityError):
+            books.execute(insert, (low, high, NOW))
+    books.rollback()
+    with pytest.raises(sqlite3.IntegrityError, match="cannot change"):
+        books.execute("UPDATE transfer_dismissal SET created_at = 'x'")
+    books.rollback()
+    with pytest.raises(sqlite3.IntegrityError):
+        books.execute("DELETE FROM txn WHERE txn_id = ?", (o,))
+    books.rollback()
+    assert _dismissed(books) == [(o, i)]
+
+
+def test_cli_dismiss_undismiss_list_dismissed(capsys, cli_books, books):
+    db_path, ids = cli_books
+    rc, plain_before, _ = run(capsys, "--db", db_path, "transfer", "list")
+    assert rc == 0 and "no transfer links" in plain_before
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--dismissed")
+    assert rc == 0 and "no dismissed pairs" in out
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "dismiss", "--txn", ids["i"],
+                     "--txn", ids["o"])
+    assert rc == 0 and out.startswith("dismissed #1") and "Sav" in out
+    for ch in UNSAFE:
+        assert ch not in out
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "dismiss", "--txn", ids["o"],
+                     "--txn", ids["i"], "--json")
+    assert rc == 0
+    d = json.loads(out)
+    assert d["already_dismissed"] is True
+    assert (d["out"]["txn_id"], d["in"]["txn_id"]) == (ids["o"], ids["i"])
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "dismiss", "--txn", ids["o"],
+                     "--txn", ids["i"])
+    assert rc == 0 and out.startswith("already dismissed #1")
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "candidates", "--json")
+    assert rc == 0 and json.loads(out)["unambiguous"] == []
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--dismissed", "--json")
+    assert rc == 0 and json.loads(out) == transfers.list_dismissals(books)
+    assert len(json.loads(out)) == 1
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--dismissed")
+    assert rc == 0 and "#1" in out and f"#{ids['o']}" in out and f"#{ids['i']}" in out
+    for ch in UNSAFE:
+        assert ch not in out
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list")
+    assert rc == 0 and out == plain_before
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--json")
+    assert rc == 0 and json.loads(out) == []
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "undismiss", "--txn", ids["o"],
+                     "--txn", ids["i"])
+    assert rc == 0 and out.startswith("undismissed #1")
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "candidates", "--json")
+    assert rc == 0 and [p["out"]["txn_id"] for p in json.loads(out)["unambiguous"]] == [
+        ids["o"]]
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "dismiss", "--txn", ids["o"],
+                     "--txn", ids["i"], "--json")
+    assert rc == 0
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "undismiss", "--txn", ids["o"],
+                     "--txn", ids["i"], "--json")
+    assert rc == 0 and json.loads(out)["out"]["txn_id"] == ids["o"]
+
+
+def test_cli_candidates_hint_mentions_dismiss(capsys, cli_books):
+    db_path, _ = cli_books
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "candidates")
+    assert rc == 0 and "pf transfer dismiss --txn A --txn B" in out
+
+
+def test_cli_dismiss_refusals(capsys, cli_books, books):
+    db_path, ids = cli_books
+    for argv, message in (
+            ((ids["o"], 999), "no transaction #999"),
+            ((ids["o"], ids["o"]), "two different"),
+            ((ids["o"],), "exactly two")):
+        txn_args = [a for t in argv for a in ("--txn", t)]
+        rc, out, err = run(capsys, "--db", db_path, "transfer", "dismiss", *txn_args)
+        assert rc == 1 and err.startswith("error:") and message in err and out == ""
+    transfers.link_pair(books, txn_ids=[ids["o"], ids["i"]])
+    rc, out, err = run(capsys, "--db", db_path, "transfer", "dismiss", "--txn", ids["o"],
+                       "--txn", ids["i"])
+    assert rc == 1 and err.startswith("error:") and "already linked" in err
+    rc, out, err = run(capsys, "--db", db_path, "transfer", "undismiss", "--txn", ids["ao"],
+                       "--txn", ids["ai1"])
+    assert rc == 1 and err.startswith("error:") and "not a dismissed pair" in err
+    with pytest.raises(SystemExit) as exc:
+        run(capsys, "--db", db_path, "transfer", "dismiss")
+    assert exc.value.code == 2
+    capsys.readouterr()
+    assert _dismissed(books) == []
+
+
+def test_mcp_has_no_dismiss_tool():
+    for verb in ("transfer_dismiss", "transfer_undismiss", "dismiss_pair", "undismiss_pair",
+                 "transfer_list_dismissed"):
+        assert verb not in mcp_server.TOOL_NAMES and not hasattr(mcp_server, verb)
 
 
 # --- investment contributions (#42) ---------------------------------------------------------

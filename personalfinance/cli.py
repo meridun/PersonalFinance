@@ -3,7 +3,8 @@
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
 owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
-list|set-owner|set-category|set-tags, transfer candidates|confirm|unlink|list, batch
+list|set-owner|set-category|set-tags, transfer
+candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
@@ -801,7 +802,8 @@ def _leg_text(t: dict) -> str:
 
 def _print_pair(p: dict, verb: str = "") -> None:
     owners = "  (cross-owner)" if p["cross_owner"] else ""
-    head = f"{verb}#{p['transfer_link_id']}  " if "transfer_link_id" in p else ""
+    record_id = p.get("transfer_link_id", p.get("transfer_dismissal_id"))
+    head = f"{verb}#{record_id}  " if record_id is not None else ""
     print(f"{head}{p['days_apart']} day(s) apart{owners}")
     print(f"  out {_leg_text(p['out'])}")
     print(f"  in  {_leg_text(p['in'])}")
@@ -823,7 +825,8 @@ def _cmd_transfer_candidates(args: argparse.Namespace) -> int:
         _print_pair(p)
     for g in result["ambiguous"]:
         print(f"ambiguous: {len(g['pairs'])} possible pair(s) - confirm one with "
-              "`pf transfer confirm --txn OUT --txn IN`, or leave them")
+              "`pf transfer confirm --txn OUT --txn IN`, dismiss one that is not a transfer "
+              "with `pf transfer dismiss --txn A --txn B`, or leave them")
         for leg in g["legs"]:
             print(f"  leg {_leg_text(leg)}")
         for pair in g["pairs"]:
@@ -871,14 +874,45 @@ def _cmd_transfer_unlink(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_transfer_dismiss(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        dismissal = transfers.dismiss_pair(conn, txn_ids=args.txn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(dismissal, indent=2))
+        return 0
+    _print_pair(dismissal,
+                "already dismissed " if dismissal["already_dismissed"] else "dismissed ")
+    return 0
+
+
+def _cmd_transfer_undismiss(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        dismissal = transfers.undismiss_pair(conn, txn_ids=args.txn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(dismissal, indent=2))
+        return 0
+    _print_pair(dismissal, "undismissed ")
+    return 0
+
+
 def _cmd_transfer_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
-        links = transfers.list_links(conn)
+        links = (transfers.list_dismissals(conn) if args.dismissed
+                 else transfers.list_links(conn))
     finally:
         conn.close()
     if args.json:
         print(json.dumps(links, indent=2))
+        return 0
+    if not links and args.dismissed:
+        print("no dismissed pairs - see `pf transfer candidates`")
         return 0
     if not links:
         print("no transfer links - see `pf transfer candidates`")
@@ -1585,7 +1619,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--txn", required=True, type=int, help="transaction id of either leg")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_transfer_unlink)
+    for verb, func, help_text in (
+            ("dismiss", _cmd_transfer_dismiss,
+             "record a pair as not a transfer, so it is no longer suggested"),
+            ("undismiss", _cmd_transfer_undismiss,
+             "delete a dismissal, so the pair can be suggested again")):
+        p = transfer_sub.add_parser(verb, help=help_text)
+        p.add_argument("--txn", required=True, type=int, action="append",
+                       help="transaction id of one leg; give exactly two")
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+        p.set_defaults(func=func)
     p = transfer_sub.add_parser("list", help="list linked transfers, newest first")
+    p.add_argument("--dismissed", action="store_true",
+                   help="list pairs dismissed as not a transfer instead of links")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_transfer_list)
 

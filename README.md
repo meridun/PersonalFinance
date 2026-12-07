@@ -52,13 +52,14 @@ app follow [AGENTS.md](AGENTS.md).
 
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
 `004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`,
-`009_investment`, `010_account_group`), config
+`009_investment`, `010_account_group`, `011_balance_document`, `012_import_batch_account`,
+`013_transfer_dismissal`), config
 resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category|set-tags`, `pf batch list`,
-`pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
+`pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `tag_list`,
 `txn_list`,

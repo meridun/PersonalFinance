@@ -17,6 +17,13 @@ candidate and simply stays an ordinary, visible transaction.
 
 **Explicit links ignore the window**, which only filters suggestions; ``days_apart`` is shown.
 Each pair carries ``cross_owner``: whether the legs' derived owners (``txn_owner``) differ.
+
+**Dismissals (013_transfer_dismissal).** A pair the owner dismissed as not a transfer is left
+out of the candidate graph before components are formed, so it is gone from unambiguous pairs
+and ambiguous groups alike, and a group it shrinks to one pair is unambiguous. An explicit link
+of a dismissed pair still succeeds; the dismissal stays, inert while the pair is linked.
+Dismiss and undismiss are CLI-only owner verbs, like link and unlink, and never change a
+transaction row.
 """
 
 from __future__ import annotations
@@ -37,7 +44,9 @@ _CANDIDATES_SQL = (
     "AND o.txn_id NOT IN (SELECT out_txn_id FROM transfer_link UNION ALL "
     "SELECT in_txn_id FROM transfer_link) "
     "AND i.txn_id NOT IN (SELECT out_txn_id FROM transfer_link UNION ALL "
-    "SELECT in_txn_id FROM transfer_link)"
+    "SELECT in_txn_id FROM transfer_link) "
+    "AND NOT EXISTS (SELECT 1 FROM transfer_dismissal d "
+    "WHERE d.low_txn_id = min(o.txn_id, i.txn_id) AND d.high_txn_id = max(o.txn_id, i.txn_id))"
 )
 
 
@@ -150,6 +159,19 @@ def _insert(conn: sqlite3.Connection, out_id: int, in_id: int) -> int:
     return cur.lastrowid
 
 
+def _pair_ids(txn_ids: list[int]) -> list[int]:
+    """Exactly two different, bounded txn ids (existence is checked by the caller)."""
+    if isinstance(txn_ids, (str, bytes)) or not isinstance(txn_ids, (list, tuple)):
+        raise ValueError("txn ids must be a list of two integers")
+    if len(txn_ids) != 2:
+        raise ValueError(f"pass exactly two txn ids (the two legs of the transfer), got "
+                         f"{len(txn_ids)}")
+    ids = [ledger._bounded_int(i, "txn id", 1, ledger.MAX_SQLITE_INT) for i in txn_ids]
+    if ids[0] == ids[1]:
+        raise ValueError("the two txn ids must be two different transactions")
+    return ids
+
+
 def _check_pair(conn: sqlite3.Connection, ids: list[int]) -> tuple[int, int]:
     """Validate an explicit pair; returns it oriented as ``(out_id, in_id)``."""
     legs = []
@@ -193,14 +215,7 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     "cross_owner"}``.
     """
     db.require_migrated(conn)
-    if isinstance(txn_ids, (str, bytes)) or not isinstance(txn_ids, (list, tuple)):
-        raise ValueError("txn ids must be a list of two integers")
-    if len(txn_ids) != 2:
-        raise ValueError(f"pass exactly two txn ids (the two legs of the transfer), got "
-                         f"{len(txn_ids)}")
-    ids = [ledger._bounded_int(i, "txn id", 1, ledger.MAX_SQLITE_INT) for i in txn_ids]
-    if ids[0] == ids[1]:
-        raise ValueError("the two txn ids must be two different transactions")
+    ids = _pair_ids(txn_ids)
     conn.execute("BEGIN IMMEDIATE")
     try:
         out_id, in_id = _check_pair(conn, ids)
@@ -261,6 +276,90 @@ def unlink(conn: sqlite3.Connection, *, txn_id: int) -> dict:
         conn.rollback()
         raise
     return removed
+
+
+_DISMISSAL_SELECT = ("SELECT transfer_dismissal_id, low_txn_id, high_txn_id, created_at "
+                     "FROM transfer_dismissal")
+
+
+def _dismissal_dicts(conn: sqlite3.Connection, dismissals: list[sqlite3.Row]) -> list[dict]:
+    legs = [t for d in dismissals for t in (d["low_txn_id"], d["high_txn_id"])]
+    rows = ledger.transaction_rows(conn, legs)
+    owners = _owner_ids(conn, legs)
+    result = []
+    for d in dismissals:
+        low, high = d["low_txn_id"], d["high_txn_id"]
+        # The out leg is the one with the negative amount; the lower id if neither is.
+        out_id, in_id = (high, low) if rows[high]["amount_minor"] < 0 <= rows[low][
+            "amount_minor"] else (low, high)
+        result.append({
+            "transfer_dismissal_id": d["transfer_dismissal_id"],
+            "created_at": d["created_at"],
+            "out": rows[out_id],
+            "in": rows[in_id],
+            "days_apart": _days_apart(rows[out_id], rows[in_id]),
+            "cross_owner": owners[out_id] != owners[in_id],
+        })
+    return result
+
+
+def _dismissal_of(conn: sqlite3.Connection, ids: list[int]) -> sqlite3.Row | None:
+    return conn.execute(_DISMISSAL_SELECT + " WHERE low_txn_id = ? AND high_txn_id = ?",
+                        (min(ids), max(ids))).fetchone()
+
+
+def dismiss_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
+    """Record two transactions (ids in any order) as a pair that is not a transfer.
+
+    A dismissed pair is left out of the candidates, as an unambiguous pair and inside an
+    ambiguous group. Validated as :func:`link_pair` is (the window does not apply); idempotent.
+    Only the dismissal row is written. Returns ``{"transfer_dismissal_id", "created_at", "out":
+    row, "in": row, "days_apart", "cross_owner", "already_dismissed"}``.
+    """
+    db.require_migrated(conn)
+    ids = _pair_ids(txn_ids)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _check_pair(conn, ids)
+        cur = conn.execute(
+            "INSERT INTO transfer_dismissal (low_txn_id, high_txn_id, created_at) "
+            "VALUES (?, ?, ?) ON CONFLICT (low_txn_id, high_txn_id) DO NOTHING",
+            (min(ids), max(ids), db.utc_now()))
+        already = cur.rowcount == 0
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return {**_dismissal_dicts(conn, [_dismissal_of(conn, ids)])[0],
+            "already_dismissed": already}
+
+
+def undismiss_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
+    """Delete the dismissal of two transactions (ids in any order); returns the removed
+    dismissal. The pair is a candidate again when it is within the window."""
+    db.require_migrated(conn)
+    ids = _pair_ids(txn_ids)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        dismissal = _dismissal_of(conn, ids)
+        if dismissal is None:
+            raise ValueError(f"transactions #{min(ids)} and #{max(ids)} are not a dismissed "
+                             "pair - see `pf transfer list --dismissed`")
+        removed = _dismissal_dicts(conn, [dismissal])[0]
+        conn.execute("DELETE FROM transfer_dismissal WHERE transfer_dismissal_id = ?",
+                     (dismissal["transfer_dismissal_id"],))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return removed
+
+
+def list_dismissals(conn: sqlite3.Connection) -> list[dict]:
+    """Every dismissed pair, newest dismissal first."""
+    db.require_migrated(conn)
+    return _dismissal_dicts(conn, conn.execute(
+        _DISMISSAL_SELECT + " ORDER BY created_at DESC, transfer_dismissal_id DESC").fetchall())
 
 
 def list_links(conn: sqlite3.Connection) -> list[dict]:

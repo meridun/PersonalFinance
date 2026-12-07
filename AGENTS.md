@@ -30,7 +30,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label) and `tags` (`name`, `source`, `rule`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`) or `tag`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference; when one document is linked to several batches (one per account), pass `account` to choose one, or the lookup refuses and names each (`pf batch lookup`) |
-| `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm` (`pf transfer candidates`) |
+| `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm`; pairs the owner dismissed as not a transfer (`pf transfer dismiss`) are left out (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
 | `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's or one `tag`'s, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded; `by` is `category` or `tag` (non-additive: a transaction with several tags is in each row, `total_minor` counts it once) (`pf report spending`) |
 | `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's or one `tag`'s, excluding linked transfers; `by` is `month` or `tag` (non-additive; `totals` count each transaction once) (`pf report cashflow`) |
@@ -50,6 +50,7 @@ CLI-only verbs, run by the owner and never by an agent on its own initiative: `p
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`,
+`pf transfer dismiss`, `pf transfer undismiss`,
 `pf balance detach`, and
 `pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note), and
 `pf import --avail-cash add|omit`. If a task needs one of them, stop and ask the owner to run
