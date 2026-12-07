@@ -27,6 +27,9 @@ CORE_TABLES = (
 # STRICT tables (001_init) need SQLite 3.37.0 or newer.
 MIN_SQLITE = (3, 37, 0)
 
+# A migration containing this exact line runs with foreign keys off, checked before commit.
+FOREIGN_KEYS_OFF_DIRECTIVE = "-- pf:foreign-keys-off"
+
 
 class DbError(RuntimeError):
     """An expected database problem, reported to the user as one line."""
@@ -121,6 +124,11 @@ def migrate(
     runs atomically: the script plus its ``schema_migrations`` row commit together, or nothing
     does. ``executescript`` issues an implicit COMMIT first, so the transaction is opened
     inside the script itself, with an explicit ROLLBACK on error.
+
+    Every migration runs with foreign keys on, except one containing the exact line
+    :data:`FOREIGN_KEYS_OFF_DIRECTIVE`, which opts into SQLite's table-rebuild procedure and
+    must pass ``PRAGMA foreign_key_check`` before it commits
+    (:func:`_migrate_foreign_keys_off`).
     """
     if sqlite3.sqlite_version_info < MIN_SQLITE:
         raise DbError(
@@ -146,10 +154,15 @@ def migrate(
     done = set(applied_versions(conn))
     applied: list[str] = []
     for path in (p for p in files if p.name not in done):
+        body = path.read_text(encoding="utf-8")
+        if any(line.rstrip() == FOREIGN_KEYS_OFF_DIRECTIVE for line in body.splitlines()):
+            _migrate_foreign_keys_off(conn, path.name, body)
+            applied.append(path.name)
+            continue
         version = path.name.replace("'", "''")
         script = (
             "BEGIN;\n"
-            + path.read_text(encoding="utf-8")
+            + body
             + "\nINSERT INTO schema_migrations (version, applied_at) VALUES "
             + f"('{version}', '{utc_now()}');\n"
             + "COMMIT;\n"
@@ -157,13 +170,50 @@ def migrate(
         try:
             conn.executescript(script)
         except sqlite3.Error as exc:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass  # no transaction was left open
+            _rollback(conn)
             raise DbError(f"migration {path.name} failed: {exc}") from exc
         applied.append(path.name)
     return applied
+
+
+def _rollback(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass  # no transaction was left open
+
+
+def _migrate_foreign_keys_off(conn: sqlite3.Connection, name: str, body: str) -> None:
+    """Apply one migration carrying :data:`FOREIGN_KEYS_OFF_DIRECTIVE` with foreign keys off,
+    for SQLite's documented table-rebuild procedure (create new, copy, drop old, rename).
+
+    The pragma is a no-op inside a transaction, so it is read back first and the migration
+    refused, with nothing run, if it is still on. The script runs in one transaction;
+    ``PRAGMA foreign_key_check`` must then find no violation anywhere in the database, or
+    everything is rolled back. The ``schema_migrations`` row commits with the script. Foreign
+    keys are switched back on on every path.
+    """
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+            raise DbError(f"migration {name} failed: could not switch foreign keys off "
+                          "(a transaction is open)")
+        try:
+            conn.executescript("BEGIN;\n" + body)
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                tables = ", ".join(sorted({str(row[0]) for row in violations}))
+                _rollback(conn)
+                raise DbError(f"migration {name} failed: foreign key check found "
+                              f"{len(violations)} violation(s) in {tables}")
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                         (name, utc_now()))
+            conn.execute("COMMIT")
+        except sqlite3.Error as exc:
+            _rollback(conn)
+            raise DbError(f"migration {name} failed: {exc}") from exc
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def require_migrated(

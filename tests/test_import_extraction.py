@@ -178,6 +178,68 @@ def test_no_account_number_is_stored(loan):
     assert FAKE_ACCOUNT_NUMBER not in str(info.value)
 
 
+SAVINGS_SUB = {"currency": "USD", "period_start": "2026-01-01", "period_end": "2026-01-31",
+               "opening_balance": "500.00", "closing_balance": "510.00",
+               "rows": [{"posted_on": "2026-01-31", "amount": "10.00",
+                         "description": "Interest paid"}]}
+
+
+def test_one_document_imports_for_two_accounts(loan):
+    """#58: a document holding two accounts' statements imports once per account, each after
+    a dry run that writes nothing; the batches share the document's sha256."""
+    accounts.add_account(loan, name="Savings", type="savings")
+    sha = hashlib.sha256(STMT.read_bytes()).hexdigest()
+    for account, sub in (("Loan", SUB), ("Savings", SAVINGS_SUB)):
+        before = state(loan)
+        dry = imp(loan, account=account, submission=sub, dry_run=True)
+        assert dry["status"] == "dry_run"
+        assert state(loan) == before
+        result = imp(loan, account=account, submission=sub)
+        assert result["status"] == "imported", result
+        assert result["source_sha256"] == sha
+    batches = loan.execute(
+        "SELECT b.source_sha256, b.format, a.name FROM import_batch b "
+        "JOIN account a ON a.account_id = b.account_id ORDER BY b.import_batch_id").fetchall()
+    assert [tuple(r) for r in batches] == [(sha, "extraction", "Loan"),
+                                           (sha, "extraction", "Savings")]
+    assert [tuple(r) for r in loan.execute(
+        "SELECT a.name, COUNT(*) FROM txn t JOIN account a ON a.account_id = t.account_id "
+        "GROUP BY a.name ORDER BY a.name")] == [("Loan", 2), ("Savings", 1)]
+
+
+def test_resubmitting_per_account_is_already_imported(loan):
+    accounts.add_account(loan, name="Savings", type="savings")
+    first = imp(loan)
+    second = imp(loan, account="Savings", submission=SAVINGS_SUB)
+    before = state(loan)
+    for account, sub, batch in (("Loan", SUB, first), ("Savings", SAVINGS_SUB, second)):
+        for dry_run in (True, False):
+            again = imp(loan, account=account, submission=sub, dry_run=dry_run)
+            assert again["status"] == "already_imported"
+            assert again["import_batch_id"] == batch["import_batch_id"]
+            assert again["batch_accounts"] == [account]
+            assert again["account_matches"] is True
+    assert state(loan) == before
+
+
+def test_legacy_extraction_batch_without_account_still_blocks(loan):
+    """A batch from before 012 whose account is unknown matches every account (today's
+    rule), so it is never imported twice by mistake."""
+    accounts.add_account(loan, name="Savings", type="savings")
+    sha = hashlib.sha256(STMT.read_bytes()).hexdigest()
+    # Raw legacy row: the 012 trigger refuses a new extraction batch with no account, so the
+    # legacy shape is made by clearing the account after the insert.
+    bid = loan.execute("INSERT INTO import_batch (source_sha256, format, imported_at, "
+                       "account_id) VALUES (?, 'extraction', 'now', 1)", (sha,)).lastrowid
+    loan.execute("UPDATE import_batch SET account_id = NULL WHERE import_batch_id = ?", (bid,))
+    loan.commit()
+    before = state(loan)
+    again = imp(loan, account="Savings", submission=SAVINGS_SUB)
+    assert again["status"] == "already_imported"
+    assert again["import_batch_id"] == bid
+    assert state(loan) == before
+
+
 def test_unbound_notice_is_extraction_specific():
     assert importer.unbound_notice("extraction") == importer.EXTRACTION_UNBOUND_NOTICE
     assert importer.unbound_notice("csv") == importer.UNBOUND_NOTICE
@@ -227,6 +289,22 @@ def test_cli_dry_run_then_import(pf, tmp_path):
     rc, out, err = pf("batch", "list")
     assert "extraction" in out
     rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", sub)
+    assert rc == 0 and "already imported" in out
+
+
+def test_cli_second_account_from_the_same_document(pf, tmp_path):
+    assert pf("account", "add", "--name", "Savings", "--type", "savings")[0] == 0
+    loan_sub, savings_sub = write(tmp_path, SUB), write(tmp_path, SAVINGS_SUB, "savings.json")
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission", loan_sub)
+    assert rc == 0 and "as batch #1" in out, err
+    rc, out, err = pf("import-extraction", STMT, "--account", "Savings", "--submission",
+                      savings_sub, "--dry-run")
+    assert rc == 0 and "dry run: loan_stmt.pdf into 'Savings' - nothing written" in out, err
+    rc, out, err = pf("import-extraction", STMT, "--account", "Savings", "--submission",
+                      savings_sub)
+    assert rc == 0 and "imported loan_stmt.pdf into 'Savings' as batch #2" in out, err
+    rc, out, err = pf("import-extraction", STMT, "--account", "Savings", "--submission",
+                      savings_sub)
     assert rc == 0 and "already imported" in out
 
 

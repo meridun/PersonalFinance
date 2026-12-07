@@ -178,11 +178,14 @@ def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def import_batch_lookup(conn: sqlite3.Connection, batch_id: int | None = None,
-                        sha256: str | None = None) -> dict[str, Any]:
+                        sha256: str | None = None, account: str | None = None
+                        ) -> dict[str, Any]:
     """[read] An import batch and its FilingCabinet reference, by batch id or by document
-    sha256. Mirrors ``pf batch lookup --json``."""
+    sha256; ``account`` chooses among several batches linked to one document. Mirrors
+    ``pf batch lookup --json``."""
     try:
-        return _ledger.lookup_import_batch(conn, batch_id=batch_id, sha256=sha256)
+        return _ledger.lookup_import_batch(conn, batch_id=batch_id, sha256=sha256,
+                                           account=account)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -596,11 +599,15 @@ def build_server():
 
     @server.tool(name="import_batch_lookup", annotations=ro)
     def import_batch_lookup_tool(batch_id: StrictInt | None = None,
-                                 sha256: StrictStr | None = None) -> dict:
+                                 sha256: StrictStr | None = None,
+                                 account: StrictStr | None = None) -> dict:
         """One imported statement file and its FilingCabinet reference: pass exactly one of
         batch_id or sha256 (a FilingCabinet document's hash). filingcabinet_sha256 is null
-        until the file is recorded as filed; a sha256 matches only a recorded reference."""
-        return _run(lambda conn: import_batch_lookup(conn, batch_id, sha256))
+        until the file is recorded as filed; a sha256 matches only a recorded reference. One
+        document may hold several accounts' statements, each its own batch sharing the hash:
+        when several batches are linked to the sha256, pass account (the account's name) to
+        choose one - the lookup never picks one by itself."""
+        return _run(lambda conn: import_batch_lookup(conn, batch_id, sha256, account))
 
     @server.tool(name="transfer_candidates", annotations=ro)
     def transfer_candidates_tool(window_days: StrictInt = 3) -> dict:

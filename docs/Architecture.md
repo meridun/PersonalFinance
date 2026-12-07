@@ -132,7 +132,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `account` | one account (unique name); `owner_id` (required; the current owner, kept equal to the latest owner period's); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on`; `account_group` (the owner's net-worth group, non-blank, or NULL for the default: see "Reports"); `valuation_only` (0/1: an account that is only valued, see "Balance snapshots") |
 | `account_owner_period` | who owns an account from which date: `account_id`, `owner_id`, `effective_from`; `UNIQUE(account_id, effective_from)`; every account has an initial period from `0001-01-01` (see "Owners") |
 | `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer` (a child has its parent's kind); sibling names unique; names never contain `:` |
-| `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
+| `import_batch` | one imported source file: `source_sha256`, `format`, `original_filename`, `imported_at`, `account_id` (the account it was imported into; NULL only for a batch from before migration `012_import_batch_account` whose account could not be derived). Identity: one batch per `source_sha256` for a file format; one per (`source_sha256`, `account_id`) for `extraction`, which must name its account |
 | `txn` | one posted transaction: `account_id`, `posted_on`, `amount_minor`, `currency`, `description`, `payee`, `category_id`, `import_batch_id`, `dedup_key`, `owner_override_id` (usually NULL), `category_source` (`manual`, `rule`, or NULL when uncategorized), `category_rule` (the assigning rule's label when `rule`); `UNIQUE(account_id, dedup_key)` |
 | `external_ref` | the integration seam (below) |
 | `transfer_link` | one confirmed transfer: `out_txn_id` (the negative leg) and `in_txn_id` (its negation, same currency, another account), each unique, so a txn is in at most one link; never updated, removed by `DELETE` (see "Transfers") |
@@ -242,7 +242,9 @@ stay out of the primary user's income and spending.
   may never be NULL. 002 adds the column in place and enforces "not NULL" with `BEFORE INSERT` /
   `BEFORE UPDATE OF owner_id` triggers rather than a table rebuild: the runner applies each
   migration in one transaction with foreign keys on, where SQLite cannot drop and recreate
-  `account` while `txn` references it (the migration header has the details).
+  `account` while `txn` references it (the migration header has the details). Since
+  `012_import_batch_account`, a migration can opt into a checked rebuild instead (see "Foreign
+  keys are enforced" below); 002 predates it and stays as it is.
 - **An account's owner can change on a date (owner periods).** One real account stays one app
   account (import binding and dedup depend on it), but it can change hands: from a date on it
   holds someone else's money. `account_owner_period` (migration `003_owner_period`) is the
@@ -539,7 +541,13 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   `institution`, `account` and `category`; the Python layer trims before writing.
 - **Currency codes are three upper-case letters**: `CHECK (currency GLOB '[A-Z][A-Z][A-Z]')`; the
   CLI upper-cases input and rejects anything else.
-- **Foreign keys are enforced**: `PRAGMA foreign_keys=ON` on every read-write connect.
+- **Foreign keys are enforced**: `PRAGMA foreign_keys=ON` on every read-write connect, and for
+  every migration but one that contains the exact line `-- pf:foreign-keys-off`
+  (`db.FOREIGN_KEYS_OFF_DIRECTIVE`). Such a file runs SQLite's table-rebuild procedure with
+  foreign keys off: the runner refuses it if the pragma did not take effect (a transaction was
+  open), runs the script in one transaction, and commits only when `PRAGMA foreign_key_check`
+  finds no violation in the whole database; otherwise everything rolls back. Foreign keys are
+  switched back on on every path. `012_import_batch_account` is the first such file.
 - **Migrations are forward-only.** Each `migrations/NNN_*.sql` runs once, in lexicographic order,
   in its own transaction, recorded in `schema_migrations`. Never edit an applied file; add the
   next number.
@@ -625,7 +633,8 @@ Pipeline (`importer.import_ofx`; CSV differences below):
 
 1. **Read and hash.** The file must be a regular file of at most 20 MB. Its sha256 is the
    batch identity: a hash already in `import_batch.source_sha256` returns `already_imported`
-   and writes nothing. That result names where the earlier import went (`batch_accounts`,
+   and writes nothing, whatever the account (an agent extraction is keyed by hash and account
+   instead, below). Every batch records the account it was imported into. That result names where the earlier import went (`batch_accounts`,
    empty when all its rows were duplicates) and sets `account_matches` to false when that is
    not the requested account (null when unknown); the CLI also prints a `warning:` then. For
    `imported` and `dry_run`, `batch_accounts` is the account the new rows went or would go
@@ -844,8 +853,14 @@ statement document. For those, `pf import-extraction <document> --account <name>
 <file.json>` (and the MCP tool `import_extraction`) imports rows an agent read from the
 document (`importer.import_extraction`, validated by `extraction.py`). The engine never parses
 the document: it is only read and hashed (same 20 MB cap, inbox lookup and, for MCP, inbox
-confinement as `import_file`), and its sha256 is the batch identity, so re-submitting the same
-document is `already_imported`. The pipeline is the CSV one with these differences:
+confinement as `import_file`). The batch identity is (its sha256, the account): one document
+holding statements for several accounts imports once per account, each a batch sharing the
+hash, and re-submitting the same document for the same account is `already_imported`. A
+batch from before migration `012_import_batch_account` whose account is unknown matches every
+account, so it is never imported twice. `pf batch lookup --sha256 <hash> --account <name>`
+(`import_batch_lookup(sha256, account)`) chooses among the batches linked to one document; by
+hash alone with several linked, the lookup refuses and names each. The pipeline is the CSV one
+with these differences:
 
 - **The submission** is one JSON object (the CLI reads it from a file of at most 1 MB; the MCP
   tool takes the same fields as arguments): `rows` (1 to 50,000), each `posted_on`

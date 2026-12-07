@@ -616,6 +616,21 @@ def test_already_imported_reports_batch_accounts(books, fx, write_ofx):
     assert not books.execute("SELECT 1 FROM txn WHERE dedup_key = 'ofx:DR1'").fetchone()
 
 
+def test_file_identity_stays_the_hash_alone(books, fx):
+    """#58: only an extraction is keyed by (hash, account); an OFX file is one batch whatever
+    account it is offered to, and the batch records the account it went into."""
+    path = fx("bank_v1_cp1252.ofx")
+    first = imp(books, path, account="Checking")
+    before = counts(books)
+    other = imp(books, path, account="Savings")
+    assert other["status"] == "already_imported"
+    assert other["import_batch_id"] == first["import_batch_id"]
+    assert other["account_matches"] is False
+    assert counts(books) == before
+    assert books.execute("SELECT a.name FROM import_batch b JOIN account a "
+                         "ON a.account_id = b.account_id").fetchone()[0] == "Checking"
+
+
 def test_original_filename_is_sanitised(books, tmp_path):
     path = tmp_path / "stmt\u202egpj.ofx"
     path.write_bytes(build_ofx([txn("Q1")]).encode("cp1252"))

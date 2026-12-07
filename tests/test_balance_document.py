@@ -67,7 +67,7 @@ def test_migration_011_on_a_populated_010_database(tmp_path, db_path):
     migs = tmp_path / "migs010"
     migs.mkdir()
     for path in sorted(db.DEFAULT_MIGRATIONS_DIR.glob("0*.sql")):
-        if path.name != MIGRATION:
+        if path.name < MIGRATION:
             shutil.copy(path, migs)
     conn = db.connect(db_path)
     try:
@@ -106,9 +106,8 @@ def test_migration_011_on_a_populated_010_database(tmp_path, db_path):
         assert "balance_document_note" not in db.CORE_TABLES
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        status_after = db.status(conn)
-        assert status_after["counts"] == counts_before
-        assert status_after["schema_version"] == MIGRATION
+        assert {t: count(conn, t) for t in db.CORE_TABLES} == counts_before
+        assert db.applied_versions(conn)[-1] == MIGRATION
     finally:
         conn.close()
 

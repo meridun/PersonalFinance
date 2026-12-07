@@ -19,7 +19,8 @@ ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "004_category_source.sql", "005_transfer_link.sql",
                   "006_account_rebind.sql", "007_tag.sql",
                   "008_balance.sql", "009_investment.sql", "010_account_group.sql",
-                  "011_balance_document.sql"]
+                  "011_balance_document.sql",
+                  "012_import_batch_account.sql"]
 PINNED = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
 
 
