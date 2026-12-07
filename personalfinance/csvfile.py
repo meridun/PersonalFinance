@@ -22,6 +22,9 @@ through a named **mapping profile** from the owner's private TOML file (outside 
     currency = "USD"              # optional: must equal the account's currency
     account_id_column = "Account" # optional account identifier: a column with one value ...
     # account_id_cell = [1, 2]    # ... or a cell (record, field) inside the skipped rows
+    currency_symbol = "$"         # optional: amounts such as "$1,250.00" (prefix only) ...
+    thousands_separator = ","     # ... strict grouping; the other of "," / "." is the decimal
+    negative_parentheses = true   # ... and "(12.34)" means -12.34 (default false)
 
 The whole file is validated, not only the named profile. A file that does not match its profile
 is refused whole (:class:`CsvError`); messages name the row and column and never echo a
@@ -48,7 +51,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import ofx
+from . import money, ofx
 from .text import sanitize_text
 
 MAX_ROWS = ofx.MAX_TRANSACTIONS
@@ -60,9 +63,12 @@ _SHOWN = 40
 
 COLUMN_KEYS = ("date", "amount", "debit", "credit", "description", "payee", "id",
                "account_id_column")
+FORMAT_KEYS = ("currency_symbol", "thousands_separator", "negative_parentheses")
 PROFILE_KEYS = ("encoding", "delimiter", "skip_rows", "header", "date_format", "positive_means",
-                "currency", "account_id_cell") + COLUMN_KEYS
+                "currency", "account_id_cell") + COLUMN_KEYS + FORMAT_KEYS
 POSITIVE_MEANS = ("in", "out")
+THOUSANDS_SEPARATORS = (",", ".")
+MAX_SYMBOL_CHARS = 3
 
 Column = str | int
 
@@ -94,6 +100,9 @@ class Profile:
     delimiter: str = ","
     skip_rows: int = 0
     header: bool = True
+    currency_symbol: str | None = None
+    thousands_separator: str | None = None
+    negative_parentheses: bool = False
 
 
 @dataclass(frozen=True)
@@ -255,6 +264,23 @@ def _profile(where: str, name: str, table: dict) -> Profile:
             raise fail("account_id_cell must point inside the skipped rows (record <= "
                        "skip_rows)")
         cell = (cell[0], cell[1])
+    negative_parentheses = table.get("negative_parentheses", False)
+    if not isinstance(negative_parentheses, bool):
+        raise fail("negative_parentheses must be true or false")
+    thousands = table.get("thousands_separator")
+    if thousands is not None and thousands not in THOUSANDS_SEPARATORS:
+        raise fail('thousands_separator must be "," or "." (the other one is then the decimal '
+                   "separator)")
+    symbol = table.get("currency_symbol")
+    if symbol is not None:
+        if not isinstance(symbol, str) or not 1 <= len(symbol) <= MAX_SYMBOL_CHARS:
+            raise fail(f"currency_symbol must be text of 1 to {MAX_SYMBOL_CHARS} characters")
+        if symbol == thousands:
+            raise fail("currency_symbol must differ from thousands_separator")
+        if not symbol.isprintable() or any(c.isdigit() or c.isspace() or c in "+-().,"
+                                           for c in symbol):
+            raise fail("currency_symbol must not contain a digit, sign, parenthesis, "
+                       "whitespace, '.' or ','")
     return Profile(
         name=name, date=columns["date"], date_format=date_format,
         description=columns["description"], amount=columns["amount"], debit=columns["debit"],
@@ -262,6 +288,8 @@ def _profile(where: str, name: str, table: dict) -> Profile:
         payee=columns["payee"], id=columns["id"], currency=currency,
         account_id_column=columns["account_id_column"], account_id_cell=cell,
         encoding=encoding, delimiter=delimiter, skip_rows=skip_rows, header=header,
+        currency_symbol=symbol, thousands_separator=thousands,
+        negative_parentheses=negative_parentheses,
     )
 
 
@@ -354,6 +382,8 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
     if clash:
         raise CsvError(f"the profile maps {', '.join(clash)} to the same column")
 
+    formatted = (profile.currency_symbol is not None or profile.thousands_separator is not None
+                 or profile.negative_parentheses)
     rows: list[Row] = []
     for ordinal, (line, record) in enumerate(rest, start=1):
         loc = f"data row {ordinal} (line {line})"
@@ -388,10 +418,20 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
             if not debit and not credit:
                 raise fail("debit", "debit and credit are both blank")
             role, amount_text = ("debit", debit) if debit else ("credit", credit)
-            if amount_text[0] in "+-":
+            if amount_text[0] in "+-" or (profile.negative_parentheses
+                                          and amount_text[0] == "("):
                 raise fail(role, f"{sanitize_text(amount_text)[:_SHOWN]!r} must be an unsigned "
                                  "amount")
             negate = role == "debit"
+        if formatted:
+            amount_role = "amount" if "amount" in index else role
+            try:
+                amount_text = money.unformat_amount(
+                    amount_text, symbol=profile.currency_symbol,
+                    thousands=profile.thousands_separator,
+                    parentheses=profile.negative_parentheses)
+            except money.MoneyError as exc:
+                raise fail(amount_role, str(exc)) from None
         description = _clean(cell("description"))
         if description is None:
             raise fail("description", "blank")

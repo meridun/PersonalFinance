@@ -29,9 +29,17 @@
 #   delimiter         optional, default ","; exactly one character
 #   skip_rows         optional, default 0: physical records before the header / first row
 #   header            optional, default true: the first unskipped record names the columns
+#   currency_symbol   optional: 1 to 3 characters, e.g. "$", stripped from amounts; accepted
+#                     only before the digits (at the start, after a sign or after "(")
+#   thousands_separator optional: "," or "."; the grouping character (strictly 1 to 3 digits,
+#                     then groups of 3), and the other one becomes the decimal separator
+#   negative_parentheses optional, default false: "(12.34)" means -12.34; applied before
+#                     positive_means, and refused in a debit or credit column
 #
-# Amounts are read exactly (no floats, no thousands separators, no rounding). A file that
-# does not match its profile is refused whole and nothing is written.
+# Amounts are read exactly (no floats, no rounding). Thousands separators, a currency symbol
+# and parentheses are read only when the profile opts in with the three keys above; otherwise
+# an amount is a plain decimal. A file that does not match its profile is refused whole and
+# nothing is written.
 #
 # Account binding: with account_id_column or account_id_cell, the identifier is bound to the
 # account by a keyed fingerprint (never stored raw), as for OFX. Without one, --account is the
@@ -77,3 +85,13 @@ amount = "Amount"
 positive_means = "out"            # this invented card export lists charges as positive
 id = "Reference"
 account_id_column = "Card"
+
+[profile.example-currency]
+date = "Processed Date"
+date_format = "%m/%d/%Y"
+description = "Description"
+amount = "Amount"                 # invented values such as "$1,250.00" and "($12.34)"
+positive_means = "in"
+currency_symbol = "$"
+thousands_separator = ","
+negative_parentheses = true

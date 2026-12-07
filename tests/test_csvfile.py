@@ -68,7 +68,7 @@ account_id_cell = [1, 2]
 def test_example_profiles_file_is_valid_and_fabricated():
     path = REPO / "profiles.example.toml"
     text = path.read_text(encoding="utf-8")
-    names = ("example-signed", "example-debit-credit", "example-card")
+    names = ("example-signed", "example-debit-credit", "example-card", "example-currency")
     for name in names:
         assert csvfile.load_profile(path, name).name == name
     assert "EXAMPLE" in text and "invented" in text
@@ -96,12 +96,41 @@ def test_unknown_name_lists_the_available_names(tmp_path):
     ('currency = "usd"\n', "currency"),
     ('payee = "Date"\n', "same column"),
     ('account_id_cell = [1, 1]\n', "inside the skipped rows"),
+    ('thousands_separator = " "\n', "thousands_separator must"),
+    ('thousands_separator = ",,"\n', "thousands_separator must"),
+    ('thousands_separator = 1\n', "thousands_separator must"),
+    ('currency_symbol = ""\n', "currency_symbol must"),
+    ('currency_symbol = "1"\n', "currency_symbol must"),
+    ('currency_symbol = "-"\n', "currency_symbol must"),
+    ('currency_symbol = "+"\n', "currency_symbol must"),
+    ('currency_symbol = "("\n', "currency_symbol must"),
+    ('currency_symbol = ")"\n', "currency_symbol must"),
+    ('currency_symbol = " "\n', "currency_symbol must"),
+    ('currency_symbol = "."\n', "currency_symbol must"),
+    ('currency_symbol = ","\n', "currency_symbol must"),
+    ('currency_symbol = "ABCD"\n', "currency_symbol must"),
+    ('currency_symbol = 5\n', "currency_symbol must"),
+    ('currency_symbol = "\\t"\n', "currency_symbol must"),
+    ('currency_symbol = ","\nthousands_separator = ","\n',
+     "currency_symbol must differ from thousands_separator"),
+    ('negative_parentheses = "yes"\n', "negative_parentheses must"),
 ])
 def test_invalid_profiles_are_refused(tmp_path, extra, match):
     path = write_profiles(tmp_path, SIGNED + extra)
     with pytest.raises(csvfile.ProfileError, match=match) as info:
         csvfile.load_profile(path, "signed")
     assert "\n" not in str(info.value)
+
+
+def test_currency_format_keys_load(tmp_path):
+    path = write_profiles(tmp_path, SIGNED + 'currency_symbol = "$"\nthousands_separator = ","\n'
+                                             'negative_parentheses = true\n')
+    prof = csvfile.load_profile(path, "signed")
+    assert (prof.currency_symbol, prof.thousands_separator, prof.negative_parentheses) == (
+        "$", ",", True)
+    plain = csvfile.load_profile(write_profiles(tmp_path, SIGNED, "plain.toml"), "signed")
+    assert (plain.currency_symbol, plain.thousands_separator, plain.negative_parentheses) == (
+        None, None, False)
 
 
 @pytest.mark.parametrize("text,match", [
@@ -167,6 +196,41 @@ def test_debit_credit_by_position_with_skipped_rows_and_no_header():
                "06/01/2026,Refund,,2.00\n", prof)
     assert [(r.posted_on, r.amount_text, r.negate) for r in st.rows] == [
         ("2026-01-05", "4.25", True), ("2026-01-06", "2.00", False)]
+
+
+FORMATTED = dict(currency_symbol="$", thousands_separator=",", negative_parentheses=True)
+
+
+def test_currency_formatted_amounts_come_out_plain():
+    st = parse('Date,Description,Amount\n2026-01-31,Interest,"$0.07"\n'
+               '2026-01-15,Payroll Deduction,"$1,250.00"\n2026-01-10,Distribution,"($12.34)"\n',
+               profile(**FORMATTED))
+    assert [(r.amount_text, r.negate) for r in st.rows] == [
+        ("0.07", False), ("1250.00", False), ("-12.34", False)]
+
+
+def test_currency_formatted_debit_credit_come_out_plain():
+    prof = profile(amount=None, positive_means=None, debit="Out", credit="In", **FORMATTED)
+    st = parse('Date,Description,Out,In\n2026-01-05,Shop,"$1,250.00",\n'
+               '2026-01-06,Refund,,$2.00\n', prof)
+    assert [(r.amount_text, r.negate) for r in st.rows] == [("1250.00", True), ("2.00", False)]
+
+
+@pytest.mark.parametrize("cell", ["($12.34)", "(12.34)"])
+def test_parenthesised_debit_or_credit_is_refused_as_unsigned(cell):
+    prof = profile(amount=None, positive_means=None, debit="Out", credit="In", **FORMATTED)
+    with pytest.raises(csvfile.CsvError,
+                       match=r"data row 1 \(line 2\), debit column 'Out': .*must be an unsigned"):
+        parse(f"Date,Description,Out,In\n2026-01-05,Shop,{cell},\n", prof)
+    with pytest.raises(csvfile.CsvError, match=r"credit column 'In': .*must be an unsigned"):
+        parse(f"Date,Description,Out,In\n2026-01-05,Shop,,{cell}\n", prof)
+
+
+def test_malformed_formatted_amount_names_row_line_and_column():
+    with pytest.raises(csvfile.CsvError,
+                       match=r"data row 2 \(line 3\), amount column 'Amount': .*thousands"):
+        parse('Date,Description,Amount\n2026-01-05,x,$1.00\n2026-01-06,y,"1,25.00"\n',
+              profile(**FORMATTED))
 
 
 def test_cp1252_and_semicolon_delimiter():

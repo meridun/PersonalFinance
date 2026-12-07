@@ -6,7 +6,8 @@
 * **One strict shape.** An optional leading ``+``/``-``, ASCII digits, and at most one decimal
   separator, which may be ``.`` or ``,`` (OFX allows either). No thousands separators, no
   exponents, no NaN/Infinity, no inner whitespace. ``.50`` and ``12.`` are accepted (some
-  exporters write them); a lone separator is not.
+  exporters write them); a lone separator is not. A CSV profile may opt in to currency
+  formatting; :func:`unformat_amount` rewrites such text into this shape first.
 * **Currency exponent** (digits after the separator): 2 unless the currency is listed in
   :data:`CURRENCY_EXPONENTS` (zero- and three-decimal currencies).
 * **Magnitude bound**: ``abs(amount_minor) < MAX_ABS_MINOR`` (10**15, i.e. ten trillion in a
@@ -41,6 +42,11 @@ _EXACT = Context(prec=_MAX_TEXT + 10)
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 _AMOUNT_RE = re.compile(r"([+-]?)(?:([0-9]+)(?:[.,]([0-9]*))?|[.,]([0-9]+))")
 
+# unformat_amount: longest currency-formatted text considered at all, and what may remain once
+# the sign, parentheses and symbol are gone.
+_MAX_FORMATTED_TEXT = 64
+_PLAIN_CHARS = frozenset("0123456789.,")
+_GROUPED = {sep: re.compile(rf"[0-9]{{1,3}}(?:{re.escape(sep)}[0-9]{{3}})+") for sep in ",."}
 
 class MoneyError(ValueError):
     """Amount text that cannot be converted exactly to minor units."""
@@ -95,6 +101,70 @@ def parse_scaled(text: str, exp: int, unit: str) -> int:
     if abs(minor) >= MAX_ABS_MINOR:
         raise MoneyError(f"amount {stripped!r} is implausibly large")
     return minor
+
+
+def unformat_amount(text: str, *, symbol: str | None, thousands: str | None,
+                    parentheses: bool) -> str:
+    """Currency-formatted ``text`` rewritten as the plain decimal text :func:`parse_scaled`
+    reads; it never converts a value itself, so the exact conversion stays on one path.
+
+    ``symbol`` is stripped once, only as a prefix (at the start, after a sign or after an
+    opening parenthesis). ``thousands`` (``","`` or ``"."``) is the grouping character, strictly
+    placed (1 to 3 leading digits, then groups of exactly 3), and the other of the two is then
+    the only decimal separator; without it the separator is left as is. With ``parentheses``,
+    ``(x)`` wrapping the whole value means ``-x``. Anything else raises :class:`MoneyError`.
+    """
+    if not isinstance(text, str):
+        raise MoneyError(f"amount must be text, got {type(text).__name__}")
+    if thousands is not None and thousands not in _GROUPED:
+        raise MoneyError(f"thousands separator must be ',' or '.', got {thousands!r}")
+    stripped = text.strip()
+    if len(stripped) > _MAX_FORMATTED_TEXT:
+        raise MoneyError(f"amount is too long ({len(stripped)} characters)")
+    shown = repr(stripped)
+    body = stripped
+    negative = False
+    if parentheses:
+        if body.startswith("("):
+            if len(body) < 2 or not body.endswith(")"):
+                raise MoneyError(f"amount {shown} has an unbalanced parenthesis")
+            body = body[1:-1]
+            negative = True
+        if "(" in body or ")" in body:
+            raise MoneyError(f"amount {shown} has unbalanced or misplaced parentheses")
+    elif "(" in body or ")" in body:
+        raise MoneyError(f"amount {shown}: parentheses are not accepted "
+                         "(negative_parentheses is not set)")
+    sign = ""
+    if body[:1] in ("+", "-"):
+        if negative:
+            raise MoneyError(f"amount {shown} is parenthesised and also carries a sign")
+        sign, body = body[0], body[1:]
+    if symbol:
+        if body.startswith(symbol):
+            body = body[len(symbol):]
+            if body[:1] in ("+", "-"):
+                raise MoneyError(f"amount {shown}: the sign must come before the currency "
+                                 "symbol")
+        if symbol in body:
+            raise MoneyError(f"amount {shown} has a misplaced currency symbol (accepted only "
+                             "before the digits)")
+    if any(c not in _PLAIN_CHARS for c in body):
+        raise MoneyError(f"amount {shown} has characters other than digits, a separator and "
+                         "the configured currency symbol")
+    if not any(c.isdigit() for c in body):
+        raise MoneyError(f"amount {shown} has no digits")
+    if thousands:
+        decimal = "." if thousands == "," else ","
+        if body.count(decimal) > 1:
+            raise MoneyError(f"amount {shown} has more than one decimal separator")
+        whole, has_decimal, frac = body.partition(decimal)
+        if thousands in frac or (thousands in whole
+                                 and not _GROUPED[thousands].fullmatch(whole)):
+            raise MoneyError(f"amount {shown} has a misplaced thousands separator "
+                             f"{thousands!r}")
+        body = whole.replace(thousands, "") + ("." + frac if has_decimal else "")
+    return ("-" if negative else sign) + body
 
 
 def format_minor(amount_minor: int, currency: str) -> str:
