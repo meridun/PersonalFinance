@@ -51,12 +51,56 @@ def list_transactions(
     every other filter. Each row also has ``tags``: ``[{"name", "source", "rule"}]`` by name.
     """
     db.require_migrated(conn)
+    limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
+    offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
+    where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
+                               uncategorized=uncategorized, category=category,
+                               include_children=include_children, tag=tag)
+    sql = _TXN_SELECT + where + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
+    rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
+    return _attach_tags(conn, rows)
+
+
+def count_transactions(
+    conn: sqlite3.Connection,
+    *,
+    account: str | None = None,
+    owner: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    uncategorized: bool = False,
+    category: str | None = None,
+    include_children: bool = False,
+    tag: str | None = None,
+) -> int:
+    """The number of transactions matching the :func:`list_transactions` filters: always the
+    number of rows it returns with the same filters and no limit. Invalid filters are refused
+    with the same messages."""
+    db.require_migrated(conn)
+    where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
+                               uncategorized=uncategorized, category=category,
+                               include_children=include_children, tag=tag)
+    return conn.execute("SELECT COUNT(*) " + _TXN_FROM + where, params).fetchone()[0]
+
+
+def _txn_where(
+    conn: sqlite3.Connection,
+    *,
+    account: str | None,
+    owner: str | None,
+    since: str | None,
+    until: str | None,
+    uncategorized: bool,
+    category: str | None,
+    include_children: bool,
+    tag: str | None,
+) -> tuple[str, list]:
+    """Validate the transaction filters and build ``(" WHERE ..." or "", params)`` over
+    :data:`_TXN_FROM`; shared by the list and the count so they never disagree."""
     since = accounts.clean_date(since, "since")
     until = accounts.clean_date(until, "until")
     if since and until and until < since:
         raise ValueError(f"until ({until}) is before since ({since})")
-    limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
-    offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
     if uncategorized and category is not None:
         raise ValueError("pass either uncategorized or a category, not both")
     if include_children and category is None:
@@ -86,13 +130,7 @@ def list_transactions(
     if tag is not None:
         where.append(_HAS_TAG)
         params.append(tags.tag_id(conn, tag))
-    sql = (
-        _TXN_SELECT
-        + (" WHERE " + " AND ".join(where) if where else "")
-        + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
-    )
-    rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
-    return _attach_tags(conn, rows)
+    return (" WHERE " + " AND ".join(where) if where else ""), params
 
 
 # The transaction carries the tag (one bound parameter: the tag id).
@@ -105,15 +143,20 @@ _IN_SUBTREE = (
     "SELECT c.category_id FROM category c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub)"
 )
 
-_TXN_SELECT = (
-    "SELECT t.txn_id, a.name AS account, o.name AS owner, tw.owner_overridden, t.posted_on, "
-    "t.amount_minor, t.currency, t.payee, t.description, c.path AS category, "
-    "t.category_source, t.category_rule, t.import_batch_id FROM txn t "
+# The joins every transaction read uses; the list and the count share them.
+_TXN_FROM = (
+    "FROM txn t "
     "JOIN account a ON a.account_id = t.account_id "
     "JOIN txn_owner tw ON tw.txn_id = t.txn_id "
     "LEFT JOIN owner o ON o.owner_id = tw.owner_id "
     "LEFT JOIN category_path c ON c.category_id = t.category_id"
 )
+
+_TXN_SELECT = (
+    "SELECT t.txn_id, a.name AS account, o.name AS owner, tw.owner_overridden, t.posted_on, "
+    "t.amount_minor, t.currency, t.payee, t.description, c.path AS category, "
+    "t.category_source, t.category_rule, t.import_batch_id "
+) + _TXN_FROM
 
 
 def _txn_row(row: sqlite3.Row) -> dict:

@@ -282,6 +282,60 @@ def test_txn_list_bad_arguments(pf, argv, match):
     assert rc == 1 and err.startswith("error: ") and match in err
 
 
+def test_txn_list_truncation_footer(pf, inbox):
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    pf("import", inbox / "card_v1.qfx", "--account", "Card")
+    total = len(json.loads(pf("txn", "list", "--json", "--limit", "1000")[1]))
+    assert total == 6
+    rc, out, _ = pf("txn", "list", "--limit", "2")
+    lines = out.splitlines()
+    assert rc == 0 and len(lines) == 3
+    assert lines[-1] == "showing 1-2 of 6 (truncated; use --limit/--offset)"
+    rc, out, _ = pf("txn", "list", "--limit", "2", "--offset", "2")
+    assert out.splitlines()[-1] == "showing 3-4 of 6 (truncated; use --limit/--offset)"
+    rc, out, _ = pf("txn", "list")
+    assert len(out.splitlines()) == 6 and "showing" not in out
+    rc, out, _ = pf("txn", "list", "--limit", "2", "--offset", "4")
+    assert len(out.splitlines()) == 2 and "showing" not in out
+    rc, out, _ = pf("txn", "list", "--offset", "9")
+    assert rc == 0 and out == "no transactions at offset 9 (6 match; use --limit/--offset)\n"
+    rc, out, _ = pf("txn", "list", "--account", "Nope", "--offset", "9")
+    assert rc == 1
+    rc, out, _ = pf("txn", "list", "--since", "2027-01-01", "--offset", "3")
+    assert out == "no transactions\n"
+    rc, out, _ = pf("txn", "list", "--json", "--limit", "2")
+    rows = json.loads(out)
+    assert isinstance(rows, list) and len(rows) == 2
+
+
+def test_txn_count_human_and_json(pf, inbox):
+    rc, out, _ = pf("txn", "count")
+    assert rc == 0 and out == "0\n"
+    pf("import", inbox / "bank_v1_cp1252.ofx", "--account", "Checking")
+    pf("import", inbox / "card_v1.qfx", "--account", "Card")
+    listed = json.loads(pf("txn", "list", "--json", "--limit", "1000")[1])
+    rc, out, _ = pf("txn", "count")
+    assert rc == 0 and out == f"{len(listed)}\n"
+    rc, out, _ = pf("txn", "count", "--account", "Checking")
+    assert out == "3\n"
+    rc, out, _ = pf("txn", "count", "--json", "--since", "2026-03-10")
+    assert json.loads(out) == {"total": len(json.loads(
+        pf("txn", "list", "--json", "--since", "2026-03-10")[1]))}
+    rc, out, _ = pf("txn", "count", "--json")
+    assert json.loads(out) == {"total": 6}
+    for argv, match in ((("--since", "2026-13-01"), "since"),
+                        (("--account", "Nope"), "no account named"),
+                        (("--include-children",), "needs a category")):
+        rc, _, err = pf("txn", "count", *argv)
+        rc2, _, err2 = pf("txn", "list", *argv)
+        assert rc == rc2 == 1 and match in err and err == err2
+    with pytest.raises(SystemExit):
+        cli.main(["--db", str(pf.db_path), "txn", "count", "--uncategorized", "--category",
+                  "Food"])
+    with pytest.raises(SystemExit):
+        cli.main(["--db", str(pf.db_path), "txn", "count", "--limit", "5"])
+
+
 def test_batch_list_human_and_json(pf, inbox):
     rc, out, _ = pf("batch", "list")
     assert rc == 0 and out == "no import batches\n"

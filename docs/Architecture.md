@@ -41,7 +41,7 @@ personalfinance/        Python package (the engine)
                         | account add|list|set-owner|set-group|owner-history
                         | unset-owner-change
                         | category add|list|rename | categorize
-                        | backup | restore | import | txn list|set-owner|set-category
+                        | backup | restore | import | txn list|count|set-owner|set-category
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
@@ -105,7 +105,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf tag list`, `pf txn list`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
+  `pf category list`, `pf tag list`, `pf txn list|count`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
@@ -509,7 +509,11 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   config error like any other.
 - **Listing.** `pf txn list` (MCP `txn_list`) rows carry `category` (the path),
   `category_source` and `category_rule`, and filter by `--uncategorized` or `--category PATH`
-  (exact; `--include-children` adds its descendants).
+  (exact; `--include-children` adds its descendants). A listing returns at most `--limit` rows
+  (default 100, max 1000; page with `--offset`); the text output ends with a
+  `showing a-b of N (truncated; …)` line when rows were left out, and `pf txn count` (MCP
+  `txn_count`, `{"total": N}` in JSON) gives the exact total for the same filters, ignoring
+  paging. The list and the count share one filter builder, so they cannot disagree.
 - **MCP.** `category_list` (read), `categorize` and `txn_set_category` (write). Adding and
   renaming categories stay CLI-only, and no tool edits the rules file.
 - **Tags** (migration `007_tag`) are a second, independent dimension: a transaction keeps one

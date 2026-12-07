@@ -27,7 +27,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
-| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label) and `tags` (`name`, `source`, `rule`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`) or `tag`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows (`pf txn list`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label) and `tags` (`name`, `source`, `rule`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`) or `tag`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
+| `txn_count` | read | `{"total": N}`: the exact number of transactions matching the same filters as `txn_list` (account, owner, dates, `uncategorized`, `category` plus `include_children`, `tag`), ignoring paging (`pf txn count`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference; when one document is linked to several batches (one per account), pass `account` to choose one, or the lookup refuses and names each (`pf batch lookup`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm`; pairs the owner dismissed as not a transfer (`pf transfer dismiss`) are left out (`pf transfer candidates`) |
@@ -203,7 +204,8 @@ changed by rules.
    the per-rule matches, and the `rows` list: in particular every cleared and changed row and
    every tag change, with the old and new rule. When `rows_truncated` is above 0, say how many
    more rows there are. Run `categorize()` only after the owner agrees.
-2. List what is left with `txn_list(uncategorized=true)`.
+2. Count what is left with `txn_count(uncategorized=true)` and list it with
+   `txn_list(uncategorized=true)`.
 3. Propose categories to the owner and call `txn_set_category` only for the assignments the
    owner approved.
 4. Propose new rules as text for the owner to add to their rules file. Edit that file only when

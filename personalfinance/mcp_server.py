@@ -1,7 +1,7 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
-``category_list``, ``txn_list``, ``import_batch_list``, ``import_batch_lookup``,
+``category_list``, ``txn_list``, ``txn_count``, ``import_batch_list``, ``import_batch_lookup``,
 ``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
 ``report_owner_ledger``, ``report_net_worth``, ``balance_lookup``, ``paths`` (no database
 needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
@@ -55,7 +55,7 @@ from . import transfers as _transfers
 
 READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
-    "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
+    "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
     "tag_list", "report_net_worth", "balance_lookup",
 )
@@ -165,6 +165,28 @@ def txn_list(
             category=category, include_children=_flag(include_children, "include_children"),
             tag=tag,
         )
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def txn_count(
+    conn: sqlite3.Connection,
+    account: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    owner: str | None = None,
+    uncategorized: bool = False,
+    category: str | None = None,
+    include_children: bool = False,
+    tag: str | None = None,
+) -> dict[str, int]:
+    """[read] Number of matching transactions. Mirrors ``pf txn count --json``."""
+    try:
+        return {"total": _ledger.count_transactions(
+            conn, account=account, owner=owner, since=since, until=until,
+            uncategorized=_flag(uncategorized, "uncategorized"), category=category,
+            include_children=_flag(include_children, "include_children"), tag=tag,
+        )}
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -582,9 +604,26 @@ def build_server():
         unless owner_overridden is true), its category path with category_source
         (manual, rule or null) and category_rule, and its tags (name, source, rule).
         Filter by account, owner, dates, uncategorized, a category path (include_children
-        for its subcategories) or a tag name."""
+        for its subcategories) or a tag name. Returns at most limit rows (default 100, max
+        1000; page with offset): use txn_count for the exact total."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
                                           uncategorized, category, include_children, tag))
+
+    @server.tool(name="txn_count", annotations=ro)
+    def txn_count_tool(
+        account: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        owner: str | None = None,
+        uncategorized: StrictBool = False,
+        category: str | None = None,
+        include_children: StrictBool = False,
+        tag: str | None = None,
+    ) -> dict:
+        """The exact number of ledger transactions matching any combination of the txn_list
+        filters, independent of paging (limit and offset): {"total": N}."""
+        return _run(lambda conn: txn_count(conn, account, since, until, owner, uncategorized,
+                                           category, include_children, tag))
 
     @server.tool(name="tag_list", annotations=ro)
     def tag_list_tool() -> list[dict]:
