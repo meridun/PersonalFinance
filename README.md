@@ -55,7 +55,7 @@ app follow [AGENTS.md](AGENTS.md).
 `009_investment`, `010_account_group`, `011_balance_document`, `012_import_batch_account`,
 `013_transfer_dismissal`), config
 resolution, CLI `pf migrate`, `pf status`,
-`pf owner add|list|rename`, `pf account add|list|set-owner|set-group|owner-history|unset-owner-change`,
+`pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category|set-tags`, `pf batch list`,

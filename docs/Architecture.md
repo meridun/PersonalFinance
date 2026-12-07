@@ -26,7 +26,8 @@ personalfinance/        Python package (the engine)
   config.py             config + database path resolution
   db.py                 connect (rw / read-only), migrations runner (sets WAL), gates, status
   accounts.py           owner add|list|rename; account/institution add, list, set-owner,
-                        set-group, owner history, unset-owner-change; account groups
+                        set-group, rename, set-dates, owner history, unset-owner-change;
+                        account groups
   categories.py         category paths; category add|list|rename
   rules.py              the private rules file: load + validate, apply, categorize
   transfers.py          transfer candidates (unambiguous / ambiguous), link, bulk link,
@@ -38,7 +39,8 @@ personalfinance/        Python package (the engine)
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
-                        | account add|list|set-owner|set-group|owner-history
+                        | account add|list|set-owner|set-group|rename|set-dates
+                        | owner-history
                         | unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|set-owner|set-category
@@ -109,7 +111,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
-  `pf account add|set-owner|set-group|unset-owner-change`, `pf category add|rename`,
+  `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
   `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,

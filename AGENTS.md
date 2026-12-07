@@ -48,7 +48,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
-`pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
+`pf account rename`, `pf account set-dates`, `pf account unset-owner-change`,
+`pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`,
 `pf transfer dismiss`, `pf transfer undismiss`,
 `pf balance detach`, and
