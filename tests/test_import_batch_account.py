@@ -84,9 +84,10 @@ def test_migration_012_keeps_every_batch_and_link(populated):
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    status = db.status(conn)
-    assert status["counts"] == counts_before
-    assert status["schema_version"] == MIGRATION
+    # db.status would refuse here once a later migration exists (this dir stops at 012).
+    assert {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in db.CORE_TABLES} == counts_before
+    assert db.applied_versions(conn)[-1] == MIGRATION
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
                        "AND name = 'import_batch'").fetchone()[0]
     assert sql.rstrip().endswith("STRICT")
