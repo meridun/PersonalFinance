@@ -51,18 +51,19 @@ app follow [AGENTS.md](AGENTS.md).
 ## Status
 
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
-`004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`), config
+`004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`,
+`009_investment`, `010_account_group`), config
 resolution, CLI `pf migrate`, `pf status`,
-`pf owner add|list|rename`, `pf account add|list|set-owner|owner-history|unset-owner-change`,
+`pf owner add|list|rename`, `pf account add|list|set-owner|set-group|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|set-owner|set-category|set-tags`, `pf batch list`,
-`pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger`; MCP
+`pf transfer candidates|confirm|unlink|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `tag_list`,
 `txn_list`,
 `import_batch_list`, `paths`, `transfer_candidates`, `transfer_list`, `report_spending`,
-`report_cashflow`, `report_owner_ledger` and write tools
+`report_cashflow`, `report_owner_ledger`, `report_net_worth` and write tools
 `import_file` (inbox-confined), `categorize`, `txn_set_category` and `txn_set_tags`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting, an undo verb, and all

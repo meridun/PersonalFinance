@@ -26,7 +26,7 @@ personalfinance/        Python package (the engine)
   config.py             config + database path resolution
   db.py                 connect (rw / read-only), migrations runner (sets WAL), gates, status
   accounts.py           owner add|list|rename; account/institution add, list, set-owner,
-                        owner history, unset-owner-change
+                        set-group, owner history, unset-owner-change; account groups
   categories.py         category paths; category add|list|rename
   rules.py              the private rules file: load + validate, apply, categorize
   transfers.py          transfer candidates (unambiguous / ambiguous), link, bulk link,
@@ -38,7 +38,8 @@ personalfinance/        Python package (the engine)
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
-                        | account add|list|set-owner|owner-history|unset-owner-change
+                        | account add|list|set-owner|set-group|owner-history
+                        | unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|set-owner|set-category
                         | transfer candidates|confirm|unlink|list
@@ -108,7 +109,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
-  `pf account add|set-owner|unset-owner-change`, `pf category add|rename`,
+  `pf account add|set-owner|set-group|unset-owner-change`, `pf category add|rename`,
   `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags`,
   `pf transfer confirm|unlink`, `pf import`, `pf batch record-filed`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
@@ -121,13 +122,14 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/001_init.sql`, `migrations/002_owner.sql`, `migrations/003_owner_period.sql`,
 `migrations/004_category_source.sql`, `migrations/005_transfer_link.sql`,
 `migrations/006_account_rebind.sql`, `migrations/007_tag.sql`,
-`migrations/008_balance.sql`, `migrations/009_investment.sql`:
+`migrations/008_balance.sql`, `migrations/009_investment.sql`,
+`migrations/010_account_group.sql`:
 
 | Table | Purpose |
 |---|---|
 | `owner` | whose money an account holds (unique non-blank name); at most one row has `is_default = 1` (partial unique index); 002 creates `Primary` as the default |
 | `institution` | bank, card issuer, broker (unique name) |
-| `account` | one account (unique name); `owner_id` (required; the current owner, kept equal to the latest owner period's); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on` |
+| `account` | one account (unique name); `owner_id` (required; the current owner, kept equal to the latest owner period's); `type` in `checking`, `savings`, `credit_card`, `investment`, `retirement`, `loan`, `cash`, `other`; `currency` (default `USD`); `opened_on` / `closed_on`; `account_group` (the owner's net-worth group, non-blank, or NULL for the default: see "Reports"); `valuation_only` (0/1: an account that is only valued, see "Balance snapshots") |
 | `account_owner_period` | who owns an account from which date: `account_id`, `owner_id`, `effective_from`; `UNIQUE(account_id, effective_from)`; every account has an initial period from `0001-01-01` (see "Owners") |
 | `category` | hierarchical via `parent_id`; `kind` in `income`, `expense`, `transfer` (a child has its parent's kind); sibling names unique; names never contain `:` |
 | `import_batch` | one imported source file: `source_sha256` (unique), `format`, `original_filename`, `imported_at` |
@@ -162,6 +164,13 @@ from transactions, and it never creates or changes one.
 - **Never overwritten.** At most one row per account, date and source, and the first one wins.
   A different balance for a taken key is refused (hand entry) or kept with a warning (import);
   the same value is a no-op. Triggers refuse every update and every replace.
+- **Valuation-only accounts.** `pf account add --valuation-only` makes an account that is only
+  valued, never transacted (a house, a car); it keeps an existing type (for example `other`).
+  It takes only `manual` and `backfill` balances, and every transaction import into it (OFX/QFX,
+  CSV, extraction, CLI and MCP) is refused before the file is read. Triggers (010) refuse a
+  transaction in it, moving one into it, a `statement` balance on it, and setting the flag on an
+  account that already has transactions or statement balances. There is no verb to clear the
+  flag.
 - **Removal.** `pf balance remove --account --date [--source manual|backfill]` removes a
   hand-entered or backfilled row so it can be entered again. A `statement` row can never be
   removed or changed (a trigger enforces it), so a wrong balance from an agent extraction can
@@ -278,7 +287,8 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
 ## Reports
 
 Read-only reports over the ledger (`reports.py`), each with `--json` and a read-only MCP tool
-taking the same parameters (`report_spending`, `report_cashflow`, `report_owner_ledger`). They
+taking the same parameters (`report_spending`, `report_cashflow`, `report_owner_ledger`,
+`report_net_worth`). They
 never write. Every amount is integer minor units, grouped by currency and never summed across
 currencies or converted. Each result carries `notes` stating what it excludes.
 
@@ -315,6 +325,23 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   balance carried at an owner change (one row per boundary and currency, dated on the boundary,
   naming the account, with no transaction ids; a negative balance runs from the new owner to
   the old). Spending and cash flow are flows and have no carried rows.
+- **`pf report net-worth [--as-of DATE] [--every month|quarter] [--from DATE] [--owner NAME]
+  [--household NAME ...]`** (MCP `report_net_worth`, parameters `as_of`, `every`,
+  `from_date`, `owner`, `household`) reads balance snapshots, never transactions. Per account in
+  scope on a date (not closed on or before it; with `--owner`, the owner on that date is that
+  owner): its latest balance on or before the date (same date: statement, then manual, then
+  backfill) with that balance's own date, source and age in days, or "no balance", which
+  contributes nothing. Balances are subtotalled per **account group** and totalled per
+  currency, as Python ints; debts keep their negative ledger sign and are summed signed.
+  `--as-of` defaults to today. The group is the account's `account_group` (`pf account add
+  --group`, `pf account set-group --account A --group G | --clear`, CLI-only), else its type's
+  default: checking, savings, cash `liquid`; investment `investment`; retirement
+  `retirement`; credit_card, loan `debt`; other `other`; a valuation-only account `property`.
+  `--household` names the owners whose accounts make up the total; the others' accounts are
+  listed, marked outside, and summed per owner in `outside_household`, never in the total
+  (per call; nothing is stored). The `series` is each month or quarter end from `--from` (else
+  the first in-scope balance date) up to `--as-of`, then `--as-of` itself; without `--every`,
+  each date from `--from` on which an in-scope account has a balance.
 
 ## Categories and rules
 

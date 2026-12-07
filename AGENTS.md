@@ -23,7 +23,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 |---|---|---|
 | `status` | read | schema version and row counts (`pf status`) |
 | `owner_list` | read | owners (whose money an account holds), with account counts and the default (`pf owner list`) |
-| `account_list` | read | all accounts with their current owner, optionally one owner's (`pf account list`) |
+| `account_list` | read | all accounts with their current owner, optionally one owner's; each has its stored `account_group` (null: the default), `valuation_only` and its effective `group` (`pf account list`) |
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
@@ -35,6 +35,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's or one `tag`'s, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded; `by` is `category` or `tag` (non-additive: a transaction with several tags is in each row, `total_minor` counts it once) (`pf report spending`) |
 | `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's or one `tag`'s, excluding linked transfers; `by` is `month` or `tag` (non-additive; `totals` count each transaction once) (`pf report cashflow`) |
 | `report_owner_ledger` | read | linked transfers between different derived owners (`kind: transfer`) and the balance carried at each owner change (`kind: carried`), with a running balance per owner pair and currency (`pf report owner-ledger`) |
+| `report_net_worth` | read | per account the latest recorded balance on or before `as_of` (default today), with that balance's own date, source and `age_days`; subtotals per account group and a total per currency (never summed across currencies; debts negative and summed signed; same date: statement, then manual, then backfill; closed accounts left out); a `series` at each month or quarter end (`every`, from `from_date`) or at each date with a balance; `owner` filters by the owner on each date, and `household` (owner names) makes up the total while other owners are shown separately (`pf report net-worth`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download; the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
@@ -44,7 +45,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
 
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
-`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`,
+`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
 `pf account unset-owner-change`, `pf txn set-owner`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`, and
 `pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note). If a

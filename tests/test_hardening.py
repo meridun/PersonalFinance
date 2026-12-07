@@ -361,8 +361,10 @@ def test_build_server_registers_exactly_the_declared_tools():
         "by", "tag"}
     assert set(tools["report_spending"].inputSchema["properties"]) == report_params | {
         "by", "tag"}
-    assert {"report_spending", "report_cashflow", "report_owner_ledger"} <= set(
-        mcp_server.READ_ONLY_TOOLS)
+    assert set(tools["report_net_worth"].inputSchema["properties"]) == {
+        "as_of", "every", "from_date", "owner", "household"}
+    assert {"report_spending", "report_cashflow", "report_owner_ledger",
+            "report_net_worth"} <= set(mcp_server.READ_ONLY_TOOLS)
     # Categories: listing, filtering, applying the owner's rules and per-transaction
     # assignment; adding and renaming categories stays CLI-only, and no tool takes a rules path.
     assert tools["category_list"].inputSchema.get("properties", {}) == {}

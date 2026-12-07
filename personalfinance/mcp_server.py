@@ -3,11 +3,12 @@
 Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
 ``category_list``, ``txn_list``, ``import_batch_list``, ``import_batch_lookup``,
 ``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
-``report_owner_ledger``, ``paths`` (no database needed). Write tools: ``import_file``,
-``import_extraction``, ``categorize``, ``txn_set_category`` and
-``import_batch_record_filed``. Migrate, backup, restore, account add / set-owner /
-unset-owner-change, txn set-owner, owner add / rename, category add / rename, transfer confirm /
-unlink and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
+``report_owner_ledger``, ``report_net_worth``, ``paths`` (no database needed). Write tools:
+``import_file``, ``import_extraction``, ``categorize``, ``txn_set_category`` and
+``import_batch_record_filed``. Migrate, backup, restore, account add / set-owner / set-group /
+unset-owner-change (and the valuation-only flag), txn set-owner, owner add / rename, category
+add / rename, transfer confirm / unlink, balance add / remove and ``--rebind-account`` stay
+CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -54,7 +55,7 @@ READ_ONLY_TOOLS = (
     "status", "owner_list", "account_list", "account_owner_history", "category_list",
     "txn_list", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
-    "tag_list",
+    "tag_list", "report_net_worth",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
                "import_batch_record_filed", "txn_set_tags")
@@ -233,6 +234,19 @@ def report_owner_ledger(conn: sqlite3.Connection, owner: str | None = None,
     try:
         return _reports.owner_ledger(conn, owner=owner, month=month, from_date=from_date,
                                      to_date=to_date)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def report_net_worth(conn: sqlite3.Connection, as_of: str | None = None,
+                     every: str | None = None, from_date: str | None = None,
+                     owner: str | None = None,
+                     household: list[str] | None = None) -> dict[str, Any]:
+    """[read] Net worth from balance snapshots, per group and currency, with a series.
+    Mirrors ``pf report net-worth --json``."""
+    try:
+        return _reports.net_worth(conn, as_of=as_of, every=every, from_date=from_date,
+                                  owner=owner, household=household)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -601,6 +615,24 @@ def build_server():
                                  from_date: str | None = None,
                                  to_date: str | None = None) -> dict:
         return _run(lambda conn: report_owner_ledger(conn, owner, month, from_date, to_date))
+
+    @server.tool(name="report_net_worth", annotations=ro, description=(
+        "Net worth from recorded balances (never from transactions): per account, its latest "
+        "balance on or before as_of (YYYY-MM-DD, default today) with that balance's own "
+        "date, source and age in days; subtotals per account group and a total per currency "
+        "(integer minor units, never summed across currencies). Debts keep their ledger sign "
+        "(negative) and are summed signed. On one date a statement balance wins over a "
+        "manual one, which wins over a backfilled one. Accounts closed on or before a date "
+        "are left out. every ('month' or 'quarter') adds a series at each month or quarter "
+        "end up to as_of, starting at from_date (YYYY-MM-DD) or the first balance; without "
+        "it the series is each date that has a balance. owner keeps one owner's accounts "
+        "(the owner on each date); household (owner names) makes up the total, and the "
+        "other owners' accounts are shown separately, outside it."))
+    def report_net_worth_tool(as_of: str | None = None, every: StrictStr | None = None,
+                              from_date: str | None = None, owner: str | None = None,
+                              household: list[StrictStr] | None = None) -> dict:
+        return _run(lambda conn: report_net_worth(conn, as_of, every, from_date, owner,
+                                                  household))
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:

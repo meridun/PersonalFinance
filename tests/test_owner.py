@@ -215,7 +215,8 @@ def test_account_add_with_without_and_unknown_owner(capsys, migrated):
     assert [(r["name"], r["owner"]) for r in rows] == [
         ("Alex savings", "Alex"), ("Checking", "Primary")]
     assert list(rows[0]) == ["account_id", "name", "owner", "type", "currency", "institution",
-                             "opened_on", "closed_on"]
+                             "opened_on", "closed_on", "account_group", "valuation_only",
+                             "group"]
 
 
 def test_account_set_owner(capsys, migrated):
@@ -225,7 +226,7 @@ def test_account_set_owner(capsys, migrated):
                      "--owner", "Alex")
     assert rc == 0 and out == "account #1: Checking now belongs to Alex\n"
     rc, out, _ = run(capsys, "--db", migrated, "account", "list")
-    assert out == "#1  Checking  checking  USD  owner Alex\n"
+    assert out == "#1  Checking  checking  USD  owner Alex  group liquid\n"
     rc, _, err = run(capsys, "--db", migrated, "account", "set-owner", "--account", "Checking",
                      "--owner", "Nobody")
     assert rc == 1 and "no owner named 'Nobody'" in err
@@ -257,8 +258,8 @@ def test_list_filters_by_owner(capsys, two_owners):
     rc, out, _ = run(capsys, "--db", path, "account", "list", "--owner", "Alex", "--json")
     assert rc == 0 and [r["name"] for r in json.loads(out)] == ["Alex savings"]
     rc, out, _ = run(capsys, "--db", path, "account", "list", "--owner", "Primary")
-    assert out.splitlines() == ["#2  Card  cash  USD  owner Primary",
-                                "#1  Checking  cash  USD  owner Primary"]
+    assert out.splitlines() == ["#2  Card  cash  USD  owner Primary  group liquid",
+                                "#1  Checking  cash  USD  owner Primary  group liquid"]
 
     rc, out, _ = run(capsys, "--db", path, "txn", "list", "--owner", "Primary", "--json")
     rows = json.loads(out)
