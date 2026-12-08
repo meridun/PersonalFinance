@@ -1170,6 +1170,12 @@ def _cmd_report_net_worth(args: argparse.Namespace) -> int:
               f"balance change {money.format_minor(r['balance_change_minor'], c)}  "
               f"transactions {money.format_minor(r['txn_total_minor'], c)} ({r['txn_count']})"
               f"  difference {money.format_minor(r['difference_minor'], c)} {c}")
+        for part in r.get("explained_by") or []:
+            phrase = ("counted here, not in the balances" if part["counted"]
+                      else "in the balances, not counted here")
+            listed = ", ".join(f"{t['posted_on']} {money.format_minor(t['amount_minor'], c)} "
+                               f"(txn {t['txn_id']})" for t in part["rows"])
+            print(f"    may be timing near {part['boundary_as_of']}, {phrase}: {listed}")
     if result["series"]:
         print("series:")
     for p in result["series"]:

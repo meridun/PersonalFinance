@@ -58,7 +58,8 @@ per currency in Python ints. The owner filter and the household split use each a
 owner on that date; an account closed on or before a date is out of scope on it
 (:func:`net_worth`). At the report date each balance older than ``stale_days`` is flagged
 ``stale``, and a reconciliation lists the pairs of consecutive balances that the account's
-transactions in between do not explain.
+transactions in between do not explain, noting rows near a pair's dates that may account for
+the difference as a timing effect.
 """
 
 from __future__ import annotations
@@ -66,8 +67,8 @@ from __future__ import annotations
 import calendar
 import re
 import sqlite3
-from bisect import bisect_right
-from datetime import date
+from bisect import bisect_left, bisect_right
+from datetime import date, timedelta
 
 from . import accounts, balances, db, ledger, tags
 
@@ -309,11 +310,108 @@ _NET_WORTH_NOTES = [
     "the reconciliation compares each pair of consecutive balances with every transaction "
     "posted after the first date up to and including the second (linked transfers included), "
     "lists only pairs that have transactions and do not match, and skips investment, "
-    "retirement and valuation-only accounts, whose value moves without transactions",
+    "retirement and valuation-only accounts, whose value moves without transactions; a "
+    "listed pair whose difference equals the rows dated within 3 days of one of its dates "
+    "(all rows on the nearest dates, or one import batch's rows on them), or one such group "
+    "at each of its two dates when exactly one combination fits, carries explained_by naming "
+    "those rows: the difference may be a timing effect at a period boundary rather than a "
+    "missing row; check them",
 ]
 
 # Types whose balance moves with the market, so transactions never explain it.
 _NOT_RECONCILED_TYPES = ("investment", "retirement")
+
+# Reconciliation: rows dated within this many days of a balance date may explain a difference
+# as a timing effect at the period boundary ("a day or two", plus one day of margin).
+_BOUNDARY_DAYS = 3
+
+# A reconciled ledger row: (posted_on, txn_id, amount_minor, import_batch_id).
+_LedgerRow = tuple[str, int, int, int | None]
+# A boundary candidate group: (txn ids, contribution sum, counted, rows, j nearest dates).
+_Group = tuple[frozenset[int], int, bool, list[_LedgerRow], int]
+
+
+def _shift(day: str, days: int) -> str:
+    return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+
+
+def _boundary_groups(rows: list[_LedgerRow], dates: list[str], boundary: str, d1: str,
+                     d2: str) -> list[_Group]:
+    """The candidate groups near one balance date of the pair (d1, d2): on each side of it
+    (before: up to ``_BOUNDARY_DAYS`` days before it, the date included; after: up to that
+    many days after it), for the j nearest posting dates, every row on them (the day group),
+    then each import batch's rows on them when that is a proper subset. A side never crosses
+    the other balance date, so it lies wholly inside the window (d1, d2] or wholly outside it.
+    Ordered by j, then before side, then after side, then day group, then batch id; a group
+    whose rows repeat an earlier group's is dropped. A row inside the window contributes
+    ``-amount_minor`` (counted, not in the balance change), one outside ``+amount_minor``."""
+    if boundary == d1:
+        before = (bisect_left(dates, _shift(d1, -_BOUNDARY_DAYS)), bisect_right(dates, d1))
+        after = (bisect_right(dates, d1),
+                 bisect_right(dates, min(_shift(d1, _BOUNDARY_DAYS), d2)))
+    else:
+        before = (max(bisect_left(dates, _shift(d2, -_BOUNDARY_DAYS)), bisect_right(dates, d1)),
+                  bisect_right(dates, d2))
+        after = (bisect_right(dates, d2), bisect_right(dates, _shift(d2, _BOUNDARY_DAYS)))
+    sides = []
+    for (lo, hi), descending in ((before, True), (after, False)):
+        side = rows[lo:hi]
+        side_dates = sorted({r[0] for r in side}, reverse=descending)
+        counted = bool(side_dates) and d1 < side_dates[0] <= d2
+        sides.append((side, side_dates, counted))
+    groups: list[_Group] = []
+    seen: set[frozenset[int]] = set()
+    for j in range(1, max(len(side_dates) for _, side_dates, _ in sides) + 1):
+        for side, side_dates, counted in sides:
+            if j > len(side_dates):
+                continue
+            on = side_dates[:j]
+            day = [r for r in side if r[0] in on]
+            members = [day]
+            for batch in sorted({r[3] for r in day if r[3] is not None}):
+                subset = [r for r in day if r[3] == batch]
+                if len(subset) < len(day):
+                    members.append(subset)
+            for group in members:
+                ids = frozenset(r[1] for r in group)
+                if ids in seen:
+                    continue
+                seen.add(ids)
+                total = sum(r[2] for r in group)
+                groups.append((ids, -total if counted else total, counted, group, j))
+    return groups
+
+
+def _explanation_part(boundary: str, group: _Group) -> dict:
+    return {"boundary_as_of": boundary, "counted": group[2],
+            "rows": [{"txn_id": r[1], "posted_on": r[0], "amount_minor": r[2]}
+                     for r in sorted(group[3], key=lambda r: (r[0], r[1]))]}
+
+
+def _boundary_explanation(rows: list[_LedgerRow], dates: list[str], d1: str, d2: str,
+                          difference: int) -> list[dict] | None:
+    """Boundary rows that account exactly for a listed pair's ``difference``, or None. First
+    one group near either date (the first match by j, then d1 before d2, then each date's
+    group order); else one group near d1 plus a disjoint one near d2, accepted only when
+    exactly one distinct row set matches (an ambiguous match is treated as coincidence)."""
+    near = [_boundary_groups(rows, dates, d1, d1, d2), _boundary_groups(rows, dates, d2, d1, d2)]
+    top = max((g[4] for groups in near for g in groups), default=0)
+    for j in range(1, top + 1):
+        for boundary, groups in zip((d1, d2), near, strict=True):
+            for g in groups:
+                if g[4] == j and g[1] == difference:
+                    return [_explanation_part(boundary, g)]
+    matches: dict[frozenset[int], tuple[_Group, _Group]] = {}
+    for g1 in near[0]:
+        for g2 in near[1]:
+            if g1[1] + g2[1] == difference and not g1[0] & g2[0]:
+                matches.setdefault(g1[0] | g2[0], (g1, g2))
+                if len(matches) > 1:
+                    return None
+    if len(matches) != 1:
+        return None
+    ((g1, g2),) = matches.values()
+    return [_explanation_part(d1, g1), _explanation_part(d2, g2)]
 
 
 def _reconcile(conn: sqlite3.Connection, rows: list[dict],
@@ -323,25 +421,33 @@ def _reconcile(conn: sqlite3.Connection, rows: list[dict],
     """Pairs of consecutive chosen snapshots (d1 < d2 <= ``as_of``; d1 >= ``from_date`` when
     given) of the accounts in ``rows`` whose transactions with d1 < posted_on <= d2 do not sum
     to the balance change. Investment, retirement and valuation-only accounts are skipped, and
-    so is a pair with no transactions. Sums are Python ints in the account's currency."""
+    so is a pair with no transactions. Sums are Python ints in the account's currency. A
+    listed pair whose difference boundary rows account for carries ``explained_by``
+    (:func:`_boundary_explanation`)."""
     wanted = {r["account_id"]: r for r in rows
               if r["type"] not in _NOT_RECONCILED_TYPES and not r["valuation_only"]}
     if not wanted:
         return []
     ledger_dates: dict[int, list[str]] = {}
+    ledger_rows: dict[int, list[_LedgerRow]] = {}
     prefix: dict[int, list[int]] = {}
-    for r in conn.execute("SELECT t.account_id, t.posted_on, t.amount_minor FROM txn t "
+    for r in conn.execute("SELECT t.txn_id, t.account_id, t.posted_on, t.amount_minor, "
+                          "t.import_batch_id FROM txn t "
                           "JOIN account a ON a.account_id = t.account_id "
-                          "AND t.currency = a.currency ORDER BY t.account_id, t.posted_on"):
+                          "AND t.currency = a.currency "
+                          "ORDER BY t.account_id, t.posted_on, t.txn_id"):
         if r["account_id"] not in wanted:
             continue
         ledger_dates.setdefault(r["account_id"], []).append(r["posted_on"])
+        ledger_rows.setdefault(r["account_id"], []).append(
+            (r["posted_on"], r["txn_id"], r["amount_minor"], r["import_batch_id"]))
         sums = prefix.setdefault(r["account_id"], [0])
         sums.append(sums[-1] + r["amount_minor"])
     found = []
     for aid, row in wanted.items():
         chosen = [d for d in snapshot_dates.get(aid, []) if d <= as_of]
         dates, sums = ledger_dates.get(aid, []), prefix.get(aid, [0])
+        account_rows = ledger_rows.get(aid, [])
         for d1, d2 in zip(chosen, chosen[1:], strict=False):
             if from_date is not None and d1 < from_date:
                 continue
@@ -351,13 +457,18 @@ def _reconcile(conn: sqlite3.Connection, rows: list[dict],
             _, b2, s2 = best[aid][d2]
             if count == 0 or total == b2 - b1:
                 continue
-            found.append({
+            entry = {
                 "account_id": aid, "account": row["account"], "currency": row["currency"],
                 "from_as_of": d1, "from_minor": b1, "from_source": s1,
                 "to_as_of": d2, "to_minor": b2, "to_source": s2,
                 "balance_change_minor": b2 - b1, "txn_count": count,
                 "txn_total_minor": total, "difference_minor": b2 - b1 - total,
-            })
+            }
+            explained = _boundary_explanation(account_rows, dates, d1, d2,
+                                              entry["difference_minor"])
+            if explained is not None:
+                entry["explained_by"] = explained
+            found.append(entry)
     found.sort(key=lambda r: (r["currency"], r["account"], r["from_as_of"]))
     return found
 
@@ -409,7 +520,9 @@ def net_worth(conn: sqlite3.Connection, *, as_of: str | None = None, every: str 
     one balance), "series": [{"as_of", "currencies"}], "notes", "stale_days",
     "reconciliation": [{"account_id", "account", "currency", "from_as_of", "from_minor",
     "from_source", "to_as_of", "to_minor", "to_source", "balance_change_minor", "txn_count",
-    "txn_total_minor", "difference_minor"}] (by currency, account name and
+    "txn_total_minor", "difference_minor", "explained_by" (only when boundary rows account
+    for the difference: ``[{"boundary_as_of", "counted", "rows": [{"txn_id", "posted_on",
+    "amount_minor"}]}]``, one or two parts)}] (by currency, account name and
     ``from_as_of``)}``. With ``every`` (``month`` | ``quarter``) the series is each month or
     quarter end from ``from_date`` (else the first in-scope snapshot date)
     up to, but not including, ``as_of``, then ``as_of``; without it, each date from
