@@ -513,3 +513,233 @@ def test_reconciliation_writes_nothing(ledger_books):
     before = ledger_books.total_changes
     reports.net_worth(ledger_books, as_of="2026-03-01")
     assert ledger_books.total_changes == before
+
+
+# --- reconciliation: boundary explanations --------------------------------------------------
+
+RECON_KEYS = {"account_id", "account", "currency", "from_as_of", "from_minor", "from_source",
+              "to_as_of", "to_minor", "to_source", "balance_change_minor", "txn_count",
+              "txn_total_minor", "difference_minor"}
+
+
+def batch(conn, account_id, tag):
+    return conn.execute("INSERT INTO import_batch (source_sha256, format, imported_at, "
+                        "account_id) VALUES (?, 'extraction', ?, ?)",
+                        (f"b{account_id}{tag}".ljust(64, "0"), NOW, account_id)).lastrowid
+
+
+def batch_txn(conn, account_id, posted_on, minor, batch_id):
+    return conn.execute(
+        "INSERT INTO txn (account_id, posted_on, amount_minor, currency, payee, dedup_key, "
+        "import_batch_id, created_at) VALUES (?, ?, ?, 'USD', 'Synthetic payee', ?, ?, ?)",
+        (account_id, posted_on, minor, f"b{batch_id}{account_id}{posted_on}{minor}", batch_id,
+         NOW)).lastrowid
+
+
+def statement(conn, account_id, as_of, minor, batch_id):
+    conn.execute("INSERT INTO balance_snapshot (account_id, as_of, balance_minor, source, "
+                 "import_batch_id, created_at) VALUES (?, ?, ?, 'statement', ?, ?)",
+                 (account_id, as_of, minor, batch_id, NOW))
+
+
+def part(boundary, counted, *rows):
+    return {"boundary_as_of": boundary, "counted": counted,
+            "rows": [{"txn_id": t, "posted_on": p, "amount_minor": m} for t, p, m in rows]}
+
+
+def four_statements(conn):
+    """Card (1): four statements, each later one with a purchase dated two days before the
+    previous closing date, on a day that also carries a row of the previous statement. Each
+    batch sums exactly to its statement's balance change."""
+    accounts.add_account(conn, name="Card", type="checking")
+    b = [batch(conn, 1, f"s{n}") for n in range(1, 5)]
+    batch_txn(conn, 1, "2026-01-29", -1000, b[0])
+    stray2 = batch_txn(conn, 1, "2026-01-29", -37, b[1])   # S2's, dated before S1 closed
+    batch_txn(conn, 1, "2026-02-15", -2000, b[1])
+    batch_txn(conn, 1, "2026-02-26", -500, b[1])
+    stray3 = batch_txn(conn, 1, "2026-02-26", -41, b[2])   # S3's, dated before S2 closed
+    batch_txn(conn, 1, "2026-03-15", -3000, b[2])
+    batch_txn(conn, 1, "2026-03-29", -700, b[2])
+    stray4 = batch_txn(conn, 1, "2026-03-29", -43, b[3])   # S4's, dated before S3 closed
+    batch_txn(conn, 1, "2026-04-15", -4000, b[3])
+    statement(conn, 1, "2026-01-31", 10000, b[0])
+    statement(conn, 1, "2026-02-28", 10000 - 37 - 2000 - 500, b[1])
+    statement(conn, 1, "2026-03-31", 7463 - 41 - 3000 - 700, b[2])
+    statement(conn, 1, "2026-04-30", 3722 - 43 - 4000, b[3])
+    conn.commit()
+    return {"s2": (stray2, "2026-01-29", -37), "s3": (stray3, "2026-02-26", -41),
+            "s4": (stray4, "2026-03-29", -43)}
+
+
+def test_boundary_rows_at_both_ends_of_a_pair_are_explained(conn):
+    stray = four_statements(conn)
+    rows = recon(reports.net_worth(conn, as_of="2026-04-30"))
+    assert sorted(rows) == [("Card", "2026-01-31", "2026-02-28"),
+                            ("Card", "2026-02-28", "2026-03-31"),
+                            ("Card", "2026-03-31", "2026-04-30")]
+    first = rows[("Card", "2026-01-31", "2026-02-28")]
+    assert first["difference_minor"] == 4
+    assert first.get("explained_by") == [part("2026-01-31", False, stray["s2"]),
+                                         part("2026-02-28", True, stray["s3"])]
+    assert rows[("Card", "2026-02-28", "2026-03-31")].get("explained_by") == [
+        part("2026-02-28", False, stray["s3"]), part("2026-03-31", True, stray["s4"])]
+    assert rows[("Card", "2026-03-31", "2026-04-30")].get("explained_by") == [
+        part("2026-03-31", False, stray["s4"])]
+
+
+def test_a_stray_row_at_one_boundary_explains_the_pair(ledger_books):
+    accounts.add_account(ledger_books, name="Stray", type="checking")       # 9
+    b1, b2 = batch(ledger_books, 9, "s1"), batch(ledger_books, 9, "s2")
+    batch_txn(ledger_books, 9, "2026-01-20", -100, b1)
+    stray = batch_txn(ledger_books, 9, "2026-01-30", -59, b2)   # 1 day before S1 closed
+    batch_txn(ledger_books, 9, "2026-02-10", -1000, b2)
+    statement(ledger_books, 9, "2026-01-31", 5000, b1)
+    statement(ledger_books, 9, "2026-02-28", 5000 - 59 - 1000, b2)
+    ledger_books.commit()
+    rows = recon(reports.net_worth(ledger_books, as_of="2026-03-01"))
+    assert rows[("Stray", "2026-01-31", "2026-02-28")].get("explained_by") == [
+        part("2026-01-31", False, (stray, "2026-01-30", -59))]
+    assert "Checking" not in {account for account, _, _ in rows}
+
+
+def test_a_balance_that_lags_its_newest_posting_day_is_explained(conn):
+    accounts.add_account(conn, name="Download", type="checking")
+    snap(conn, 1, "2026-02-01", 1000)
+    txn_row(conn, 1, "2026-02-10", -200)
+    late = [txn_row(conn, 1, "2026-02-20", -30), txn_row(conn, 1, "2026-02-20", -45)]
+    snap(conn, 1, "2026-02-21", 800)    # stamped a day later, without 2026-02-20's rows
+    conn.commit()
+    entry = recon(reports.net_worth(conn, as_of="2026-02-21"))[
+        ("Download", "2026-02-01", "2026-02-21")]
+    assert entry["difference_minor"] == 75
+    assert entry.get("explained_by") == [part("2026-02-21", True,
+                                              (late[0], "2026-02-20", -30),
+                                              (late[1], "2026-02-20", -45))]
+
+
+def test_a_genuinely_missing_row_has_no_explanation(ledger_books):
+    accounts.add_account(ledger_books, name="Missing", type="checking")     # 9
+    snap(ledger_books, 9, "2026-01-31", 1000)
+    snap(ledger_books, 9, "2026-02-28", -530)    # a -1000 row is missing
+    for posted_on, minor in (("2026-01-30", -11), ("2026-02-01", -13), ("2026-02-15", -500),
+                             ("2026-02-27", -17), ("2026-03-01", -19)):
+        txn_row(ledger_books, 9, posted_on, minor)
+    ledger_books.commit()
+    rows = recon(reports.net_worth(ledger_books, as_of="2026-03-01"))
+    missing = rows[("Missing", "2026-01-31", "2026-02-28")]
+    assert missing["difference_minor"] == -1000 and "explained_by" not in missing
+    assert "explained_by" not in rows[("Savings", "2026-01-31", "2026-02-28")]
+
+
+def test_an_ambiguous_two_boundary_match_has_no_explanation(conn):
+    ids = {}
+    for aid, name, with_late in ((1, "Ambiguous", True), (2, "Unique", False)):
+        accounts.add_account(conn, name=name, type="checking")
+        snap(conn, aid, "2026-01-31", 1000)
+        snap(conn, aid, "2026-02-28", 887)
+        for posted_on, minor in (("2026-01-30", -5), ("2026-02-02", -8), ("2026-02-15", -100),
+                                 ("2026-02-27", -10)) + ((("2026-03-01", -3),) if with_late
+                                                         else ()):
+            ids[(aid, posted_on)] = txn_row(conn, aid, posted_on, minor)
+    conn.commit()
+    rows = recon(reports.net_worth(conn, as_of="2026-03-01"))
+    # -5 (before d1) + -10 (before d2) and -8 (after d1) + -3 (after d2) both make D = 5.
+    ambiguous = rows[("Ambiguous", "2026-01-31", "2026-02-28")]
+    assert ambiguous["difference_minor"] == 5 and "explained_by" not in ambiguous
+    assert rows[("Unique", "2026-01-31", "2026-02-28")].get("explained_by") == [
+        part("2026-01-31", False, (ids[(2, "2026-01-30")], "2026-01-30", -5)),
+        part("2026-02-28", True, (ids[(2, "2026-02-27")], "2026-02-27", -10))]
+
+
+def test_rows_more_than_three_days_from_a_boundary_never_explain(conn):
+    for aid, name, posted_on in ((1, "Four days", "2026-02-24"), (2, "Three days", "2026-02-25")):
+        accounts.add_account(conn, name=name, type="checking")
+        snap(conn, aid, "2026-01-31", 1000)
+        snap(conn, aid, "2026-02-28", 900)
+        txn_row(conn, aid, "2026-02-10", -100)
+        txn_row(conn, aid, posted_on, -40)
+    conn.commit()
+    rows = recon(reports.net_worth(conn, as_of="2026-03-01"))
+    assert reports._BOUNDARY_DAYS == 3
+    assert "explained_by" not in rows[("Four days", "2026-01-31", "2026-02-28")]
+    three = rows[("Three days", "2026-01-31", "2026-02-28")].get("explained_by") or []
+    assert [(p["boundary_as_of"], p["counted"], [r["posted_on"] for r in p["rows"]])
+            for p in three] == [("2026-02-28", True, ["2026-02-25"])]
+
+
+def test_overlapping_boundary_windows_never_count_a_row_twice(conn):
+    accounts.add_account(conn, name="Short", type="checking")
+    snap(conn, 1, "2026-02-01", 1000)
+    snap(conn, 1, "2026-02-05", 1025)
+    txn_row(conn, 1, "2026-02-03", -25)    # near both dates; D = 50 = twice its contribution
+    conn.commit()
+    entry = recon(reports.net_worth(conn, as_of="2026-02-05"))[
+        ("Short", "2026-02-01", "2026-02-05")]
+    assert entry["difference_minor"] == 50 and "explained_by" not in entry
+
+
+def test_a_side_never_crosses_the_other_balance_date(conn):
+    accounts.add_account(conn, name="Daily", type="checking")
+    snap(conn, 1, "2026-02-01", 100)
+    snap(conn, 1, "2026-02-02", 84)
+    txn_row(conn, 1, "2026-02-02", -7)
+    late = txn_row(conn, 1, "2026-02-03", -9)    # after d2: in the balance, not counted
+    conn.commit()
+    entry = recon(reports.net_worth(conn, as_of="2026-02-03"))[
+        ("Daily", "2026-02-01", "2026-02-02")]
+    assert entry["difference_minor"] == -9
+    assert entry.get("explained_by") == [part("2026-02-02", False, (late, "2026-02-03", -9))]
+
+
+def test_unexplained_pairs_keep_their_exact_keys(ledger_books):
+    rows = recon(reports.net_worth(ledger_books, as_of="2026-03-01"))
+    assert set(rows[("Savings", "2026-01-31", "2026-02-28")]) == RECON_KEYS
+    alex = rows[("Alex cash", "2026-01-31", "2026-02-28")]
+    assert set(alex) == RECON_KEYS | {"explained_by"}
+    txn_id = ledger_books.execute("SELECT txn_id FROM txn WHERE account_id = 7").fetchone()[0]
+    assert alex["explained_by"] == [part("2026-01-31", True, (txn_id, "2026-02-01", 50))]
+
+
+def test_explanation_is_deterministic(conn):
+    accounts.add_account(conn, name="Both", type="checking")
+    snap(conn, 1, "2026-01-31", 1000)
+    snap(conn, 1, "2026-02-28", 880)
+    first = txn_row(conn, 1, "2026-02-01", -20)
+    txn_row(conn, 1, "2026-02-10", -100)
+    txn_row(conn, 1, "2026-02-27", -20)
+    conn.commit()
+    result = reports.net_worth(conn, as_of="2026-03-01")
+    entry = recon(result)[("Both", "2026-01-31", "2026-02-28")]
+    assert entry.get("explained_by") == [part("2026-01-31", True, (first, "2026-02-01", -20))]
+    assert reports.net_worth(conn, as_of="2026-03-01") == result
+
+
+def test_cli_text_shows_the_boundary_explanation(conn, capsys, db_path):
+    stray = four_statements(conn)
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-04-30")
+    lines = out.splitlines()
+    assert rc == 0
+    pair = ("  Card  2026-01-31 -> 2026-02-28  balance change -25.37  transactions -25.41 (3)  "
+            "difference 0.04 USD")
+    i = lines.index(pair)
+    assert lines[i + 1:i + 3] == [
+        f"    may be timing near 2026-01-31, in the balances, not counted here: "
+        f"2026-01-29 -0.37 (txn {stray['s2'][0]})",
+        f"    may be timing near 2026-02-28, counted here, not in the balances: "
+        f"2026-02-26 -0.41 (txn {stray['s3'][0]})"]
+    rc, out, _ = run(capsys, "--db", db_path, "report", "net-worth", "--as-of", "2026-04-30",
+                     "--json")
+    assert json.loads(out) == reports.net_worth(conn, as_of="2026-04-30")
+    assert "explained_by" in json.loads(out)["reconciliation"][0]
+
+
+def test_mcp_tool_reports_the_boundary_explanation(conn, db_path, monkeypatch):
+    four_statements(conn)
+    monkeypatch.setenv("PF_DB", str(db_path))
+    ro = mcp_server._connect()
+    try:
+        got = mcp_server.report_net_worth(ro, "2026-04-30")
+        assert got == reports.net_worth(conn, as_of="2026-04-30")
+        assert all("explained_by" in r for r in got["reconciliation"])
+    finally:
+        ro.close()

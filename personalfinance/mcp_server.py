@@ -743,7 +743,12 @@ def build_server():
         "to as_of whose transactions in between (after the first date, up to and including "
         "the second, linked transfers included) do not sum to the balance change; pairs with "
         "no transactions, and investment, retirement and valuation-only accounts, are "
-        "skipped."))
+        "skipped. A listed pair whose difference equals the rows dated within 3 days of one "
+        "of its dates (all rows on the nearest dates, or one import batch's), or one such "
+        "group at each date when exactly one combination fits, carries explained_by, a list "
+        "of parts (boundary_as_of, counted, rows with txn_id, posted_on, amount_minor): the "
+        "difference may be a period-boundary timing effect; it is not proof that no row is "
+        "missing."))
     def report_net_worth_tool(as_of: str | None = None, every: StrictStr | None = None,
                               from_date: str | None = None, owner: str | None = None,
                               household: list[StrictStr] | None = None,

@@ -422,7 +422,23 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   (a balance is end of day; linked transfers, refunds and every category included). A pair is
   listed in `reconciliation` only when it has transactions and they do not sum to the balance
   change (missing or duplicated rows), with both balances, the change, the transaction count
-  and total, and the difference; sums are Python ints per currency.
+  and total, and the difference; sums are Python ints per currency. **Boundary
+  explanation:** a listed pair may also carry `explained_by` when rows dated near one or both
+  of its dates account exactly for the difference, as when a statement prints transaction
+  dates (a purchase dated before the previous closing date) or a downloaded balance is stamped
+  after rows it leaves out. Candidate groups are taken per date within 3 days on each side
+  (a side never crosses the other balance date): for the j nearest posting dates, every row
+  on them, then each import batch's rows on them; a row inside the pair's window contributes
+  minus its amount, one outside plus its amount. First a single group whose contribution
+  equals the difference (the first by j, then d1 before d2, before side before after side, day
+  group before batch groups); only when none fits, one group at d1 plus a disjoint one at d2,
+  accepted only when exactly one distinct row set matches (two or more is treated as
+  coincidence). `explained_by` is a list of one or two parts `{boundary_as_of, counted, rows:
+  [{txn_id, posted_on, amount_minor}]}` (`counted` true when the rows are inside the window);
+  the pair stays listed, and a pair without the key has no boundary explanation. It means the
+  difference *may* be a timing effect, not that no row is missing: a genuinely missing row
+  whose amount happens to equal a unique boundary combination is shown with a note, so check
+  the named rows.
 
 ## Categories and rules
 
