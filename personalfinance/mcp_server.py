@@ -5,12 +5,12 @@ Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_histor
 ``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
 ``report_owner_ledger``, ``report_net_worth``, ``balance_lookup``, ``paths`` (no database
 needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
-``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags`` and
-``balance_record_filed``. Migrate, backup, restore, account add / set-owner / set-group /
-rename / set-dates / unset-owner-change (and the valuation-only flag), txn set-owner, owner
-add / rename, category add / rename, transfer confirm / unlink / dismiss / undismiss, balance
-add / remove / backfill / detach and ``--rebind-account`` stay CLI-only, and nothing here
-edits the rules file.
+``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags``,
+``balance_record_filed`` and ``txn_set_note``. Migrate, backup, restore, account add /
+set-owner / set-group / rename / set-dates / unset-owner-change (and the valuation-only
+flag), txn set-owner, owner add / rename, category add / rename, transfer confirm / unlink /
+dismiss / undismiss, balance add / remove / backfill / detach and ``--rebind-account`` stay
+CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -61,7 +61,8 @@ READ_ONLY_TOOLS = (
     "tag_list", "report_net_worth", "balance_lookup",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
-               "import_batch_record_filed", "txn_set_tags", "balance_record_filed")
+               "import_batch_record_filed", "txn_set_tags", "balance_record_filed",
+               "txn_set_note")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -157,6 +158,7 @@ def txn_list(
     category: str | None = None,
     include_children: bool = False,
     tag: str | None = None,
+    has_note: bool = False,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
@@ -164,7 +166,7 @@ def txn_list(
             conn, account=account, owner=owner, since=since, until=until, limit=limit,
             offset=offset, uncategorized=_flag(uncategorized, "uncategorized"),
             category=category, include_children=_flag(include_children, "include_children"),
-            tag=tag,
+            tag=tag, has_note=_flag(has_note, "has_note"),
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -180,6 +182,7 @@ def txn_count(
     category: str | None = None,
     include_children: bool = False,
     tag: str | None = None,
+    has_note: bool = False,
 ) -> dict[str, int]:
     """[read] Number of matching transactions. Mirrors ``pf txn count --json``."""
     try:
@@ -187,6 +190,7 @@ def txn_count(
             conn, account=account, owner=owner, since=since, until=until,
             uncategorized=_flag(uncategorized, "uncategorized"), category=category,
             include_children=_flag(include_children, "include_children"), tag=tag,
+            has_note=_flag(has_note, "has_note"),
         )}
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -491,6 +495,20 @@ def txn_set_category(txn_ids: list[int], category: str | None = None) -> list[di
         conn.close()
 
 
+def txn_set_note(txn_id: int, note: str | None = None) -> dict[str, Any]:
+    """[write] Set, replace or clear (None) one transaction's owner-written note; nothing else
+    about it changes. Mirrors ``pf txn set-note --json``."""
+    if note is not None and not isinstance(note, str):
+        raise ToolError("note must be a string or null")
+    conn = _connect(readonly=False)
+    try:
+        return _ledger.set_txn_note(conn, txn_id=txn_id, note=note)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def txn_set_tags(txn_ids: list[int], add: list[str] | None = None,
                  remove: list[str] | None = None) -> list[dict[str, Any]]:
     """[write] Add (manual) and/or remove existing tags on up to 500 transactions, all or
@@ -599,16 +617,19 @@ def build_server():
         category: str | None = None,
         include_children: StrictBool = False,
         tag: str | None = None,
+        has_note: StrictBool = False,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
         Each row names its account and its owner (the account's owner on the posting date,
         unless owner_overridden is true), its category path with category_source
-        (manual, rule or null) and category_rule, and its tags (name, source, rule).
-        Filter by account, owner, dates, uncategorized, a category path (include_children
-        for its subcategories) or a tag name. Returns at most limit rows (default 100, max
-        1000; page with offset): use txn_count for the exact total."""
+        (manual, rule or null) and category_rule, its tags (name, source, rule) and its
+        owner-written note (or null). Filter by account, owner, dates, uncategorized, a
+        category path (include_children for its subcategories), a tag name or has_note.
+        Returns at most limit rows (default 100, max 1000; page with offset): use txn_count
+        for the exact total."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
-                                          uncategorized, category, include_children, tag))
+                                          uncategorized, category, include_children, tag,
+                                          has_note))
 
     @server.tool(name="txn_count", annotations=ro)
     def txn_count_tool(
@@ -620,11 +641,12 @@ def build_server():
         category: str | None = None,
         include_children: StrictBool = False,
         tag: str | None = None,
+        has_note: StrictBool = False,
     ) -> dict:
         """The exact number of ledger transactions matching any combination of the txn_list
         filters, independent of paging (limit and offset): {"total": N}."""
         return _run(lambda conn: txn_count(conn, account, since, until, owner, uncategorized,
-                                           category, include_children, tag))
+                                           category, include_children, tag, has_note))
 
     @server.tool(name="tag_list", annotations=ro)
     def tag_list_tool() -> list[dict]:
@@ -842,6 +864,17 @@ def build_server():
         stored one is refused (only the owner can detach, with the CLI). Records a reference
         only: it never reads, moves or deletes a file."""
         return balance_record_filed(account, as_of, sha256, source, note)
+
+    @server.tool(name="txn_set_note", annotations={"readOnlyHint": False,
+                                                   "destructiveHint": True,
+                                                   "idempotentHint": False})
+    def txn_set_note_tool(txn_id: StrictInt, note: StrictStr | None = None) -> dict:
+        """Set or replace the owner-written note of one transaction, or clear it with
+        note=null. A note is at most 200 characters, with no control or format characters
+        and no run of 9 or more digits (an account or card number is never stored). It
+        never changes the category, tags, owner or amount. Only for text the owner
+        approved."""
+        return txn_set_note(txn_id, note)
 
     return server
 

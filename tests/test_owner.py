@@ -347,6 +347,7 @@ def test_mcp_has_no_owner_write_tool():
     assert "owner_list" in mcp_server.READ_ONLY_TOOLS
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed")
+                                      "txn_set_tags", "balance_record_filed",
+                                      "txn_set_note")
     for verb in ("owner_add", "owner_rename", "account_add", "account_set_owner", "set_owner"):
         assert verb not in mcp_server.TOOL_NAMES and not hasattr(mcp_server, verb)

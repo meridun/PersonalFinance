@@ -134,7 +134,8 @@ def test_migration_gives_every_account_one_initial_period(v002, tmp_path):
                                 "006_account_rebind.sql", "007_tag.sql",
                                 "008_balance.sql", "009_investment.sql",
                                 "010_account_group.sql", "011_balance_document.sql",
-                                "012_import_batch_account.sql", "013_transfer_dismissal.sql"]
+                                "012_import_batch_account.sql", "013_transfer_dismissal.sql",
+                                "014_txn_note.sql"]
     assert _owners_by_txn(conn) == {1: "Primary", 2: "Alex"}
     assert [h["owner"] for h in accounts.owner_history(conn, account="Alex savings")] == ["Alex"]
 
@@ -664,7 +665,7 @@ def test_mcp_has_no_owner_period_or_override_write_tool():
     assert "account_owner_history" in mcp_server.READ_ONLY_TOOLS
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed")
+                                      "txn_set_tags", "balance_record_filed", "txn_set_note")
     for verb in ("account_set_owner", "set_account_owner", "unset_owner_change",
                  "account_unset_owner_change", "txn_set_owner", "set_txn_owner"):
         assert verb not in mcp_server.TOOL_NAMES and not hasattr(mcp_server, verb)

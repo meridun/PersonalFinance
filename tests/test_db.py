@@ -11,7 +11,8 @@ ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "006_account_rebind.sql", "007_tag.sql",
                   "008_balance.sql", "009_investment.sql", "010_account_group.sql",
                   "011_balance_document.sql",
-                  "012_import_batch_account.sql", "013_transfer_dismissal.sql"]
+                  "012_import_batch_account.sql", "013_transfer_dismissal.sql",
+                  "014_txn_note.sql"]
 
 
 def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
@@ -78,8 +79,8 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
-    assert result["schema_version"] == "013_transfer_dismissal.sql"
-    assert result["migrations_applied"] == 13
+    assert result["schema_version"] == "014_txn_note.sql"
+    assert result["migrations_applied"] == 14
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
 

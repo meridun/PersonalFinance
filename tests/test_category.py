@@ -149,13 +149,14 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
                                     "006_account_rebind.sql", "007_tag.sql",
                                     "008_balance.sql", "009_investment.sql",
                                     "010_account_group.sql", "011_balance_document.sql",
-                                    "012_import_batch_account.sql", "013_transfer_dismissal.sql"]
+                                    "012_import_batch_account.sql", "013_transfer_dismissal.sql",
+                                    "014_txn_note.sql"]
 
         for t in tables:
             after = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]
-            if t == "txn":  # gains two trailing columns: hand-set categories become manual
-                assert [r[-2:] for r in after] == [("manual", None), (None, None)]
-                after = [r[:-2] for r in after]
+            if t == "txn":  # gains three trailing columns: hand-set categories become manual
+                assert [r[-3:] for r in after] == [("manual", None, None), (None, None, None)]
+                after = [r[:-3] for r in after]
             if t == "account":  # 010 adds account_group and valuation_only
                 assert [r[-2:] for r in after] == [(None, 0)]
                 after = [r[:-2] for r in after]
@@ -163,7 +164,8 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
         objects_after = _objects(conn)
         added = (", category_source TEXT\n  CHECK (category_source IS NULL OR category_source "
                  "IN ('manual', 'rule')), category_rule TEXT\n  CHECK (category_rule IS NULL "
-                 "OR length(trim(category_rule)) > 0)")
+                 "OR length(trim(category_rule)) > 0), note TEXT\n  CHECK (note IS NULL OR "
+                 "length(note) BETWEEN 1 AND 200)")
         added_account = (", account_group TEXT\n  CHECK (account_group IS NULL OR "
                          "length(trim(account_group)) > 0), valuation_only INTEGER NOT NULL "
                          "DEFAULT 0\n  CHECK (valuation_only IN (0, 1))")

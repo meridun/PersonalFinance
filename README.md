@@ -58,14 +58,14 @@ resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|set-owner|set-category|set-tags`, `pf batch list`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|set-owner|set-category|set-tags|set-note`, `pf batch list`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `tag_list`,
 `txn_list`, `txn_count`,
 `import_batch_list`, `paths`, `transfer_candidates`, `transfer_list`, `report_spending`,
 `report_cashflow`, `report_owner_ledger`, `report_net_worth` and write tools
-`import_file` (inbox-confined), `categorize`, `txn_set_category` and `txn_set_tags`; the
+`import_file` (inbox-confined), `categorize`, `txn_set_category`, `txn_set_tags` and `txn_set_note`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting, an undo verb, and all
 sibling-app integration code.
