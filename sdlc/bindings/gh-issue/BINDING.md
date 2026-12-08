@@ -231,7 +231,11 @@ issue once (`gh issue view <N> --json state,labels`). Whatever the tree's branch
 leaves the tree when the issue is open with `sdlc:wip` (`in use (issue open with sdlc:wip — live
 claim)`): a live claim always wins, and a stale lock was already reaped by `gate --reap` earlier
 in the same `cycle-prep`. It also leaves the tree when the read fails or is malformed (`issue
-state unreadable — not provably done`). A closed issue is done whatever its labels say.
+state unreadable — not provably done`). A closed issue is done whatever its labels say. The
+merged-PR signal reads `gh pr list --head <branch> --state merged --json number,headRefOid` and
+counts only a PR whose `headRefOid` equals `git rev-parse refs/heads/<branch>` (#112): `--head`
+matches by name only, so an older same-name PR never marks a recut branch landed. A failed read
+or malformed output is not landed.
 
 ## 9. Operation table
 

@@ -6,7 +6,9 @@ the project name is genericized to `acme`. A filled profile, like this repositor
 [`.sdlc/PROFILE.md`](../.sdlc/PROFILE.md); bindings per
 [Development_SdlcComposability.md](Development_SdlcComposability.md).
 
-Spec version: `model-repo v0.1.0`
+Spec version: `model-repo v0.1.0`. Illustrative tagged pin: a real profile names a tag that
+exists upstream, or the bare-sha form until one does
+([§ 10](Development_SdlcAdoption.md#10-staying-current)).
 
 ## Keys
 

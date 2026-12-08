@@ -2,7 +2,20 @@
 
 How to wire this template into a real repo. ~30 minutes for a first pass. The tree is layered —
 **core** (shared prompts, never edited on adoption), **binding** (one per tracker substrate,
-picked not edited), **profile** (the one file you fill) — see [`sdlc/README.md`](../sdlc/README.md).
+picked not edited, bar the gh-issue CLI constants of § 4), **profile** (the one file you fill) —
+see [`sdlc/README.md`](../sdlc/README.md).
+
+## 0. Prerequisites
+
+- **Node ≥ 22** — the version CI runs (`npm test`'s quoted glob needs Node ≥ 21).
+- **git ≥ 2.31** as a hard floor (`git rev-parse --path-format=absolute`, used by `sdlc worktree`
+  and `sdlc worktree-sweep`); **2.36 or later** recommended (`git show --remerge-diff`; on an
+  older git, ship's evidence check judges a merge on its first-parent diff).
+- **`gh` ≥ 2.86** — native issue-dependency fields in GraphQL (§ 4).
+- **Claude Code ≥ 2.1.219** — the floor for enforced tool exclusion in the worker agent (§ 1).
+- **Auth, before the § 2 label script:** `gh auth login` with `repo` scope, then `gh auth status`
+  showing that scope. The token's account must be an owner, member or collaborator of the repo, or
+  the CLI ignores its own claim and emit comments (gh-issue `BINDING.md` § 10).
 
 ## 1. Copy the tree
 
@@ -12,12 +25,19 @@ picked not edited), **profile** (the one file you fill) — see [`sdlc/README.md
   CLI resolves your repo root as three directories above itself, and every pointer in this guide
   assumes `sdlc/` at the root. You may delete the `bindings/<name>/` directories you don't bind. Doc
   pointers inside `sdlc/` resolve through the `SDLC_DOCS` key and the docs skill through
-  `DOCS_SKILL`, so no prompt or binding doc in the tree needs an edit beyond `PROFILE.md` (the
-  gh-issue CLI's constants are still adapted per § 4).
-- `.github/agents/sdlc-worker.agent.md` → your harness's agent dir, with the matching frontmatter
-  from that file:
-  - Claude Code: `.claude/agents/<WORKER_AGENT>.md`
-  - GitHub Copilot: `.github/agents/<WORKER_AGENT>.agent.md`
+  `DOCS_SKILL`, so no prompt or binding doc in the tree needs an edit beyond `PROFILE.md`. The one
+  exception is the gh-issue CLI's constants, adapted per § 4 and recorded as a declared deviation:
+  a re-sync of `sdlc/bindings/` reverts them (§ 10).
+- The worker agent definition → your harness's agent dir. Copy the form for your harness:
+  - Claude Code: copy `.claude/agents/sdlc-worker.md` (the generated mirror of the `.github/`
+    source, which carries the Claude Code frontmatter, `name:` included) to
+    `.claude/agents/<WORKER_AGENT>.md`, and change its `name:` to `<WORKER_AGENT>`.
+  - GitHub Copilot: copy `.github/agents/sdlc-worker.agent.md` to
+    `.github/agents/<WORKER_AGENT>.agent.md`. That form has no `name:` field; the file name is the
+    name.
+- Add `.sdlc-cache/` to your `.gitignore`. The gh-issue CLI writes `last-digest.json` and
+  `last-sweep.json` there in the main checkout; unignored, the checkout shows as dirty and the
+  post-pass `main-checkout` check warns.
 
 Name the agent something project-scoped (e.g. `acme-sdlc-worker`) and use that as `WORKER_AGENT`
 in the profile. Avoid names already claimed by session-orchestration layers installed at the user
@@ -29,7 +49,7 @@ Two Claude Code notes:
 
 - **Version floor.** The worker's no-delegation guarantee rests on the harness *enforcing* the
   agent file's tool list, not on prompt text. Enforced tool exclusion is reliable on Claude Code
-  ≥ 2.1.219 — treat that as the floor for scheduled operation.
+  ≥ 2.1.219 — treat that as the floor for scheduled operation (§ 0).
 - **`CLAUDE_CODE_SUBAGENT_MODEL`** silently overrides per-spawn model arguments; if it's set on the
   dispatch machine, the per-lane tier table in `dispatch.md` is a no-op. Unset it for the
   dispatcher's environment.
@@ -50,11 +70,12 @@ Two Claude Code notes:
 | You have | Bind | Then |
 |---|---|---|
 | GitHub issues, one repo | [`gh-issue`](../sdlc/bindings/gh-issue/BINDING.md) | create the labels: run the `gh` script in [`labels.md`](../sdlc/bindings/gh-issue/labels.md) |
-| Azure DevOps | [`ado-feature`](https://github.com/meridun/model-repo/blob/ff49cd6/sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](https://github.com/meridun/model-repo/blob/ff49cd6/sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) — **model-repo only**, not carried in this repo | copy the binding directory from model-repo into `sdlc/bindings/` first; no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
+| Azure DevOps | [`ado-feature`](https://github.com/meridun/model-repo/blob/402b152/sdlc/bindings/ado-feature/BINDING.md) (multi-repo) or [`ado-pbi`](https://github.com/meridun/model-repo/blob/402b152/sdlc/bindings/ado-pbi/BINDING.md) (single repo, proposed) — **model-repo only**, not carried in this repo | copy the binding directory from model-repo into `sdlc/bindings/` first; no reference CLI; the fork supplies its own `sdlc.ps1` implementing the binding's operations |
 
 The binding is read at runtime, not edited: every abstract operation the core names (`claim`,
 `emit`, `dep-edge`, …) is a row in its table. If your substrate needs something different, that
-is a **declared deviation** in the profile, not a silent edit of the binding.
+is a **declared deviation** in the profile, not a silent edit of the binding. The gh-issue CLI's
+adapted constants (§ 4) are the standard example.
 
 ## 3. Fill the profile
 
@@ -64,7 +85,8 @@ The profile is `.sdlc/PROFILE.md` at your repository root when that file exists,
 - **In place** — fill the shipped template `sdlc/PROFILE.md` itself.
 - **Instance layer** — keep the copied `sdlc/` tree verbatim, copy the template to
   `.sdlc/PROFILE.md`, and fill that copy; `sdlc/PROFILE.md` stays the blank template. Recommended
-  for a repo that syncs the tree from upstream: a re-sync can then overwrite all of `sdlc/`.
+  for a repo that syncs the tree from upstream: a re-sync can then overwrite all of `sdlc/`,
+  except that it reverts the adapted gh-issue constants, which you re-apply (§ 10).
 
 Prompts are **not** edited: every `<KEY>` a prompt names resolves at runtime to the matching row
 of the profile's § Keys (a fork *may* additionally inline-substitute; the profile stays
@@ -81,7 +103,7 @@ prompt. Required keys:
 |---|---|---|
 | `BINDING` | the bound `bindings/<name>/` | `gh-issue` |
 | `SDLC_CLI` | the binding's deterministic core invocation, or `none`, pinned to the main checkout (never a path relative to a worktree): through `<REPO_PATH>` (recommended) or an absolute literal | `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` · `node C:\work\acme\sdlc\bindings\gh-issue\sdlc.mjs` |
-| `SPEC_VERSION` | the upstream release tag this profile was written against | `model-repo v0.1.0` |
+| `SPEC_VERSION` | the upstream pin this profile was written against: a release tag, or the bare-sha form for unreleased `dev` (§ 10) | `model-repo vX.Y.Z` · `model-repo bfb9716 (unreleased, 2026-12-07)` |
 | `PROJECT` | Project name (appears in every worker's opening line) | `Acme API` |
 | `REPO_PATH` | Local working directory the scheduled agent runs in: a literal path, or a derivation rule (recommended) | `C:\work\acme` · the main checkout: the first entry of `git worktree list` |
 | `WORKER_AGENT` | The isolated worker agent's `subagent_type` name | `acme-sdlc-worker` |
@@ -113,7 +135,7 @@ does):
 | `SCHEMA_DUMP` | *(with `MIGRATIONS_DIR`)* the committed schema dump the migration tool regenerates; must travel in the same diff as the migration | `db/schema.sql` |
 | `DOCS_ROOT` | *(docs-tiers skill)* root of the L3 documentation tree | `docs/` |
 | `DOC_DOMAINS` | *(docs-tiers skill)* thematic domain prefixes files route into | `Architecture_*, Testing_*, UserGuide_*` |
-| `SDLC_DOCS` | directory or URL prefix holding the framework's reference docs (`Development_Sdlc*.md`, `Development_AgenticSDLC.md`); every doc pointer inside `sdlc/` is written `<SDLC_DOCS>/<file>`. Bind without a trailing slash; the pointers add the `/`. Bind your local copy or upstream's URL; leave unbound to skip those pointers | `docs` · `https://github.com/meridun/model-repo/blob/main/docs` |
+| `SDLC_DOCS` | directory or URL prefix holding the framework's reference docs (`Development_Sdlc*.md`, `Development_AgenticSDLC.md`); every doc pointer inside `sdlc/` is written `<SDLC_DOCS>/<file>`. Bind without a trailing slash; the pointers add the `/`. Bind your local copy or upstream's URL; leave unbound to skip those pointers; for upstream's URL prefer the `vX.Y.Z` tag your `SPEC_VERSION` pins once tags exist | `docs` · `https://github.com/meridun/model-repo/blob/dev/docs` |
 | `DOCS_SKILL` | *(ship)* name of the installed docs-tiers skill whose naming/sizing/placement rules the docs fan-out applies inline; leave unbound to skip that clause | `acme-doc-tiers` |
 | `LESSONS_DIR` | *(ship writes, design reads)* lessons store, one file per issue that bounced or parked on its way through (`<LESSONS_DIR>/<issue#>.md`: Issue, Paths, Failure class, Lesson — format in `sdlc/lanes/ship.md`); design applies or rejects the entries overlapping its touched paths in the plan's **Lessons** line. Bind without a trailing slash; the pointers add the `/`. Leave unbound for no behavior change; binding it also makes ship's evidence gate treat the directory as docs, so bind a docs-only directory (never one that holds executable code) | `docs/lessons` |
 | `PASS_TOKEN_CAP` | *(dispatch)* one worker pass's token ceiling, judged as it ends | `100000` |
@@ -128,13 +150,19 @@ does):
 `INVARIANTS` is the one that most repays effort — it is the shared acceptance criterion build
 implements to, verify exercises, and audit reviews for. Be specific and concrete.
 
+For a local `SDLC_DOCS` binding, copy these docs into the bound directory: the three the pointers
+under `sdlc/` name — `Development_SdlcComposability.md`, `Development_SdlcAdoption.md` and
+`Development_AgenticSDLC.md` — plus the worked example the template profile points at,
+`Development_SdlcProfileExample.md` (or `Development_SdlcProfileExample_AdoFeature.md` /
+`Development_SdlcProfileExample_AdoPbi.md` for those bindings).
+
 Then fill the profile's variation-point lines and **known deviations** (skeleton in
 [Development_SdlcComposability.md](Development_SdlcComposability.md#the-conformance-profile)).
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoFeature.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/402b152/docs/Development_SdlcProfileExample_AdoFeature.md)
 (multi-repo Azure DevOps Features) and
-[Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/ff49cd6/docs/Development_SdlcProfileExample_AdoPbi.md) (single-repo
+[Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/402b152/docs/Development_SdlcProfileExample_AdoPbi.md) (single-repo
 Azure DevOps PBIs).
 
 ## 4. The gh-issue deterministic core (recommended)
@@ -142,8 +170,19 @@ Azure DevOps PBIs).
 `sdlc/bindings/gh-issue/sdlc.mjs` (plain Node, no dependencies) ships in the copied tree. Adapt
 the constants at its top — `DEFAULT_BRANCH`, `PROD_BRANCH`, and the worktree root function, plus
 the progress-stall thresholds if their defaults don't suit (§10, *Progress-stall check*) —
-and set `SDLC_CLI` in the profile. The CLI derives `<WORKTREE_ROOT>` from the main checkout as
-its sibling `<repo>-wt` (`<repo>` is the main checkout's directory name), so bind
+and set `SDLC_CLI` in the profile. The CLI reads no profile, so these edits are a **declared
+deviation**: fill the template profile's standard entry under `## Known deviations from spec`,
+naming every constant you adapted (these and the others this guide says to adapt there, such as
+`DISCOVERY_CAP` and the retry constants). A re-sync of `sdlc/bindings/` reverts them (§ 10), so
+after adapting them, and after every re-sync, re-check them from the repository root:
+
+```bash
+git grep -n -E "^export const (DEFAULT_BRANCH|PROD_BRANCH) " -- sdlc/bindings/gh-issue/sdlc.mjs
+```
+
+and compare the two values by eye with the profile's `DEFAULT_BRANCH` and `PROD_BRANCH` (and
+`WORKTREE_ROOT` with `../<repo>-wt`, below). The CLI derives `<WORKTREE_ROOT>` from the main
+checkout as its sibling `<repo>-wt` (`<repo>` is the main checkout's directory name), so bind
 `WORKTREE_ROOT` to `../<repo>-wt`: `sdlc worktree <N> <type>/<N>-<slug>` creates
 `../<repo>-wt/<N>` on that branch (a missing or non-conforming branch is refused), and
 `sdlc worktree-sweep` only ever touches worktrees exactly there (parent is the root, last segment
@@ -161,9 +200,15 @@ maintenance lock, and claim-verify race check deterministic — the agent suppli
 spawn, what to write in comments), the CLI supplies the state math. The pure helpers are exported
 and the gh/git executors injectable, so you can unit-test your adaptations without touching GitHub.
 
-The dependency gate needs `gh` ≥ 2.86 (native issue-dependency fields in GraphQL) and a token
-with `repo` scope; on a failure the `lanes` / `cycle-prep` report says `deps: edge query FAILED`
-and that cycle degrades to the label-only gate rather than aborting. The same query carries each
+**Binding tests.** The binding's tests are `test/sdlc.test.mjs` plus its fixture
+`test/fixtures/issue-46-body.md`. Both live outside `sdlc/`, so copy both to the same paths in your
+repo: the test imports `../sdlc/bindings/gh-issue/sdlc.mjs` and reads the fixture from the
+`fixtures/` directory beside itself, and without the fixture one test fails. Run them with
+`node --test test/sdlc.test.mjs`.
+
+The dependency gate needs `gh` ≥ 2.86 (§ 0; native issue-dependency fields in GraphQL) and a
+token with `repo` scope; on a failure the `lanes` / `cycle-prep` report says
+`deps: edge query FAILED` and that cycle degrades to the label-only gate rather than aborting. The same query carries each
 issue's author trust, so on that failure only `sdlc:vouched` issues stay eligible.
 
 **Retry holds (#30).** The optional `retry` op (gh-issue: `sdlc retry`) spaces a transient
@@ -306,10 +351,52 @@ Keep the delegation cue ("spawn one `<WORKER_AGENT>` subagent per …") in the p
 harness versions have been observed declining to spawn subagents from prompts that carry no
 explicit delegation instruction, and the pointer is the first text the scheduled session sees.
 
+The task's session **is** the dispatcher: it reads `dispatch.md` in the main session and spawns
+one `<WORKER_AGENT>` subagent per non-empty lane. There is no dispatcher subagent.
+
 Cadence: hourly is typical (the 2h reap threshold assumes ≤ hourly). Options:
-- **Claude Code scheduled tasks** — the native path; the task calls the dispatcher subagent.
+- **Claude Code scheduled tasks** — the native path; the task's session runs the dispatcher.
 - **cron + headless agent** — `cron` → a headless agent invocation with the pointer as its prompt.
 - **CI cron** (GitHub Actions `schedule:`) — a job that runs the agent CLI against the pointer.
+- **Windows Task Scheduler + headless agent** — below.
+
+**Windows (Task Scheduler).** Keep a PowerShell launcher **outside** the repo, since it holds the
+literal main-checkout path. It changes to the main checkout and runs Claude Code headless, with
+the worktree root as an extra directory and the allow-list below:
+
+```powershell
+# <launcher path>, e.g. a .ps1 in your user profile; never committed
+Set-Location '<REPO_PATH>'
+claude -p '<the thin pointer above, with <REPO_PATH> written literally>' `
+  --add-dir '<REPO_PATH>-wt' `
+  --allowedTools 'Agent Read Grep Glob Edit Write Bash(git *) Bash(gh *) Bash(node *) Bash(npm *)'
+```
+
+`<REPO_PATH>-wt` is the gh-issue worktree root (`../<repo>-wt`) as an absolute path. Register,
+inspect and remove the task from a terminal:
+
+```bat
+schtasks /Create /TN sdlc-dispatch /SC HOURLY /TR "powershell -NoProfile -ExecutionPolicy Bypass -File <launcher path>"
+schtasks /Query /TN sdlc-dispatch
+schtasks /Delete /TN sdlc-dispatch /F
+```
+
+The task runs as the logged-in user who created it, and uses that user's `claude` and `gh`
+logins.
+
+**Unattended permissions.** A headless session cannot answer a permission prompt, so allow what
+the cycle needs and nothing broader:
+
+- the agent-spawning tool (`Agent`): the dispatcher spawns the workers. The worker agent file's
+  own tool list still excludes it, so workers cannot delegate;
+- file read, search, edit and write (`Read`, `Grep`, `Glob`, `Edit`, `Write`) in the main checkout
+  and `<WORKTREE_ROOT>`;
+- shell commands `git`, `gh` and `node`, plus whatever the profile's `TEST_CMD`,
+  `FULL_SUITE_CMD`, `LINT_CMD`, `SMOKE_CMD` and `BUILD_CMD` invoke (e.g. `npm`).
+
+Never use a skip-all-permissions mode. This list is a permission boundary, not a sandbox: `node`
+and `npm` can run arbitrary code, so the containment that matters is the trust gate below plus the
+`--add-dir` scope. A command the harness denies lands on the digest's `refused:` line (below).
 
 **Enable it only once your queue depth justifies the spend** — each cycle costs tokens per non-empty
 lane. Until then, run it manually on demand. Before it runs unattended, bind the three cap keys
@@ -418,10 +505,19 @@ the prompts, not the list, stay canonical for behavior.
 ## 10. Staying current
 
 Upstream sync is manual (see [Development_SdlcComposability.md][dist-model]).
-Because core and binding files are copied unedited, a re-sync is a plain overwrite of
-`sdlc/README.md`, `sdlc/lanes/`, `sdlc/dispatch.md`, and `sdlc/bindings/` from a newer tag, then
-bumping `SPEC_VERSION` — your profile and any declared deviations are the only local state. Diff
-the profile against the new `PROFILE.md` template for keys added since your version.
+A re-sync overwrites, from a newer tag (or, on a bare-sha pin, a newer `dev` commit):
+`sdlc/README.md`, `sdlc/lanes/`, `sdlc/dispatch.md`, `sdlc/focus.md`, `sdlc/attended.md`,
+`sdlc/tools/`, `sdlc/bindings/`, and the template `sdlc/PROFILE.md` (only when your filled
+profile is `.sdlc/PROFILE.md`; a fork that filled `sdlc/PROFILE.md` in place diffs it against the
+new template instead of overwriting it). Then:
+
+1. Re-apply the `sdlc.mjs` constants your profile declares as deviations — the overwrite of
+   `sdlc/bindings/` reverts them — and run the § 4 re-check against the profile.
+2. Re-copy `test/sdlc.test.mjs` and `test/fixtures/issue-46-body.md` (§ 4) and run them.
+3. Bump `SPEC_VERSION`, and diff the profile against the new `PROFILE.md` template for keys added
+   since your version.
+
+Your profile and its declared deviations are the only local state.
 
 [dist-model]: Development_SdlcComposability.md#distribution-model-hybrid-fork-per-project
 
@@ -437,18 +533,36 @@ with four bullets: placeholders, lane behaviour, CLI commands, and breaking. The
    release merge commit. Publishing a GitHub release from the entry is optional.
 3. Workers never create or push tags: the release branch is off-limits to them.
 
-**Pin convention.** A fork's profile records `SPEC_VERSION` as `model-repo vX.Y.Z`, and
-lists its local adaptations in that profile's `## Known deviations from spec`. Re-sync tag to tag:
-read the Porting notes of every release after your pin, oldest first, then overwrite and bump the
-pin. Each bullet obliges a fork as follows:
+**Pin convention.** A fork's profile records `SPEC_VERSION` as `model-repo vX.Y.Z` when that tag
+exists upstream, or in the bare-sha form below before it does, and lists its local adaptations
+in that profile's `## Known deviations from spec`. Re-sync tag to tag: read the Porting notes of
+every release after your pin, oldest first, then overwrite and bump the pin. Each bullet obliges a
+fork as follows:
 
 - **Placeholders** — diff your profile against the new `PROFILE.md` template and fill new keys.
 - **Lane behaviour** — re-read the named lanes and check your declared deviations still apply.
-- **CLI commands** — re-copy the binding and re-run its tests.
+- **CLI commands** — re-copy the binding, re-apply its declared constants, and re-copy and re-run
+  its tests (`test/sdlc.test.mjs` with `test/fixtures/issue-46-body.md`).
 - **Breaking** — follow the entry's migration line before the overwrite.
 
-A bare-sha pin stays legal only for a sync of unreleased `dev` work; the next sync moves it to a
-tag.
+**Bare-sha pin.** A `model-repo vX.Y.Z` pin is valid only when that tag exists upstream. A fork
+that syncs unreleased `dev` work, or syncs before any tag exists, pins
+`model-repo <sha7> (unreleased, <YYYY-MM-DD>)`: `<sha7>` is the 7-character short sha of the
+upstream `dev` commit it synced from (the source commit, not the fork's porting commit), and
+`<YYYY-MM-DD>` is that commit's committer date (`git log -1 --format=%cs <sha>`), so the pin is
+reproducible from the sha alone. Example: `model-repo bfb9716 (unreleased, 2026-12-07)`.
+
+To find which `## Unreleased` entries a sha pin already includes, run
+`git show <sha>:CHANGELOG.md`: it prints the changelog as of the pin, and every entry in its
+`## Unreleased` section (the Summary bullets and the per-issue `(#n)` Porting-notes items) is
+already in the fork. On the next sync to a tag `vX.Y.Z`, first confirm the tag contains the pin
+(`git merge-base --is-ancestor <sha> vX.Y.Z` exits 0), then read the Porting notes of each
+release after the pin, oldest first, skipping the items that were already under `## Unreleased`
+at the pin. If the ancestry check fails (for example, the release was squash-merged), the pin
+gives no baseline: diff from the sha in full, as `pf-upstream-sync` does when the baseline is
+unknown. A sync to a newer `dev` commit reads only the Unreleased items added since
+(`git diff <sha> <new-sha> -- CHANGELOG.md`) and keeps the bare-sha form. The first sync to a
+tag that contains the pin moves it to `model-repo vX.Y.Z`.
 
 **Discoveries (#19).** The binding contract gained an optional worker op, `discover`: a build,
 verify or audit worker files an out-of-scope finding as a new `stage:intake` issue linked to the

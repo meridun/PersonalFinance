@@ -56,7 +56,8 @@ migrate components **out** of it. Both sides run this same skill, so the steps a
 - Use the short sha of the source commit that contains the synced state, not the porting commit.
 - Prefer a release tag over a sha when the source is model-repo and it has tags (`<version>` =
   `vX.Y.Z`). The SDLC component also pins in the profile's `SPEC_VERSION` as
-  `model-repo vX.Y.Z`, with local adaptations listed in the profile's
+  `model-repo vX.Y.Z`, or `model-repo <sha7> (unreleased, <YYYY-MM-DD>)` when no tag contains the
+  synced state, with local adaptations listed in the profile's
   `## Known deviations from spec`. Release process and semver rule: model-repo
   `docs/Development_SdlcAdoption.md` section 10.
 
