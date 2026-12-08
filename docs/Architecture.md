@@ -841,14 +841,29 @@ stored negative), the description and optional payee and id columns, an optional
 strictly, no fallback), delimiter, skipped rows and header flag. Columns are a header name or a
 1-based position. The whole profiles file is validated on every import.
 
+Amounts are read in `money.parse_amount`'s strict shape unless the profile opts in to
+currency formatting with any of three keys, which apply to `amount`, `debit` and `credit`:
+`currency_symbol` (1 to 3 characters, stripped only as a prefix: at the start, after the sign
+or after the opening parenthesis), `thousands_separator` (`","` or `"."`; grouping must be
+strict, 1 to 3 leading digits then groups of exactly 3, and the other character becomes the only
+decimal separator) and `negative_parentheses` (`(12.34)` wrapping the whole value means
+`-12.34`). `money.unformat_amount` rewrites such a cell to plain decimal text before the usual
+exact conversion, so no float is used and the magnitude bound is unchanged; the sign from
+parentheses is applied before `positive_means` or the debit sign. Dedup keys hash the parsed
+`amount_minor`, so a plain and a currency-formatted export of the same rows match. Without the
+keys a formatted amount is refused as before.
+
 The pipeline is the OFX one with these differences:
 
 - **Refused whole.** A required column missing or ambiguous, a row with the wrong number of
   fields (including a blank line between data rows; trailing blank lines are ignored), an
-  unparseable date, an amount `money.parse_amount` refuses, debit and credit both filled or
-  both blank, a signed debit or credit, a blank required field, a repeated id, a field over
-  1,000 characters, malformed quoting or no data rows: nothing is written, and the message
-  names the data row, line and column but never echoes a description, id or account identifier.
+  unparseable date, an amount `money.parse_amount` refuses, a currency-formatted amount the
+  profile's format keys do not allow (a misplaced grouping character, an unbalanced
+  parenthesis, another symbol, a parenthesised value that also has a sign), debit and credit
+  both filled or both blank, a signed or parenthesised debit or credit, a blank required field,
+  a repeated id, a field over 1,000 characters, malformed quoting or no data rows: nothing is
+  written, and the message names the data row, line and column but never echoes a description,
+  id or account identifier.
 - **Dedup key.** With an id column, `csv:id:<id>`. Without one,
   `csv:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`, where `<n>` is the
   0-based occurrence of that triple in the file, in file order, and normalisation is Unicode

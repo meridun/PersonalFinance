@@ -215,6 +215,89 @@ def test_files_not_matching_their_profile_write_nothing(books, write_csv, text, 
         refused(books, lambda d=dry_run: imp(books, path, prof, dry_run=d), match)
 
 
+# --- currency-formatted amounts (opt-in profile keys) -------------------------------------
+
+FMT = dict(currency_symbol="$", thousands_separator=",", negative_parentheses=True)
+FMT_ROWS = ('Processed Date,Description,Amount\n01/31/2026,"Interest","$0.07"\n'
+            '01/15/2026,"Payroll Deduction","$1,250.00"\n01/10/2026,"Distribution","($12.34)"\n')
+
+
+def fmt_profile(**overrides):
+    return profile(date="Processed Date", date_format="%m/%d/%Y", **{**FMT, **overrides})
+
+
+def test_currency_formatted_csv_end_to_end(books, write_csv):
+    result = imp(books, write_csv("fmt.csv", FMT_ROWS), fmt_profile())
+    assert result["counts"] == {"new": 3, "duplicate": 0, "conflict": 0}
+    assert txns(books) == [("2026-01-31", 7, "USD", "Interest"),
+                           ("2026-01-15", 125000, "USD", "Payroll Deduction"),
+                           ("2026-01-10", -1234, "USD", "Distribution")]
+    assert all(isinstance(r[1], int) for r in txns(books))
+
+
+def test_currency_formatted_minus_sign_and_dot_grouping(books, write_csv):
+    imp(books, write_csv("m.csv", HEADER + "2026-01-05,x,-$5.00\n"), profile(**FMT))
+    imp(books, write_csv("eu.csv", "Date;Description;Amount\n2026-01-05;y;1.250,00\n"),
+        profile(delimiter=";", thousands_separator="."), account="Euro")
+    assert [r[1] for r in txns(books)] == [-500]
+    assert [r[1] for r in txns(books, "Euro")] == [125000]
+
+
+def test_parentheses_then_positive_means_out_and_debit_sign(books, write_csv):
+    imp(books, write_csv("out.csv", HEADER + '2026-01-05,Refund,($12.34)\n'),
+        profile(positive_means="out", **FMT), account="Card")
+    assert [r[1] for r in txns(books, "Card")] == [1234]
+    pair = profile(amount=None, positive_means=None, debit="Out", credit="In", **FMT)
+    imp(books, write_csv("dc.csv", 'Date,Description,Out,In\n2026-01-05,Rent,"$1,250.00",\n'),
+        pair)
+    assert [r[1] for r in txns(books)] == [-125000]
+
+
+def test_formatted_file_without_the_keys_is_refused_unchanged(books, write_csv):
+    path = write_csv("fmt.csv", FMT_ROWS)
+    plain = profile(date="Processed Date", date_format="%m/%d/%Y")
+    msg = refused(books, lambda: imp(books, path, plain), "not a plain decimal")
+    assert msg == ("data row 1 (line 2), amount: amount '$0.07' is not a plain decimal number "
+                   "(optional sign, digits, at most one '.' or ',' separator; no thousands "
+                   "separators or exponents) - nothing imported")
+
+
+@pytest.mark.parametrize("cell,prof,match", [
+    ('"1,25.00"', FMT, "thousands separator"),
+    ('"1,2500.00"', FMT, "thousands separator"),
+    ("(12.34", FMT, "parenthes"),
+    ("12.34)", FMT, "parenthes"),
+    ("((12.34))", FMT, "parenthes"),
+    ("(-12.34)", FMT, "sign"),
+    ("-(12.34)", FMT, "parenthes"),
+    ("EUR12.00", FMT, "currency symbol"),
+    ("12.00$", FMT, "currency symbol"),
+    ("(12.34)", dict(currency_symbol="$", thousands_separator=","), "negative_parentheses"),
+])
+def test_malformed_formatted_amounts_are_refused_whole(books, write_csv, cell, prof, match):
+    path = write_csv("bad.csv", HEADER + "2026-01-04,ok,$1.00\n" + f"2026-01-05,x,{cell}\n")
+    for dry_run in (True, False):
+        msg = refused(books, lambda d=dry_run: imp(books, path, profile(**prof), dry_run=d),
+                      match)
+        assert msg.startswith("data row 2 (line 3), amount column 'Amount': ")
+
+
+def test_parenthesised_debit_is_refused(books, write_csv):
+    pair = profile(amount=None, positive_means=None, debit="Out", credit="In", **FMT)
+    path = write_csv("dc.csv", "Date,Description,Out,In\n2026-01-05,Rent,($12.34),\n")
+    refused(books, lambda: imp(books, path, pair), "must be an unsigned amount")
+
+
+def test_plain_and_formatted_exports_share_dedup_keys(books, write_csv):
+    plain = write_csv("plain.csv", "Processed Date,Description,Amount\n01/31/2026,Interest,0.07\n"
+                                   "01/15/2026,Payroll Deduction,1250.00\n"
+                                   "01/10/2026,Distribution,-12.34\n")
+    assert imp(books, plain, fmt_profile())["counts"]["new"] == 3
+    result = imp(books, write_csv("fmt.csv", FMT_ROWS), fmt_profile())
+    assert result["counts"] == {"new": 0, "duplicate": 3, "conflict": 0}
+    assert counts(books)["txn"] == 3
+
+
 def test_profile_currency_must_match_the_account(books, write_csv):
     path = write_csv("a.csv", HEADER + "2026-01-05,x,-1.00\n")
     refused(books, lambda: imp(books, path, profile(currency="EUR")), "declares currency EUR")

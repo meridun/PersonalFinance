@@ -100,3 +100,69 @@ def test_format_minor(minor, currency, text):
 def test_format_minor_requires_int(bad):
     with pytest.raises(TypeError):
         money.format_minor(bad, "USD")
+
+
+# --- unformat_amount: the opt-in CSV currency normaliser ----------------------------------
+
+USD_FMT = dict(symbol="$", thousands=",", parentheses=True)
+
+
+@pytest.mark.parametrize("text,kwargs,plain", [
+    ("$1,250.00", USD_FMT, "1250.00"),
+    ("($12.34)", USD_FMT, "-12.34"),
+    ("$0.07", USD_FMT, "0.07"),
+    ("-$5.00", USD_FMT, "-5.00"),
+    ("+$5.00", USD_FMT, "+5.00"),
+    ("1250.00", USD_FMT, "1250.00"),           # ungrouped still reads
+    ("$.50", USD_FMT, ".50"),
+    ("$1,234,567.89", USD_FMT, "1234567.89"),
+    ("  $12.00 ", USD_FMT, "12.00"),
+    ("1.250,00", dict(symbol=None, thousands=".", parentheses=False), "1250.00"),
+    ("12,34", dict(symbol=None, thousands=".", parentheses=False), "12.34"),
+    ("US$5", dict(symbol="US$", thousands=None, parentheses=False), "5"),
+    ("12,34", dict(symbol="$", thousands=None, parentheses=False), "12,34"),  # no grouping key
+])
+def test_unformat_amount_accepts(text, kwargs, plain):
+    assert money.unformat_amount(text, **kwargs) == plain
+
+
+@pytest.mark.parametrize("text,kwargs,match", [
+    ("1,25.00", USD_FMT, "thousands separator"),
+    ("1,2500.00", USD_FMT, "thousands separator"),
+    ("1250,00", USD_FMT, "thousands separator"),
+    ("1,250.00.5", USD_FMT, "more than one decimal separator"),
+    ("1.250,000,5", dict(symbol=None, thousands=".", parentheses=False),
+     "more than one decimal separator"),
+    ("12.34,5", dict(symbol=None, thousands=",", parentheses=False), "thousands separator"),
+    ("(12.34", USD_FMT, "parenthes"),
+    ("12.34)", USD_FMT, "parenthes"),
+    ("((12.34))", USD_FMT, "parenthes"),
+    ("(-12.34)", USD_FMT, "sign"),
+    ("-(12.34)", USD_FMT, "parenthes"),
+    ("()", USD_FMT, "no digits"),
+    ("EUR12.00", USD_FMT, "currency symbol"),
+    ("12.00$", USD_FMT, "currency symbol"),
+    ("$-5.00", USD_FMT, "sign"),
+    ("$$5.00", USD_FMT, "currency symbol"),
+    ("$ 5.00", USD_FMT, "currency symbol"),
+    ("(12.34)", dict(symbol="$", thousands=",", parentheses=False), "negative_parentheses"),
+    ("$", USD_FMT, "no digits"),
+    ("$" + "1" * 70, USD_FMT, "too long"),
+])
+def test_unformat_amount_refuses(text, kwargs, match):
+    with pytest.raises(money.MoneyError, match=match):
+        money.unformat_amount(text, **kwargs)
+
+
+def test_unformat_amount_never_echoes_an_over_long_text():
+    with pytest.raises(money.MoneyError) as info:
+        money.unformat_amount("$" + "9" * 100, **USD_FMT)
+    assert "9" * 20 not in str(info.value)
+
+
+@pytest.mark.parametrize("text,minor", [
+    ("$1,250.00", 125000), ("($12.34)", -1234), ("$0.07", 7), ("-$5.00", -500),
+])
+def test_unformat_then_parse_scaled_is_exact(text, minor):
+    value = money.parse_scaled(money.unformat_amount(text, **USD_FMT), 2, "USD")
+    assert value == minor and isinstance(value, int)
