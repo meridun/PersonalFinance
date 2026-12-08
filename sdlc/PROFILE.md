@@ -8,10 +8,12 @@ only the blank template — read the keys from `.sdlc/PROFILE.md`.
 put the filled copy at `.sdlc/PROFILE.md` (recommended when you sync the tree from upstream). Every
 `<KEY>` a prompt in this tree names resolves to a row of § Keys of the resolved profile; the
 binding chosen here says how every abstract operation is performed; the variation points and
-deviations make drift audits against `docs/Development_SdlcComposability.md` mechanical. Worked
-examples: `docs/Development_SdlcProfileExample.md` in the framework repo.
+deviations make drift audits against `<SDLC_DOCS>/Development_SdlcComposability.md` mechanical.
+Worked examples: `<SDLC_DOCS>/Development_SdlcProfileExample.md`.
 
-Spec version: `<SPEC_VERSION>` — the framework tag this profile was written against.
+Spec version: `<SPEC_VERSION>` — resolves to the `SPEC_VERSION` row below, which is the one value
+to fill. You may instead write the same pin here (as the worked examples do); when the two differ,
+the row wins.
 
 ## Keys
 
@@ -21,7 +23,7 @@ Required:
 |---|---|---|
 | `BINDING` | | which `bindings/<name>/BINDING.md` is bound (`gh-issue`, `ado-feature` and `ado-pbi` ship with the tree) |
 | `SDLC_CLI` | | the binding's deterministic core invocation, or `none` (`sdlc …` in any prompt means this). Pin it to the main checkout so a worker inside an issue worktree never runs its branch's unmerged copy of the CLI. Bind a literal path or a derivation rule (e.g. `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` with `REPO_PATH` derived); the derivation is recommended, so no tracked file holds a machine-specific path |
-| `SPEC_VERSION` | | the upstream framework release this profile tracks, recorded as `model-repo vX.Y.Z` (see `docs/Development_SdlcAdoption.md` §10) |
+| `SPEC_VERSION` | | the upstream framework pin this profile tracks: `model-repo vX.Y.Z` for a tagged release, or `model-repo <sha7> (unreleased, <YYYY-MM-DD>)` for unreleased `dev` (see `<SDLC_DOCS>/Development_SdlcAdoption.md` §10) |
 | `PROJECT` | | project name (every worker's opening line) |
 | `REPO_PATH` | | local working directory the scheduled agent runs in (the main checkout). Bind a literal path or a derivation rule (e.g. "the first entry of `git worktree list`"); the derivation is recommended, so no tracked file holds a machine-specific path. The dispatcher resolves a derived value once and inlines the literal path in each worker prompt |
 | `WORKER_AGENT` | | the isolated worker agent's `subagent_type` name — the agent definition the adoption guide describes; rename it project-scoped (e.g. `acme-sdlc-worker`) on adoption |
@@ -61,10 +63,10 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 | `TOKEN_TOOL` | | shell-output compactor and its mode (explicit-prefix / transparent-wrapper — see the worker agent's definition file) |
 | `VERIFY_STANCE` | | verify: an extra review stance or checklist the lane applies **inline** — never spawned, never delegated. Unbound → that clause is skipped |
 | `AUDIT_STANCE` | | audit: an extra review stance or checklist the lane applies **inline**, adversarially — never spawned, never delegated. Unbound → that clause is skipped |
-| `TELEMETRY_ENV` | | dispatch: where the dispatcher's launch environment enables Claude Code telemetry, and the static resource tag it sets (variable list in `docs/Development_SdlcAdoption.md`); never the secret itself. Unbound → no telemetry, and the digest says `telemetry: off`. Prompt, response and tool content stay redacted; never bind a content-logging variable |
+| `TELEMETRY_ENV` | | dispatch: where the dispatcher's launch environment enables Claude Code telemetry, and the static resource tag it sets (variable list in `<SDLC_DOCS>/Development_SdlcAdoption.md`); never the secret itself. Unbound → no telemetry, and the digest says `telemetry: off`. Prompt, response and tool content stay redacted; never bind a content-logging variable |
 | `GARDEN_FINDINGS` | | dispatch Step 0c: path, relative to `<REPO_PATH>`, of a drift detector's findings file (a JSON array of `{"title", "body", "duplicate_of"?}`, the `discover` schema). Bound → the binding's `garden` op files each new finding as a `stage:intake` issue on `sdlc:hold`, at most the binding's cap open at once; a human removes the hold to release each one. Unbound → Step 0c is skipped and the digest says `garden: off`. A detector must never write a security-sensitive finding there |
 
-## Variation points (`docs/Development_SdlcComposability.md`)
+## Variation points (`<SDLC_DOCS>/Development_SdlcComposability.md`)
 
 State this project's answer to each; the Composability doc lists the options.
 
@@ -82,3 +84,11 @@ State this project's answer to each; the Composability doc lists the options.
 
 List each with why. Undeclared divergence is drift; declared divergence is legitimate. Write
 `None.` when there are none.
+
+Standard entry, gh-issue with adapted constants — keep this entry, else delete it:
+
+- **Adapted CLI constants.** The constants at the top of `sdlc/bindings/gh-issue/sdlc.mjs` this
+  project changed: `DEFAULT_BRANCH`, `PROD_BRANCH`, `worktreeRootFor`, and any other constant
+  adapted there (list each with its value). Why: the CLI reads no profile, so these are edited in
+  the copied tree. A re-sync of `sdlc/bindings/` reverts them: after every re-sync, re-apply them
+  and re-check them against this profile's `DEFAULT_BRANCH`, `PROD_BRANCH` and `WORKTREE_ROOT`.

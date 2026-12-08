@@ -8,7 +8,7 @@ chosen here says how every abstract operation is performed; the variation points
 make drift audits against `docs/Development_SdlcComposability.md` mechanical.
 Worked examples: `docs/Development_SdlcProfileExample.md` in the framework repo.
 
-Spec version: `<SPEC_VERSION>` — the framework tag this profile was written against.
+Spec version: `<SPEC_VERSION>` — the framework pin this profile was written against.
 
 ## Keys
 
@@ -18,7 +18,7 @@ Required:
 |---|---|---|
 | `BINDING` | `gh-issue` | which `bindings/<name>/BINDING.md` is bound (`gh-issue` here; `ado-feature` · `ado-pbi` live upstream in model-repo and are not carried) |
 | `SDLC_CLI` | `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` | the binding's deterministic core invocation, or `none` (`sdlc …` in any prompt means this). Pinned to the main checkout (`<REPO_PATH>`) so a worker inside an issue worktree never runs its branch's unmerged copy of the CLI. `<REPO_PATH>` is derived, so the dispatcher resolves it to an absolute path once and inlines it in each worker prompt; no tracked file holds a machine-specific path |
-| `SPEC_VERSION` | `model-repo@ff49cd6` | model-repo sha this profile tracks: unreleased `dev`, taken deliberately to dogfood it before a release tag exists; see the pin in `docs/Development_AgenticSDLC.md` |
+| `SPEC_VERSION` | `model-repo 402b152 (unreleased, 2026-12-07)` | model-repo sha this profile tracks: unreleased `dev`, taken deliberately to dogfood it before a release tag exists; see the pin in `docs/Development_AgenticSDLC.md` |
 | `PROJECT` | `PersonalFinance` | project name (every worker's opening line) |
 | `REPO_PATH` | the main checkout: the first entry of `git worktree list` (derived, never a literal path) | local working directory the scheduled agent runs in |
 | `WORKER_AGENT` | `sdlc-worker` | the isolated worker agent's `subagent_type` name — `.github/agents/sdlc-worker.agent.md` here |
@@ -93,7 +93,7 @@ List each with why. Undeclared divergence is drift; declared divergence is legit
 - `bindings/ado-feature`, `bindings/ado-pbi` and `docs/Development_SdlcProfileExample_Ado*.md`
   are not carried. As in pemr, the links to them in `docs/Development_SdlcAdoption.md`,
   `docs/Development_SdlcComposability.md` and `sdlc/bindings/README.md` point at
-  `meridun/model-repo` at `ff49cd6` and are marked model-repo only. Why: no Azure DevOps.
+  `meridun/model-repo` at `402b152` and are marked model-repo only. Why: no Azure DevOps.
 - `sdlc/tools/` lint ratchet (and `test/check-lint-baseline.test.mjs`) is not carried;
   `LINT_RATCHET_CMD` unbound. The core file `sdlc/README.md` keeps its link to
   `tools/check-lint-baseline.mjs`, which is dead here (core left verbatim, as pemr does). Why:

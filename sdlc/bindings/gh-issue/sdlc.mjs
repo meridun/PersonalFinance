@@ -2185,6 +2185,49 @@ export function isLandedByAncestry({ branch, ancestor, remoteBranchExists, upstr
 }
 
 /**
+ * Whether a merged PR marks a local branch landed (#112). `gh pr list --head`
+ * matches by branch name only, so a PR merged in an earlier round of work under
+ * the same `<type>/<N>-<slug>` name would otherwise mark a recut branch landed.
+ * A merged PR counts only when its `headRefOid` equals the local tip — the rule
+ * `canDeleteSquashMerged` applies to the squash-merge prune. The tip must be a
+ * full lowercase hex SHA (40 or 64 characters), so an empty or unreadable tip
+ * never matches a missing `headRefOid`. Pure.
+ *
+ * @param {{prs: unknown, localTip: unknown}} input
+ * @returns {boolean}
+ */
+export function isLandedByMergedPr({ prs, localTip } = {}) {
+  if (typeof localTip !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(localTip)) return false;
+  if (!Array.isArray(prs)) return false;
+  return prs.some(
+    (pr) => pr !== null && typeof pr === 'object' && typeof pr.headRefOid === 'string' && pr.headRefOid === localTip,
+  );
+}
+
+/**
+ * Read the merged PRs for `branch` and its local tip, then apply
+ * `isLandedByMergedPr` (#112). Fixed argv; `git`/`gh` injected. Fails closed:
+ * a failed query, non-JSON output, an empty list (no tip read then) or a failed
+ * tip read is not landed.
+ *
+ * @param {string} branch
+ * @param {{git: (args: string[]) => string, gh: (args: string[]) => string}} executors
+ * @returns {boolean}
+ */
+export function readMergedPrLanded(branch, { git, gh }) {
+  try {
+    const prs = JSON.parse(gh(['pr', 'list', '--head', branch, '--state', 'merged', '--json', 'number,headRefOid']));
+    if (!Array.isArray(prs) || prs.length === 0) return false;
+    const localTip = String(git(['rev-parse', `refs/heads/${branch}`]) ?? '')
+      .split(/\r?\n/)[0]
+      .trim();
+    return isLandedByMergedPr({ prs, localTip });
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Digest numbers from a snapshot: per-lane depth, parked/hold lists, and — when
  * a previous snapshot is supplied — the arrivals/departures diff vs last cycle
  * plus per-list parked/hold deltas (so the near-identical parked/hold lists can
@@ -6267,7 +6310,9 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
     }
 
     // branchGone/merged: no branch ref, OR the branch was pushed and is
-    // ancestry-merged into origin/<DEFAULT_BRANCH>, OR its PR is MERGED.
+    // ancestry-merged into origin/<DEFAULT_BRANCH>, OR a merged PR's head equals
+    // the local tip (#112): `--head` matches by name only, so an older same-name
+    // PR must not mark a recut branch landed.
     // Ancestry counts only for a pushed branch (isLandedByAncestry): a fresh
     // never-pushed branch is an ancestor of origin/<DEFAULT_BRANCH> too, so
     // ancestry alone would remove a just-created, commit-less worktree (#101).
@@ -6307,12 +6352,7 @@ function cmdWorktreeSweep(args, { git, gh, log, statSize = (p) => fs.statSync(p)
           merged = isLandedByAncestry({ branch: t.branch, ancestor, remoteBranchExists, upstream });
         }
         if (!merged) {
-          try {
-            const prs = JSON.parse(gh(['pr', 'list', '--head', t.branch, '--state', 'merged', '--json', 'number']));
-            merged = Array.isArray(prs) && prs.length > 0;
-          } catch {
-            merged = false;
-          }
+          merged = readMergedPrLanded(t.branch, { git, gh });
         }
         branchGone = merged;
       } catch {

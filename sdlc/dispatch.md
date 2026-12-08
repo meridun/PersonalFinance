@@ -311,7 +311,9 @@ that refusal as "in use — leave it", never force.
    its tree is clean, `git worktree remove` it; dirty → leave it, record it. Ancestry counts as
    merged only for a branch that was pushed (its remote branch exists, or it tracks a same-named
    remote branch): a fresh never-pushed issue branch with no commits of its own is an ancestor of
-   `<DEFAULT_BRANCH>` too, so it is active and left while its issue is open. Whatever its branch
+   `<DEFAULT_BRANCH>` too, so it is active and left while its issue is open. A merged PR counts
+   only when its head SHA equals the local branch tip, so an earlier merged PR under the same
+   branch name does not mark a recut branch merged. Whatever its branch
    looks like, leave a worktree whose issue is open with `sdlc:wip` (a live claim always wins; a
    stale lock was already cleared by this cycle's Step 0 reap, so there is no age check), and one
    whose issue state can't be read (not provably done). Finish with `git worktree prune`. Touch

@@ -68,6 +68,8 @@ import {
   planWorktreeSweep,
   classifyIssueForSweep,
   isLandedByAncestry,
+  isLandedByMergedPr,
+  readMergedPrLanded,
   unlinkWorktreeRootLinks,
   linkWorktreeNodeModules,
   classifyStatusForSweep,
@@ -2939,6 +2941,84 @@ describe('worktree-sweep helpers', () => {
       assert.equal(isLandedByAncestry(input), want, JSON.stringify(input));
     }
   });
+
+  it('isLandedByMergedPr counts a merged PR only at the local tip (#112)', () => {
+    const tip = 'a'.repeat(40);
+    const other = 'b'.repeat(40);
+    const cases = [
+      [{ prs: [{ number: 9, headRefOid: tip }], localTip: tip }, true],
+      [{ prs: [{ number: 8, headRefOid: other }, { number: 9, headRefOid: tip }], localTip: tip }, true],
+      [{ prs: [{ number: 9, headRefOid: 'c'.repeat(64) }], localTip: 'c'.repeat(64) }, true],
+      [{ prs: [{ number: 8, headRefOid: other }, { number: 9, headRefOid: other }], localTip: tip }, false],
+      [{ prs: [], localTip: tip }, false],
+      [{ prs: null, localTip: tip }, false],
+      [{ prs: { headRefOid: tip }, localTip: tip }, false],
+      [{ prs: 'x', localTip: tip }, false],
+      [{ prs: [null, 3, { number: 9 }], localTip: tip }, false],
+      [{ prs: [{ number: 9, headRefOid: 42 }], localTip: tip }, false],
+      [{ prs: [{ number: 9, headRefOid: tip.toUpperCase() }], localTip: tip.toUpperCase() }, false],
+      [{ prs: [{ number: 9, headRefOid: '' }], localTip: '' }, false],
+      [{ prs: [{ number: 9 }], localTip: undefined }, false],
+      [{ prs: [{ number: 9, headRefOid: 'abc' }], localTip: 'abc' }, false],
+      [{ prs: [{ number: 9, headRefOid: tip }] }, false],
+      [{}, false],
+    ];
+    for (const [input, want] of cases) {
+      assert.equal(isLandedByMergedPr(input), want, JSON.stringify(input));
+    }
+    assert.equal(isLandedByMergedPr(), false);
+  });
+
+  describe('readMergedPrLanded (#112)', () => {
+    const b = 'feat/7-x';
+    const tip = 'a'.repeat(40);
+    const PR_KEY = `pr list --head ${b} --state merged --json number,headRefOid`;
+    const TIP_KEY = `rev-parse refs/heads/${b}`;
+    function fake(responses, throwKeys = []) {
+      const calls = [];
+      const fn = (args) => {
+        calls.push(args);
+        const key = args.join(' ');
+        if (throwKeys.includes(key)) throw new Error(`nonzero: ${key}`);
+        return responses[key] ?? '';
+      };
+      fn.calls = calls;
+      return fn;
+    }
+
+    it('is true when a merged PR head equals the local tip, with fixed argv', () => {
+      const gh = fake({ [PR_KEY]: JSON.stringify([{ number: 9, headRefOid: tip }]) });
+      const git = fake({ [TIP_KEY]: `${tip}\n` });
+      assert.equal(readMergedPrLanded(b, { git, gh }), true);
+      assert.deepEqual(gh.calls, [['pr', 'list', '--head', b, '--state', 'merged', '--json', 'number,headRefOid']]);
+      assert.deepEqual(git.calls, [['rev-parse', `refs/heads/${b}`]]);
+    });
+
+    it('is false when every merged PR head differs from the local tip', () => {
+      const gh = fake({ [PR_KEY]: JSON.stringify([{ number: 9, headRefOid: 'b'.repeat(40) }]) });
+      const git = fake({ [TIP_KEY]: `${tip}\n` });
+      assert.equal(readMergedPrLanded(b, { git, gh }), false);
+    });
+
+    it('is false on an empty list, without reading the tip', () => {
+      const gh = fake({ [PR_KEY]: '[]' });
+      const git = fake({ [TIP_KEY]: `${tip}\n` });
+      assert.equal(readMergedPrLanded(b, { git, gh }), false);
+      assert.deepEqual(git.calls, []);
+    });
+
+    it('is false when the query throws or is not JSON', () => {
+      const git = fake({ [TIP_KEY]: `${tip}\n` });
+      assert.equal(readMergedPrLanded(b, { git, gh: fake({}, [PR_KEY]) }), false);
+      assert.equal(readMergedPrLanded(b, { git, gh: fake({ [PR_KEY]: 'not json' }) }), false);
+    });
+
+    it('is false when the tip read throws or is empty', () => {
+      const gh = fake({ [PR_KEY]: JSON.stringify([{ number: 9, headRefOid: tip }]) });
+      assert.equal(readMergedPrLanded(b, { git: fake({}, [TIP_KEY]), gh }), false);
+      assert.equal(readMergedPrLanded(b, { git: fake({ [TIP_KEY]: '' }), gh }), false);
+    });
+  });
 });
 
 describe('unlinkWorktreeRootLinks (#723 — junction-safe sweep)', () => {
@@ -3323,8 +3403,8 @@ describe('runSdlc worktree-sweep', () => {
       ],
     );
     const gh = exec({
-      'pr list --head feat/500 --state merged --json number': '[]',
-      'pr list --head feat/641 --state merged --json number': '[]',
+      'pr list --head feat/500 --state merged --json number,headRefOid': '[]',
+      'pr list --head feat/641 --state merged --json number,headRefOid': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
       'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });
@@ -3349,8 +3429,8 @@ describe('runSdlc worktree-sweep', () => {
       ],
     );
     const gh = exec({
-      'pr list --head feat/500 --state merged --json number': '[]',
-      'pr list --head feat/641 --state merged --json number': '[]',
+      'pr list --head feat/500 --state merged --json number,headRefOid': '[]',
+      'pr list --head feat/641 --state merged --json number,headRefOid': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
       'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });
@@ -3386,7 +3466,7 @@ describe('runSdlc worktree-sweep', () => {
         [`merge-base --is-ancestor feat/500 origin/${DEFAULT_BRANCH}`],
       );
       const gh = exec({
-        'pr list --head feat/500 --state merged --json number': '[]',
+        'pr list --head feat/500 --state merged --json number,headRefOid': '[]',
         'issue view 500 --json state,labels': '{"state":"CLOSED"}',
       });
       const logs = [];
@@ -3419,8 +3499,8 @@ describe('runSdlc worktree-sweep', () => {
       ],
     );
     const gh = exec({
-      'pr list --head feat/500 --state merged --json number': '[]',
-      'pr list --head feat/641 --state merged --json number': '[]',
+      'pr list --head feat/500 --state merged --json number,headRefOid': '[]',
+      'pr list --head feat/641 --state merged --json number,headRefOid': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
       'issue view 641 --json state,labels': '{"state":"CLOSED"}',
     });
@@ -3461,11 +3541,15 @@ describe('runSdlc worktree-sweep', () => {
       labels = [],
       ghThrowKeys = [],
       issueRaw,
+      tip = '',
     } = {}) {
-      const git = exec({ 'worktree list --porcelain': one, ...responses }, throwKeys);
+      const git = exec(
+        { 'worktree list --porcelain': one, 'rev-parse refs/heads/feat/641': tip, ...responses },
+        throwKeys,
+      );
       const gh = exec(
         {
-          'pr list --head feat/641 --state merged --json number': prs,
+          'pr list --head feat/641 --state merged --json number,headRefOid': prs,
           'issue view 641 --json state,labels': issueRaw ?? JSON.stringify({ state, labels }),
         },
         ghThrowKeys,
@@ -3522,10 +3606,70 @@ describe('runSdlc worktree-sweep', () => {
       const { out, removed } = sweep({
         responses: { [UPSTREAM]: `refs/remotes/origin/${DEFAULT_BRANCH}\n` },
         throwKeys: [REMOTE_REF],
-        prs: '[{"number":9}]',
+        prs: `[{"number":9,"headRefOid":"${'a'.repeat(40)}"}]`,
+        tip: `${'a'.repeat(40)}\n`,
       });
       assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
       assert.equal(removed, true);
+    });
+
+    // #112: `pr list --head` matches by branch name only, so a merged PR from an
+    // earlier round under the same name must not mark a recut branch landed.
+    const TIP = 'a'.repeat(40);
+    const OTHER = 'b'.repeat(40);
+    const NOT_ANCESTOR = `merge-base --is-ancestor feat/641 origin/${DEFAULT_BRANCH}`;
+
+    it('leaves a recut branch when an older same-name PR is merged at another head (#112)', () => {
+      const { out, removed } = sweep({
+        throwKeys: [NOT_ANCESTOR],
+        prs: `[{"number":9,"headRefOid":"${OTHER}"}]`,
+        tip: `${TIP}\n`,
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(removed, false);
+    });
+
+    it('removes a branch whose merged PR head equals the local tip (#112)', () => {
+      const { out, removed } = sweep({
+        throwKeys: [NOT_ANCESTOR],
+        prs: `[{"number":9,"headRefOid":"${TIP}"}]`,
+        tip: `${TIP}\n`,
+      });
+      assert.match(out, /REMOVE \/x\/example-repo-wt\/641 \(#641\) — branch gone\/merged/);
+      assert.equal(removed, true);
+    });
+
+    it('leaves a fresh recut branch for a reopened issue with an older same-name merged PR (#112)', () => {
+      const { out, removed } = sweep({
+        responses: { [UPSTREAM]: `refs/remotes/origin/${DEFAULT_BRANCH}\n` },
+        throwKeys: [REMOTE_REF],
+        prs: `[{"number":9,"headRefOid":"${OTHER}"}]`,
+        tip: `${TIP}\n`,
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(removed, false);
+    });
+
+    it('leaves the tree when the merged-PR query fails or returns malformed output (#112)', () => {
+      const failed = sweep({
+        throwKeys: [NOT_ANCESTOR],
+        ghThrowKeys: ['pr list --head feat/641 --state merged --json number,headRefOid'],
+        tip: `${TIP}\n`,
+      });
+      assert.match(failed.out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(failed.removed, false);
+      const malformed = sweep({ throwKeys: [NOT_ANCESTOR], prs: 'not json', tip: `${TIP}\n` });
+      assert.match(malformed.out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(malformed.removed, false);
+    });
+
+    it('leaves the tree when the local tip is unreadable (#112)', () => {
+      const { out, removed } = sweep({
+        throwKeys: [NOT_ANCESTOR, 'rev-parse refs/heads/feat/641'],
+        prs: `[{"number":9,"headRefOid":"${TIP}"}]`,
+      });
+      assert.match(out, /LEAVE \/x\/example-repo-wt\/641 \(#641\) — active/);
+      assert.equal(removed, false);
     });
 
     it('removes a tree whose local branch ref is gone', () => {
@@ -3583,8 +3727,8 @@ describe('runSdlc worktree-sweep', () => {
       ],
     );
     const gh = exec({
-      'pr list --head feat/500 --state merged --json number': '[]',
-      'pr list --head feat/641 --state merged --json number': '[]',
+      'pr list --head feat/500 --state merged --json number,headRefOid': '[]',
+      'pr list --head feat/641 --state merged --json number,headRefOid': '[]',
       'issue view 500 --json state,labels': '{"state":"CLOSED"}',
       'issue view 641 --json state,labels': '{"state":"OPEN","labels":[]}',
     });

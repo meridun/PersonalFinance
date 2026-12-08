@@ -2,7 +2,7 @@
 
 This is the *why* behind the prompts. Read it once; the prompts are self-contained after that.
 
-> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`ff49cd6`**
+> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`402b152`**
 > (2026-12-07; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
 > re-sync, read model-repo's `CHANGELOG.md` Porting notes since the pin, then diff its `sdlc/`,
 > `test/sdlc.test.mjs`, `test/fixtures/`, `.github/agents/sdlc-worker.agent.md`,
@@ -493,9 +493,10 @@ or unknown lane labels routes to a human instead of being interpreted.
   idempotent and deconflict themselves; the filesystem does not. The per-machine lock covers
   git/worktree/artifact maintenance and nothing else, and *held* means skip, never abort.
 - **`worktree-sweep` — reap what is provably done.** A tree is removed only when it is **clean**
-  *and* **done** — branch gone, PR merged, or issue closed. Ancestry is deliberately not a signal:
-  a branch just cut from the default branch has no commits and is its ancestor while a worker is
-  mid-pass. An open issue carrying `sdlc:wip` is a live claim and is never swept, and an
+  *and* **done** — branch gone, ancestry-merged, PR merged at the branch's current tip, or issue
+  closed. Ancestry counts only for a branch that was pushed: a branch just cut from the default
+  branch has no commits and is its ancestor while a worker is mid-pass, so a fresh unpushed
+  branch is never swept. An open issue carrying `sdlc:wip` is a live claim and is never swept, and an
   unreadable issue state fails closed; dirty or still-active trees are left and reported with a
   reason; an unreadable tree is treated as dirty and fails closed. The match is the destructive
   path's safety boundary: a worktree is a candidate only when its resolved path is exactly
