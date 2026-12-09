@@ -114,6 +114,32 @@ def test_unknown_name_lists_the_available_names(tmp_path):
     ('currency_symbol = ","\nthousands_separator = ","\n',
      "currency_symbol must differ from thousands_separator"),
     ('negative_parentheses = "yes"\n', "negative_parentheses must"),
+    ('amount_decimals = 0\n', "amount_decimals must be an integer from 1 to 9"),
+    ('amount_decimals = 10\n', "amount_decimals must be an integer from 1 to 9"),
+    ('amount_decimals = true\n', "amount_decimals must be an integer from 1 to 9"),
+    ('amount_decimals = "6"\n', "amount_decimals must be an integer from 1 to 9"),
+    ('amount_decimals = 3\n', "amount_decimals = 3 needs thousands_separator"),
+    ('skip_rows_where = "Type"\n', "skip_rows_where must be a table"),
+    ('skip_rows_where = { column = "Type", ends_with = ["x"], regex = ["y"] }\n',
+     r"skip_rows_where: unknown key\(s\) 'regex' - allowed: column, equals, starts_with, "
+     "ends_with"),
+    ('skip_rows_where = { ends_with = ["x"] }\n', "skip_rows_where column must be"),
+    ('skip_rows_where = { column = 0, ends_with = ["x"] }\n', "skip_rows_where column must be"),
+    ('skip_rows_where = { column = " ", ends_with = ["x"] }\n', "skip_rows_where column must"),
+    ('skip_rows_where = { column = "Type" }\n',
+     "skip_rows_where needs at least one of equals, starts_with, ends_with"),
+    ('skip_rows_where = { column = "Type", ends_with = [] }\n',
+     "skip_rows_where.ends_with must be a non-empty list of up to 50 text values"),
+    ('skip_rows_where = { column = "Type", equals = "x" }\n',
+     "skip_rows_where.equals must be a non-empty list"),
+    ('skip_rows_where = { column = "Type", starts_with = [1] }\n',
+     "skip_rows_where.starts_with entries must be"),
+    ('skip_rows_where = { column = "Type", starts_with = [" "] }\n',
+     "skip_rows_where.starts_with entries must be"),
+    ('skip_rows_where = { column = "Type", equals = ["' + "x" * 1001 + '"] }\n',
+     "skip_rows_where.equals entries must be"),
+    ("skip_rows_where = { column = \"Type\", equals = [" + ", ".join(['"x"'] * 51) + "] }\n",
+     "skip_rows_where.equals must be a non-empty list of up to 50 text values"),
 ])
 def test_invalid_profiles_are_refused(tmp_path, extra, match):
     path = write_profiles(tmp_path, SIGNED + extra)
@@ -131,6 +157,49 @@ def test_currency_format_keys_load(tmp_path):
     plain = csvfile.load_profile(write_profiles(tmp_path, SIGNED, "plain.toml"), "signed")
     assert (plain.currency_symbol, plain.thousands_separator, plain.negative_parentheses) == (
         None, None, False)
+
+
+def test_amount_decimals_loads(tmp_path):
+    six = csvfile.load_profile(write_profiles(tmp_path, SIGNED + "amount_decimals = 6\n"),
+                               "signed")
+    assert six.amount_decimals == 6
+    three = csvfile.load_profile(write_profiles(
+        tmp_path, SIGNED + 'amount_decimals = 3\nthousands_separator = ","\n', "three.toml"),
+        "signed")
+    assert (three.amount_decimals, three.thousands_separator) == (3, ",")
+    plain = csvfile.load_profile(write_profiles(tmp_path, SIGNED, "plain.toml"), "signed")
+    assert (plain.amount_decimals, plain.skip_rows_where) == (None, None)
+
+
+def test_skip_rows_where_loads(tmp_path):
+    path = write_profiles(tmp_path, SIGNED + 'skip_rows_where = { column = " TransName ", '
+                                             'ends_with = ["- Cash receipt", "- Cash '
+                                             'disbursement"] }\n')
+    rule = csvfile.load_profile(path, "signed").skip_rows_where
+    assert rule == csvfile.SkipRule(column="TransName",
+                                    ends_with=("- Cash receipt", "- Cash disbursement"))
+    by_position = csvfile.load_profile(write_profiles(
+        tmp_path, SIGNED + 'skip_rows_where = { column = 4, equals = ["A"], starts_with = '
+                           '["B"] }\n', "pos.toml"), "signed").skip_rows_where
+    assert by_position == csvfile.SkipRule(column=4, equals=("A",), starts_with=("B",))
+
+
+def test_skip_rows_where_header_name_needs_a_header(tmp_path):
+    text = ('[profile.x]\nheader = false\ndate = 1\ndate_format = "%Y"\ndescription = 2\n'
+            'amount = 3\npositive_means = "in"\n'
+            'skip_rows_where = { column = "Type", equals = ["x"] }\n')
+    with pytest.raises(csvfile.ProfileError,
+                       match="skip_rows_where column names a header column but header = false"):
+        csvfile.load_profile(write_profiles(tmp_path, text), "x")
+
+
+def test_skip_rule_messages_never_echo_patterns(tmp_path):
+    secret = "Private Pattern Text"
+    for extra in (f'skip_rows_where = {{ column = "Type", ends_with = ["{secret}"], bad = 1 }}\n',
+                  f'skip_rows_where = {{ column = "Type", equals = ["{secret}", 5] }}\n'):
+        with pytest.raises(csvfile.ProfileError) as info:
+            csvfile.load_profile(write_profiles(tmp_path, SIGNED + extra), "signed")
+        assert secret not in str(info.value)
 
 
 @pytest.mark.parametrize("text,match", [
@@ -342,3 +411,113 @@ def test_key_with_and_without_an_id():
     assert csvfile.dedup_key(row, -101, 0) != first
     with_id = csvfile.Row(**{**row.__dict__, "txn_id": "R-9"})
     assert csvfile.dedup_key(with_id, -100, 0) == "csv:id:R-9"
+
+
+# --- parser: skip_rows_where --------------------------------------------------------------
+
+TYPED = "Date,Description,Amount,Type\n"
+
+
+def skipping(**match):
+    return profile(skip_rows_where=csvfile.SkipRule(column="Type", **match))
+
+
+@pytest.mark.parametrize("match,kept", [
+    (dict(equals=["Mirror"]), ["a", "c", "d"]),
+    (dict(starts_with=["Mir"]), ["a", "c"]),
+    (dict(ends_with=["copy"]), ["a", "b", "c"]),
+    (dict(equals=["Mirror"], ends_with=["copy"]), ["a", "c"]),
+])
+def test_each_match_kind_skips(match, kept):
+    st = parse(TYPED + "2026-01-05,a,-1.00,Fund\n2026-01-05,b,-1.00,Mirror\n"
+                       "2026-01-06,c,-2.00,\n2026-01-07,d,-3.00,Mirror copy\n",
+               skipping(**{k: tuple(v) for k, v in match.items()}))
+    assert [r.description for r in st.rows] == kept
+    assert st.skipped == 4 - len(kept)
+
+
+def test_matching_is_case_sensitive_and_cells_are_stripped():
+    st = parse(TYPED + "2026-01-05,a,-1.00,mirror\n2026-01-05,b,-1.00,  Mirror  \n",
+               skipping(equals=("Mirror",)))
+    assert [r.description for r in st.rows] == ["a"] and st.skipped == 1
+
+
+def test_skip_column_may_be_the_description_column():
+    prof = profile(skip_rows_where=csvfile.SkipRule(column="Description",
+                                                    ends_with=("- Cash receipt",)))
+    st = parse(HEADER + "2026-01-05,Purchase - Cash receipt,1.00\n2026-01-05,Purchase,1.00\n",
+               prof)
+    assert [r.description for r in st.rows] == ["Purchase"] and st.skipped == 1
+
+
+def test_skip_column_by_position():
+    prof = profile(skip_rows_where=csvfile.SkipRule(column=4, equals=("Mirror",)))
+    st = parse(TYPED + "2026-01-05,a,-1.00,Mirror\n2026-01-05,b,-1.00,Fund\n", prof)
+    assert [r.description for r in st.rows] == ["b"] and st.skipped == 1
+
+
+@pytest.mark.parametrize("column,match", [
+    ("Kind", "skip_rows_where column 'Kind' is missing from the header row"),
+    (9, r"skip_rows_where column #9 is missing \(the file has 4 columns\)"),
+])
+def test_missing_skip_column_is_refused(column, match):
+    prof = profile(skip_rows_where=csvfile.SkipRule(column=column, equals=("Mirror",)))
+    with pytest.raises(csvfile.CsvError, match=match):
+        parse(TYPED + "2026-01-05,a,-1.00,Fund\n", prof)
+
+
+@pytest.mark.parametrize("bad,match", [
+    ("2026-01-05,b,-1.00,Mirror,extra\n", r"data row 2 \(line 3\): has 5 fields, expected 4"),
+    ("2026-01-05," + "x" * 1001 + ",-1.00,Mirror\n",
+     r"data row 2 \(line 3\): a field is longer than 1000"),
+])
+def test_malformed_skipped_row_refuses_the_file(bad, match):
+    with pytest.raises(csvfile.CsvError, match=match):
+        parse(TYPED + "2026-01-05,a,-1.00,Fund\n" + bad, skipping(equals=("Mirror",)))
+
+
+def test_skipped_rows_values_are_not_validated():
+    st = parse(TYPED + "not-a-date,,1.5e3,Mirror\n2026-01-05,a,-1.00,Fund\n",
+               skipping(equals=("Mirror",)))
+    assert [(r.ordinal, r.description) for r in st.rows] == [(2, "a")] and st.skipped == 1
+
+
+def test_ordinals_stay_the_files_data_row_numbers():
+    with pytest.raises(csvfile.CsvError, match=r"data row 3 \(line 4\), date column 'Date'"):
+        parse(TYPED + "2026-01-05,a,-1.00,Fund\n2026-01-05,b,-1.00,Mirror\n"
+                      "bad,c,-1.00,Fund\n", skipping(equals=("Mirror",)))
+
+
+def test_every_row_skipped_is_refused():
+    with pytest.raises(csvfile.CsvError,
+                       match=r"every data row \(2\) is skipped by skip_rows_where - nothing "
+                             "imported"):
+        parse(TYPED + "2026-01-05,a,-1.00,Mirror\n2026-01-06,b,-1.00,Mirror\n",
+              skipping(equals=("Mirror",)))
+
+
+def test_skipped_count_is_zero_without_the_key():
+    assert parse(HEADER + "2026-01-05,a,-1.00\n").skipped == 0
+
+
+def test_skipped_rows_take_no_part_in_the_repeated_id_check():
+    prof = profile(id="Ref", skip_rows_where=csvfile.SkipRule(column="Type",
+                                                              equals=("Mirror",)))
+    st = parse("Date,Description,Amount,Type,Ref\n2026-01-05,a,-1.00,Fund,R1\n"
+               "2026-01-05,a,-1.00,Mirror,R1\n", prof)
+    assert [r.txn_id for r in st.rows] == ["R1"]
+
+
+def test_skip_refusals_never_echo_cells():
+    secret = "Private Payee Name"
+    with pytest.raises(csvfile.CsvError) as info:
+        parse(TYPED + f"2026-01-05,{secret},-1.00,{secret}\n",
+              skipping(equals=(secret,)))
+    assert secret not in str(info.value)
+
+
+def test_example_investment_profile_uses_both_keys():
+    prof = csvfile.load_profile(REPO / "profiles.example.toml", "example-investment")
+    assert prof.amount_decimals == 6
+    assert prof.skip_rows_where == csvfile.SkipRule(
+        column="TransName", ends_with=("- Cash receipt", "- Cash disbursement"))

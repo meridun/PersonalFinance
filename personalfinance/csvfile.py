@@ -25,6 +25,10 @@ through a named **mapping profile** from the owner's private TOML file (outside 
     currency_symbol = "$"         # optional: amounts such as "$1,250.00" (prefix only) ...
     thousands_separator = ","     # ... strict grouping; the other of "," / "." is the decimal
     negative_parentheses = true   # ... and "(12.34)" means -12.34 (default false)
+    amount_decimals = 6           # optional: every amount has exactly 6 places; extra zeros
+                                  # dropped (3 needs thousands_separator)
+    skip_rows_where = { column = "Type", ends_with = ["- Cash receipt"] }
+                                  # optional: leave rows out (equals / starts_with / ends_with)
 
 The whole file is validated, not only the named profile. A file that does not match its profile
 is refused whole (:class:`CsvError`); messages name the row and column and never echo a
@@ -32,7 +36,8 @@ description, an id or an account identifier.
 
 **Dedup key.** With an ``id`` column: ``csv:id:<id>``. Without one:
 ``csv:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>``, ``<n>`` the
-0-based occurrence of that triple in the file, in file order. Its limits are documented in
+0-based occurrence of that triple among the kept rows (those ``skip_rows_where`` does not leave
+out), in file order. Its limits are documented in
 ``docs/Architecture.md`` (Ingest, CSV).
 """
 
@@ -59,15 +64,19 @@ MAX_FIELD_CHARS = 1000
 MAX_ID_LENGTH = ofx.MAX_FITID_LENGTH
 MAX_PROFILES_BYTES = 1024 * 1024
 MAX_SKIP_ROWS = 1000
+MAX_AMOUNT_DECIMALS = 9
+MAX_SKIP_MATCHES = 50
 _SHOWN = 40
 
 COLUMN_KEYS = ("date", "amount", "debit", "credit", "description", "payee", "id",
                "account_id_column")
-FORMAT_KEYS = ("currency_symbol", "thousands_separator", "negative_parentheses")
+FORMAT_KEYS = ("currency_symbol", "thousands_separator", "negative_parentheses",
+               "amount_decimals")
 PROFILE_KEYS = ("encoding", "delimiter", "skip_rows", "header", "date_format", "positive_means",
-                "currency", "account_id_cell") + COLUMN_KEYS + FORMAT_KEYS
+                "currency", "account_id_cell", "skip_rows_where") + COLUMN_KEYS + FORMAT_KEYS
 POSITIVE_MEANS = ("in", "out")
 THOUSANDS_SEPARATORS = (",", ".")
+SKIP_MATCH_KEYS = ("equals", "starts_with", "ends_with")
 MAX_SYMBOL_CHARS = 3
 
 Column = str | int
@@ -103,6 +112,22 @@ class Profile:
     currency_symbol: str | None = None
     thousands_separator: str | None = None
     negative_parentheses: bool = False
+    amount_decimals: int | None = None
+    skip_rows_where: SkipRule | None = None
+
+
+@dataclass(frozen=True)
+class SkipRule:
+    """``skip_rows_where``: a row is left out when its ``column`` cell (trimmed and sanitised)
+    equals, starts with or ends with any listed text; case-sensitive, no patterns."""
+    column: Column
+    equals: tuple[str, ...] = ()
+    starts_with: tuple[str, ...] = ()
+    ends_with: tuple[str, ...] = ()
+
+    def matches(self, value: str) -> bool:
+        return (value in self.equals or any(value.startswith(p) for p in self.starts_with)
+                or any(value.endswith(p) for p in self.ends_with))
 
 
 @dataclass(frozen=True)
@@ -121,6 +146,7 @@ class Row:
 class CsvStatement:
     rows: tuple[Row, ...]
     acct_id: str | None = field(repr=False, default=None)
+    skipped: int = 0
 
     @property
     def account_tail(self) -> str | None:
@@ -271,6 +297,17 @@ def _profile(where: str, name: str, table: dict) -> Profile:
     if thousands is not None and thousands not in THOUSANDS_SEPARATORS:
         raise fail('thousands_separator must be "," or "." (the other one is then the decimal '
                    "separator)")
+    amount_decimals = table.get("amount_decimals")
+    if amount_decimals is not None:
+        if isinstance(amount_decimals, bool) or not isinstance(amount_decimals, int) or not (
+                1 <= amount_decimals <= MAX_AMOUNT_DECIMALS):
+            raise fail(f"amount_decimals must be an integer from 1 to {MAX_AMOUNT_DECIMALS}")
+        if amount_decimals == 3 and thousands is None:
+            raise fail("amount_decimals = 3 needs thousands_separator, so that a value such as "
+                       "1,000 cannot be misread as 1.000")
+    skip_rule = table.get("skip_rows_where")
+    if skip_rule is not None:
+        skip_rule = _skip_rule(fail, skip_rule, header)
     symbol = table.get("currency_symbol")
     if symbol is not None:
         if not isinstance(symbol, str) or not 1 <= len(symbol) <= MAX_SYMBOL_CHARS:
@@ -289,8 +326,50 @@ def _profile(where: str, name: str, table: dict) -> Profile:
         account_id_column=columns["account_id_column"], account_id_cell=cell,
         encoding=encoding, delimiter=delimiter, skip_rows=skip_rows, header=header,
         currency_symbol=symbol, thousands_separator=thousands,
-        negative_parentheses=negative_parentheses,
+        negative_parentheses=negative_parentheses, amount_decimals=amount_decimals,
+        skip_rows_where=skip_rule,
     )
+
+
+def _skip_rule(fail, value, header: bool) -> SkipRule:
+    """The validated ``skip_rows_where`` table; messages never echo the match texts."""
+    if not isinstance(value, dict):
+        raise fail('skip_rows_where must be a table such as { column = "Type", ends_with = '
+                   '["..."] }')
+    unknown = set(value) - {"column", *SKIP_MATCH_KEYS}
+    if unknown:
+        raise fail(f"skip_rows_where: unknown key(s) {_keys(unknown)} - allowed: column, "
+                   f"{', '.join(SKIP_MATCH_KEYS)}")
+    column = value.get("column")
+    if isinstance(column, bool) or not isinstance(column, (str, int)):
+        raise fail("skip_rows_where column must be a header name (text) or a 1-based column "
+                   "position")
+    if isinstance(column, int):
+        if column < 1:
+            raise fail("skip_rows_where column must be a 1-based column position (1 or more)")
+    else:
+        if not column.strip():
+            raise fail("skip_rows_where column must not be blank")
+        if not header:
+            raise fail("skip_rows_where column names a header column but header = false - "
+                       "use a position")
+        column = column.strip()
+    lists: dict[str, tuple[str, ...]] = {}
+    for key in SKIP_MATCH_KEYS:
+        if key not in value:
+            continue
+        entries = value[key]
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SKIP_MATCHES:
+            raise fail(f"skip_rows_where.{key} must be a non-empty list of up to "
+                       f"{MAX_SKIP_MATCHES} text values")
+        if any(not isinstance(e, str) or not e.strip() or len(e) > MAX_FIELD_CHARS
+               for e in entries):
+            raise fail(f"skip_rows_where.{key} entries must be non-blank text of at most "
+                       f"{MAX_FIELD_CHARS} characters")
+        lists[key] = tuple(entries)
+    if not lists:
+        raise fail(f"skip_rows_where needs at least one of {', '.join(SKIP_MATCH_KEYS)}")
+    return SkipRule(column=column, **lists)
 
 
 # --- parser -------------------------------------------------------------------------------
@@ -309,6 +388,22 @@ def _column_label(column: Column) -> str:
 
 def _blank(record: list[str]) -> bool:
     return all(not f.strip() for f in record)
+
+
+def _resolve_column(role: str, column: Column, header: list[str] | None, width: int) -> int:
+    """The 0-based index of ``column`` (a 1-based position or a header name) for ``role``."""
+    if isinstance(column, int):
+        if column > width:
+            raise CsvError(f"{role} column {_column_label(column)} is missing (the file has "
+                           f"{width} columns)")
+        return column - 1
+    hits = [i for i, h in enumerate(header or []) if h == column]
+    if not hits:
+        raise CsvError(f"{role} column {_column_label(column)} is missing from the header row")
+    if len(hits) > 1:
+        raise CsvError(f"{role} column {_column_label(column)} is ambiguous (it occurs "
+                       f"{len(hits)} times in the header row)")
+    return hits[0]
 
 
 def parse(data: bytes, profile: Profile) -> CsvStatement:
@@ -362,25 +457,15 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
     roles = {key: getattr(profile, key) for key in COLUMN_KEYS}
     index: dict[str, int] = {}
     for role, column in roles.items():
-        if column is None:
-            continue
-        if isinstance(column, int):
-            if column > width:
-                raise CsvError(f"{role} column {_column_label(column)} is missing (the file has "
-                               f"{width} columns)")
-            index[role] = column - 1
-        else:
-            hits = [i for i, h in enumerate(header or []) if h == column]
-            if not hits:
-                raise CsvError(f"{role} column {_column_label(column)} is missing from the "
-                               "header row")
-            if len(hits) > 1:
-                raise CsvError(f"{role} column {_column_label(column)} is ambiguous (it occurs "
-                               f"{len(hits)} times in the header row)")
-            index[role] = hits[0]
+        if column is not None:
+            index[role] = _resolve_column(role, column, header, width)
     clash = [r for r, i in index.items() if list(index.values()).count(i) > 1]
     if clash:
         raise CsvError(f"the profile maps {', '.join(clash)} to the same column")
+    rule = profile.skip_rows_where
+    skip_at = (_resolve_column("skip_rows_where", rule.column, header, width)
+               if rule is not None else None)
+    left_out = 0
 
     formatted = (profile.currency_symbol is not None or profile.thousands_separator is not None
                  or profile.negative_parentheses)
@@ -391,6 +476,9 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
             raise CsvError(f"{loc}: has {len(record)} fields, expected {width}")
         if any(len(f) > MAX_FIELD_CHARS for f in record):
             raise CsvError(f"{loc}: a field is longer than {MAX_FIELD_CHARS} characters")
+        if skip_at is not None and rule.matches(_clean(record[skip_at]) or ""):
+            left_out += 1  # checked for shape only: its values are never read
+            continue
 
         def cell(role: str, record: list[str] = record) -> str:
             return record[index[role]].strip()
@@ -456,6 +544,9 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
                         amount_text=amount_text, negate=negate, description=description,
                         payee=payee, txn_id=txn_id))
 
+    if not rows:
+        raise CsvError(f"every data row ({left_out}) is skipped by skip_rows_where - nothing "
+                       "imported")
     ids = Counter(r.txn_id for r in rows if r.txn_id is not None)
     repeated = {i for i, n in ids.items() if n > 1}
     if repeated:
@@ -463,7 +554,7 @@ def parse(data: bytes, profile: Profile) -> CsvStatement:
         raise CsvError(f"{len(repeated)} transaction id(s) occur more than once in this file "
                        f"(data rows {', '.join(ordinals)}) - the ids are not unique, so the file "
                        "cannot be imported safely")
-    return CsvStatement(rows=tuple(rows), acct_id=acct_id)
+    return CsvStatement(rows=tuple(rows), acct_id=acct_id, skipped=left_out)
 
 
 # --- dedup key ----------------------------------------------------------------------------

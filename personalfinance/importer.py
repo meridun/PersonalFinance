@@ -921,13 +921,16 @@ def _record_statement_balance(conn: sqlite3.Connection, acct: sqlite3.Row, batch
             f"statement balance {old} {currency} - the stored value is kept")
 
 
-def _csv_rows(statement: csvfile.CsvStatement, currency: str) -> list[dict]:
-    """Validated rows with their dedup keys; any bad amount refuses the whole file."""
+def _csv_rows(statement: csvfile.CsvStatement, currency: str,
+              amount_decimals: int | None = None) -> list[dict]:
+    """Validated rows with their dedup keys; any bad amount refuses the whole file.
+    ``amount_decimals`` is the profile's declared place count (None: the strict default)."""
     rows = []
     seen: Counter = Counter()
     for r in statement.rows:
         try:
-            amount_minor = money.parse_amount(r.amount_text, currency)
+            amount_minor = money.parse_amount(r.amount_text, currency,
+                                              decimals=amount_decimals)
         except money.MoneyError as exc:
             raise csvfile.CsvError(f"data row {r.ordinal} (line {r.line}), amount: {exc} - "
                                    "nothing imported") from None
@@ -973,10 +976,13 @@ def import_csv(
     matter; a malformed one is still refused). A file that does not match its profile raises
     :class:`csvfile.CsvError` with nothing written. A rebind note (``rebind_label`` /
     ``rebind_from``) on an ``unbound`` import is refused with nothing written.
+    ``skipped_rows`` is the number of rows the profile's ``skip_rows_where`` left out (in no
+    count), or None for an ``already_imported`` result, whose file is never parsed.
     """
     note = _rebind_note(rebind_account, rebind_label, rebind_from)
     path, acct, data, sha256, filename = _identify(conn, file_path, account)
     result = _new_result(acct, "csv", filename, sha256)
+    result["skipped_rows"] = None
     prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
     if prior is not None:
         return _already(conn, acct, result, prior)
@@ -990,7 +996,8 @@ def import_csv(
             f"but account {acct['name']!r} is {currency} - nothing imported"
         )
     statement = csvfile.parse(data, profile)
-    rows = _csv_rows(statement, currency)
+    result["skipped_rows"] = statement.skipped
+    rows = _csv_rows(statement, currency, profile.amount_decimals)
     dates = sorted(r["posted_on"] for r in rows)
     result.update(currency=currency, account_tail=statement.account_tail,
                   first_posted_on=dates[0], last_posted_on=dates[-1])

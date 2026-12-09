@@ -413,3 +413,115 @@ def test_single_binding_csv_account_never_reports_possible_duplicates(books, wri
                 account="Card")
     assert again["binding"] == "match" and again["counts"]["new"] == 1
     assert again["possible_duplicates"] == [] and again["rebind_note"] is None
+
+
+# --- amount_decimals and skip_rows_where (opt-in profile keys) ----------------------------
+
+INVEST = ("Date,FundName,TransName,Units,Amount,Price,Source\n"
+          "01/15/26,Cash,Investment Purchase - Cash receipt,0.000000,250.000000,1.000000,\n"
+          "01/15/26,EXAMPLE INDEX FD,Investment Purchase,2.500000,250.000000,100.000000,\n"
+          "02/03/26,EXAMPLE INDEX FD,Investment Withdrawal - Cash disbursement,0.000000,"
+          "-120.000000,96.000000,\n"
+          "02/03/26,EXAMPLE INDEX FD,Investment Withdrawal,-1.250000,-120.000000,96.000000,\n")
+SKIP_CASH = csvfile.SkipRule(column="TransName",
+                             ends_with=("- Cash receipt", "- Cash disbursement"))
+
+
+def invest_profile(**overrides):
+    return profile(date_format="%m/%d/%y", description="TransName", **overrides)
+
+
+def test_amount_decimals_import_exactly(books, write_csv):
+    padded = write_csv("padded.csv", HEADER + "2026-01-05,Deposit,250.000000\n"
+                                              "2026-01-06,Fee,-0.500000\n")
+    result = imp(books, padded, profile(amount_decimals=6))
+    assert result["counts"] == {"new": 2, "duplicate": 0, "conflict": 0}
+    assert [r[1] for r in txns(books)] == [25000, -50]
+    assert all(isinstance(r[1], int) for r in txns(books))
+    plain = write_csv("plain.csv", HEADER + "2026-01-05,Deposit,250.00\n2026-01-06,Fee,-0.50\n")
+    assert imp(books, plain)["counts"] == {"new": 0, "duplicate": 2, "conflict": 0}
+
+
+def test_amount_decimals_with_formatting(books, write_csv):
+    fmt = dict(currency_symbol="$", thousands_separator=",", amount_decimals=6)
+    imp(books, write_csv("f.csv", HEADER + '2026-01-05,Payroll,"$1,250.000000"\n'),
+        profile(**fmt))
+    pair = profile(amount=None, positive_means=None, debit="Out", credit="In", **fmt)
+    imp(books, write_csv("dc.csv", 'Date,Description,Out,In\n2026-01-06,Rent,"$1,000.000000",\n'
+                                   "2026-01-07,Refund,,$2.500000\n"), pair)
+    assert [r[1] for r in txns(books)] == [125000, -100000, 250]
+
+
+def test_amount_decimals_nonzero_padding_refused_whole(books, write_csv):
+    path = write_csv("bad.csv", HEADER + "2026-01-04,ok,1.000000\n2026-01-05,x,250.001000\n")
+    for dry_run in (True, False):
+        msg = refused(books, lambda d=dry_run: imp(books, path, profile(amount_decimals=6),
+                                                   dry_run=d), "refusing to round")
+        assert msg == ("data row 2 (line 3), amount: amount '250.001000' has 6 decimal places "
+                       "but USD has 2 - refusing to round - nothing imported")
+
+
+def test_amount_decimals_wrong_count_refused_whole(books, write_csv):
+    path = write_csv("bad.csv", HEADER + "2026-01-04,ok,1.000000\n2026-01-05,x,\"1,000\"\n")
+    msg = refused(books, lambda: imp(books, path, profile(amount_decimals=6)),
+                  "amount_decimals is 6")
+    assert msg.startswith("data row 2 (line 3), amount: ")
+
+
+@pytest.mark.parametrize("cell,account", [
+    ("250.000000", "Checking"), ('"1,000"', "Checking"), ("1.000", "Checking"),
+    ('"12,000"', "Yen"),
+])
+def test_padded_amounts_refused_without_the_key(books, write_csv, cell, account):
+    accounts.add_account(books, name="Yen", type="checking", currency="JPY")
+    path = write_csv("p.csv", HEADER + f"2026-01-05,x,{cell}\n")
+    refused(books, lambda: imp(books, path, account=account), "refusing to round")
+
+
+def test_skip_rows_where_end_to_end(books, write_csv):
+    path = write_csv("invest.csv", INVEST)
+    result = imp(books, path, invest_profile(amount_decimals=6, skip_rows_where=SKIP_CASH))
+    assert result["counts"] == {"new": 2, "duplicate": 0, "conflict": 0}
+    assert result["skipped_rows"] == 2
+    assert txns(books) == [("2026-01-15", 25000, "USD", "Investment Purchase"),
+                           ("2026-02-03", -12000, "USD", "Investment Withdrawal")]
+
+
+def test_skipped_rows_do_not_shift_occurrences(books, write_csv):
+    kept = "2026-01-05,Coffee,-1.00,Fund\n"
+    skip = "2026-01-05,Coffee,-1.00,Mirror\n"
+    prof = profile(skip_rows_where=csvfile.SkipRule(column="Type", equals=("Mirror",)))
+    head = "Date,Description,Amount,Type\n"
+    file_a = write_csv("a.csv", head + skip + kept + skip + kept + skip)
+    file_b = write_csv("b.csv", head + kept + kept)
+    a = imp(books, file_a, prof)
+    b = imp(books, file_b, prof, account="Card")
+    assert (a["counts"], a["skipped_rows"]) == ({"new": 2, "duplicate": 0, "conflict": 0}, 3)
+    assert (b["counts"], b["skipped_rows"]) == ({"new": 2, "duplicate": 0, "conflict": 0}, 0)
+    keys = {name: sorted(r[0] for r in books.execute(
+        "SELECT t.dedup_key FROM txn t JOIN account a USING (account_id) WHERE a.name = ?",
+        (name,)))
+        for name in ("Checking", "Card")}
+    assert keys["Checking"] == keys["Card"] and len(keys["Card"]) == 2
+    again = imp(books, write_csv("b2.csv", head + kept + kept + "\n"), prof)
+    assert again["counts"] == {"new": 0, "duplicate": 2, "conflict": 0}
+
+
+def test_skipped_rows_is_none_when_already_imported(books, write_csv):
+    path = write_csv("invest.csv", INVEST)
+    prof = invest_profile(amount_decimals=6, skip_rows_where=SKIP_CASH)
+    imp(books, path, prof)
+    again = imp(books, path, prof)
+    assert again["status"] == "already_imported" and again["skipped_rows"] is None
+
+
+def test_skipped_rows_zero_without_the_key(books, write_csv):
+    result = imp(books, write_csv("a.csv", HEADER + "2026-01-05,x,-1.00\n"))
+    assert result["skipped_rows"] == 0 and set(result["counts"]) == {"new", "duplicate",
+                                                                      "conflict"}
+
+
+def test_every_row_skipped_writes_nothing(books, write_csv):
+    path = write_csv("all.csv", "Date,Description,Amount,Type\n2026-01-05,x,-1.00,Mirror\n")
+    prof = profile(skip_rows_where=csvfile.SkipRule(column="Type", equals=("Mirror",)))
+    refused(books, lambda: imp(books, path, prof), "every data row")

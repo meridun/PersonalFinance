@@ -2,7 +2,10 @@
 
 * **Never float, never rounding.** :func:`parse_amount` converts with :class:`decimal.Decimal`
   and refuses text with more fractional digits than the currency has (``12.345`` USD) rather
-  than rounding it - an amount the engine cannot store exactly is an error, not a guess.
+  than rounding it - an amount the engine cannot store exactly is an error, not a guess. A
+  caller may instead declare an exact place count (a CSV profile's ``amount_decimals``): every
+  amount must then carry exactly that many places, and places beyond the currency's must be
+  zeros, which are dropped (``250.000000`` with 6 declared is 250.00 USD).
 * **One strict shape.** An optional leading ``+``/``-``, ASCII digits, and at most one decimal
   separator, which may be ``.`` or ``,`` (OFX allows either). No thousands separators, no
   exponents, no NaN/Infinity, no inner whitespace. ``.50`` and ``12.`` are accepted (some
@@ -59,19 +62,22 @@ def exponent(currency: str) -> int:
     return CURRENCY_EXPONENTS.get(currency, DEFAULT_EXPONENT)
 
 
-def parse_amount(text: str, currency: str) -> int:
+def parse_amount(text: str, currency: str, *, decimals: int | None = None) -> int:
     """``text`` as an exact integer number of ``currency`` minor units.
 
     Surrounding whitespace is ignored; everything else must match the strict shape in the
-    module docstring. Raises :class:`MoneyError` (a ``ValueError``) otherwise.
+    module docstring. With ``decimals``, the text must carry exactly that many decimal places
+    and any beyond the currency's must be zeros. Raises :class:`MoneyError` (a
+    ``ValueError``) otherwise.
     """
-    return parse_scaled(text, exponent(currency), currency)
+    return parse_scaled(text, exponent(currency), currency, decimals=decimals)
 
 
-def parse_scaled(text: str, exp: int, unit: str) -> int:
+def parse_scaled(text: str, exp: int, unit: str, *, decimals: int | None = None) -> int:
     """``text`` as an exact integer number of ``10**-exp`` units, with the same strict shape,
     no-rounding rule and magnitude bound as :func:`parse_amount`; ``unit`` names the scale in
-    error messages (a currency code there)."""
+    error messages (a currency code there). ``decimals`` is the declared place count (see the
+    module docstring); None keeps the strict default."""
     if not isinstance(text, str):
         raise MoneyError(f"amount must be text, got {type(text).__name__}")
     stripped = text.strip()
@@ -89,6 +95,14 @@ def parse_scaled(text: str, exp: int, unit: str) -> int:
     if frac_only is not None:
         whole, frac = "0", frac_only
     frac = frac or ""
+    if decimals is not None:
+        if len(frac) != decimals:
+            raise MoneyError(
+                f"amount {stripped!r} has {len(frac)} decimal places but the profile's "
+                f"amount_decimals is {decimals}"
+            )
+        if decimals > exp and not frac[exp:].strip("0"):
+            frac = frac[:exp]
     if len(frac) > exp:
         raise MoneyError(
             f"amount {stripped!r} has {len(frac)} decimal places but {unit} has {exp} - "

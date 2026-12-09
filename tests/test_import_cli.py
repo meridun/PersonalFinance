@@ -500,6 +500,25 @@ def test_profile_problems_are_one_error_line(pf, csv_setup, tmp_path, setup, mat
     assert rc == 1 and out == "" and match in err and err.count("\n") == 1
 
 
+def test_csv_import_prints_skipped_count(pf, csv_setup, tmp_path):
+    path, profiles = csv_setup
+    rc, out, err = pf("import", path, "--account", "Checking", "--profile", "bank",
+                      "--profiles-file", profiles, "--dry-run")
+    assert rc == 0, err
+    assert "skipped" not in out
+    profiles.write_text(CSV_PROFILES + 'skip_rows_where = { column = "Description", '
+                                       'equals = ["Monthly service fee"] }\n',
+                        encoding="utf-8")
+    rc, out, err = pf("import", path, "--account", "Checking", "--profile", "bank",
+                      "--profiles-file", profiles)
+    assert rc == 0, err
+    assert "new 2, duplicate 0, conflict 0" in out
+    assert "  skipped 1 (skip_rows_where)\n" in out
+    rc, out, err = pf("import", path, "--account", "Checking", "--profile", "bank",
+                      "--profiles-file", profiles, "--json")
+    assert json.loads(out)["skipped_rows"] is None  # already imported, never parsed
+
+
 def test_csv_without_profile_is_refused_with_a_hint(pf, csv_setup):
     path, _ = csv_setup
     rc, out, err = pf("import", path, "--account", "Checking")

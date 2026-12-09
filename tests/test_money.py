@@ -166,3 +166,46 @@ def test_unformat_amount_never_echoes_an_over_long_text():
 def test_unformat_then_parse_scaled_is_exact(text, minor):
     value = money.parse_scaled(money.unformat_amount(text, **USD_FMT), 2, "USD")
     assert value == minor and isinstance(value, int)
+
+
+# --- declared place count (a CSV profile's amount_decimals) -------------------------------
+
+@pytest.mark.parametrize("text,currency", [
+    ("1,000", "USD"), ("1.000", "USD"), ("12,000", "JPY"), ("250.000", "USD"),
+    ("250.000000", "USD"),
+])
+def test_default_still_refuses_grouping_like_amounts(text, currency):
+    with pytest.raises(money.MoneyError, match="refusing to round"):
+        money.parse_amount(text, currency)
+
+
+@pytest.mark.parametrize("text,currency,decimals,minor", [
+    ("250.000000", "USD", 6, 25000),
+    ("-0.000000", "USD", 6, 0),
+    ("-12.340000", "USD", 6, -1234),
+    ("1.2340", "KWD", 4, 1234),
+    ("1500.000", "JPY", 3, 1500),
+])
+def test_declared_decimals_drop_zero_extra_places(text, currency, decimals, minor):
+    value = money.parse_amount(text, currency, decimals=decimals)
+    assert value == minor and type(value) is int
+
+
+def test_declared_decimals_refuse_nonzero_extra_digit():
+    with pytest.raises(money.MoneyError,
+                       match=r"'250.001000' has 6 decimal places but USD has 2 - refusing to "
+                             "round"):
+        money.parse_amount("250.001000", "USD", decimals=6)
+
+
+@pytest.mark.parametrize("text", ["1,000", "250", "250.00", "250.0000000", "12."])
+def test_declared_decimals_refuse_other_place_counts(text):
+    with pytest.raises(money.MoneyError, match="the profile's amount_decimals is 6"):
+        money.parse_amount(text, "USD", decimals=6)
+
+
+def test_declared_decimals_at_or_below_exponent_only_pin_count():
+    assert money.parse_amount("12.34", "USD", decimals=2) == 1234
+    assert money.parse_scaled("1.5", 2, "USD", decimals=1) == 150
+    with pytest.raises(money.MoneyError, match="amount_decimals is 2"):
+        money.parse_amount("12.3", "USD", decimals=2)

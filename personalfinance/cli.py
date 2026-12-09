@@ -535,6 +535,8 @@ def _print_import(result: dict) -> None:
     counts = result["counts"]
     print(f"  new {counts['new']}, duplicate {counts['duplicate']}, "
           f"conflict {counts['conflict']}")
+    if result.get("skipped_rows"):
+        print(f"  skipped {result['skipped_rows']} (skip_rows_where)")
     print(f"  categorized {result['categorized']}")
     note = result.get("rebind_note")
     if note:
