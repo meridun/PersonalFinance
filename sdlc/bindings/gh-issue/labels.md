@@ -24,6 +24,7 @@ The `gh-issue` binding's marker substrate: every `stage:*` / `sdlc:*` / `priorit
 | `priority:future` | `#c2e0c6` | Claimed last. |
 | `blocked` | `#d876e3` | *(derived, optional)* Has an **open native blocker**. Written by `sdlc deps --apply` from the dependency edges; never read by the machine. |
 | `ready` | `#0e8a16` | *(derived, optional)* Has dependency edges and every blocker is closed. Complements `blocked`; same derivation. |
+| `superseded` | `#cfd3d7` | *(optional — only for a docs-supersession guard)* A human sets it on an issue a later issue replaced, with a `Superseded by #N` pointer, so a guard can require docs to cite the terminal issue. Nothing in the pipeline reads it. A guard keyed on it is dormant until the label exists. |
 
 ## Blocking: native issue dependencies are the source of truth
 
@@ -122,6 +123,9 @@ gh label create "priority:future"   --color c2e0c6 --description "Claimed last" 
 # optional readiness axis — DERIVED from native issue dependencies by `sdlc deps --apply`
 gh label create "blocked" --color d876e3 --description "Has an open native blocker (derived — edit the dependency, not the label)" --force
 gh label create "ready"   --color 0e8a16 --description "Every native blocker closed (derived)" --force
+
+# optional — only for a docs-supersession guard; the guard is dormant until this label exists
+# gh label create "superseded" --color cfd3d7 --description "Replaced by a later issue (see its Superseded by #N pointer)" --force
 ```
 
 No dispatcher-lock issue exists in this model: there is no dispatcher singleton. Overlapping

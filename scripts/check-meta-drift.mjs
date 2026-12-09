@@ -32,15 +32,21 @@
  *   8. A doc's optional-key list falling out of step with the optional keys in
  *      the template sdlc/PROFILE.md (`PROFILE_OPTIONAL_KEY_DOCS`: the adoption
  *      guide's table, the gh-issue worked example, the Composability profile
- *      skeleton). A missing doc or region counts as missing every key. When the
- *      instance profile .sdlc/PROFILE.md exists, every key in its Required and
- *      Optional tables must also be defined in the template's tables, and every
- *      key in the template's Required table must have a non-empty Value in the
- *      instance profile (`unboundRequiredKeys`).
+ *      skeleton). A missing doc or region counts as missing every key. The worked
+ *      example profiles (`PROFILE_EXAMPLE_DOCS`) must name every Required and
+ *      Optional key in their `## Keys` section; an example whose `binding`
+ *      directory and file are both absent is skipped (a fork that declined that
+ *      binding carries neither). When the instance profile
+ *      .sdlc/PROFILE.md exists, every key in any of its key tables (`findKeyTables`)
+ *      must also be defined in the template's tables, every key in the template's
+ *      Required table must have a Value in the instance profile that is neither
+ *      empty nor only a `<placeholder>` (`unboundRequiredKeys`), and no key table may
+ *      sit outside its Required and Optional tables (`extraKeyTables`).
  *   9. The copied tree losing its instance neutrality (`instanceNeutralityErrors`):
- *      any text file under sdlc/ (`.md`, `.mjs`, `.json`) naming a machine path
- *      (`INSTANCE_PATH_RE`: a Windows or WSL drive path, a Git Bash `/c/Users/`
- *      or `/c/Program Files` path, `/home/<x>`, `/Users/<x>`, `~/`) or a literal
+ *      any text file under sdlc/ (`readSdlcTextFiles`: every file without a NUL in
+ *      its first 8000 bytes) naming a machine path (`INSTANCE_PATH_RE`: a Windows,
+ *      WSL or Git Bash drive path, an absolute POSIX path under a machine root such
+ *      as `/opt/`, `/home/<x>`, `/Users/<x>`, `~/`, a UNC path) or a literal
  *      `.github/` path. sdlc/PROFILE.md depends
  *      on the profile mode: when .sdlc/PROFILE.md exists, sdlc/PROFILE.md is the
  *      template, so it is scanned too and every Value cell of its Required and
@@ -48,6 +54,10 @@
  *      (`nonBlankTemplateValues`). When .sdlc/PROFILE.md does not exist,
  *      sdlc/PROFILE.md is the fork's filled profile (filled in place) and is
  *      exempt from both checks. Every other file under sdlc/ is always scanned.
+ *  10. An undefined key under sdlc/ (`undefinedKeyRefs`): every `<UPPER_CASE>`
+ *      placeholder in a text file under sdlc/ must be a key of the template
+ *      sdlc/PROFILE.md's Required or Optional table, or one of the generic
+ *      `NON_KEY_PLACEHOLDERS`. Lower-case placeholders (`<issue#>`) are not keys.
  *
  * Intentionally dumb: line counts + a reference regex, no markdown parsing.
  *
@@ -200,22 +210,29 @@ export function extractProfileRequiredKeys(profileText) {
   return extractProfileKeyRows(profileText, 'Required').flatMap((r) => r.keys);
 }
 
-/** Keys named in the instance profile's Required/Optional tables that the template's lack. */
+/** Keys named in any key table of the instance profile (`findKeyTables`) that the template's lack. */
 export function extraInstanceKeys(templateText, instanceText) {
   const defined = new Set([
     ...extractProfileRequiredKeys(templateText),
     ...extractProfileOptionalKeys(templateText),
   ]);
-  const named = [...extractProfileRequiredKeys(instanceText), ...extractProfileOptionalKeys(instanceText)];
+  const named = findKeyTables(instanceText).flatMap((t) => t.rows.flatMap((row) => row.keys));
   return [...new Set(named)].filter((key) => !defined.has(key));
 }
 
-/** Keys of the template's Required table with no row, or an empty Value, in the instance profile. */
+// An unbound instance Value: empty, or only one `<…>` placeholder, optionally in one pair of
+// backticks (rule 8).
+const PLACEHOLDER_ONLY_RE = /^(?:|<[^<>]*>|`<[^<>`]*>`)$/;
+
+/**
+ * Keys of the template's Required table with no row in any key table of the instance profile, or
+ * whose Value there is empty or only a placeholder (`PLACEHOLDER_ONLY_RE`).
+ */
 export function unboundRequiredKeys(templateText, instanceText) {
   const bound = new Set(
-    ['Required', 'Optional']
-      .flatMap((label) => extractProfileKeyRows(instanceText, label))
-      .filter((row) => row.value !== '')
+    findKeyTables(instanceText)
+      .flatMap((t) => t.rows)
+      .filter((row) => !PLACEHOLDER_ONLY_RE.test(row.value))
       .flatMap((row) => row.keys),
   );
   return extractProfileRequiredKeys(templateText).filter((key) => !bound.has(key));
@@ -237,12 +254,33 @@ export function nonBlankTemplateValues(templateText) {
 //     or backslash, then a path character, end of line, whitespace, a quote, a paren or `<`/`>`;
 //   - a Git Bash drive path into a well-known root, `/c/Users/` or `/c/Program Files`, at the
 //     start of a token (a bare one-letter segment such as a `/a/` regex is not flagged);
+//   - any other Git Bash drive path, `/<letter>/<dir>/`, at the start of a token: at least one
+//     full directory segment after the drive letter, so `/a/`, `GET /a/b` and `/v/1` stay clean;
 //   - a WSL drive path `/mnt/<letter>/`;
+//   - an absolute POSIX path under a machine root (`/opt/`, `/usr/`, `/var/`, `/etc/`, `/srv/`,
+//     `/root/`, `/mnt/`, `/media/`, `/Volumes/`, `/private/`, `/workspace(s)/`, `/snap/`, `/nix/`)
+//     at the start of a token; `/usr/bin/env` (the portable shebang) is exempt, and `/tmp/`,
+//     `/dev/`, `/proc/`, `/sys/`, `/run/` are machine-neutral and not flagged;
 //   - a `/home/<x>` or `/Users/<x>` home directory;
 //   - a `~/` home-relative path;
+//   - a UNC path, `\\host\share` or `//host/share` (the slash form only at the start of a token,
+//     so `https://`, `file:///` and a `// comment` stay clean);
 //   - a literal `.github/` or `.github\` path.
-export const INSTANCE_PATH_RE =
-  /(?<![A-Za-z0-9])[A-Za-z]:[\\/](?=[A-Za-z0-9_.~%$-]|$|[\s'"`()<>])|(?<=^|[\s'"`(<[=])\/[A-Za-z]\/(?:Users\/|Program Files)|(?<![\w.~/-])\/mnt\/[A-Za-z]\/|(?<![\w.~/-])\/(?:home|Users)\/(?=[A-Za-z0-9_.-])|(?<![\w~])~\/|\.github[\\/]/g;
+export const INSTANCE_PATH_RE = new RegExp(
+  [
+    String.raw`(?<![A-Za-z0-9])[A-Za-z]:[\\/](?=[A-Za-z0-9_.~%$-]|$|[\s'"${'`'}()<>])`,
+    String.raw`(?<=^|[\s'"${'`'}(<[=])\/[A-Za-z]\/(?:Users\/|Program Files)`,
+    String.raw`(?<=^|[\s'"${'`'}(<[=])\/[A-Za-z]\/[A-Za-z0-9_.~%$-]+\/`,
+    String.raw`(?<![\w.~/-])\/mnt\/[A-Za-z]\/`,
+    String.raw`(?<![\w.~/-])\/(?:opt|usr(?!\/bin\/env\b)|var|etc|srv|root|mnt|media|Volumes|private|workspaces?|snap|nix)\/(?=[A-Za-z0-9_.-])`,
+    String.raw`(?<![\w.~/-])\/(?:home|Users)\/(?=[A-Za-z0-9_.-])`,
+    String.raw`(?<![\w~])~\/`,
+    String.raw`(?<![\\\w])\\\\[A-Za-z0-9_.$-]+\\[A-Za-z0-9_.$-]+`,
+    String.raw`(?<=^|[\s'"${'`'}(<[=])\/\/[A-Za-z0-9_.$-]+\/[A-Za-z0-9_.$-]+`,
+    String.raw`\.github[\\/]`,
+  ].join('|'),
+  'g',
+);
 
 /**
  * Rule 9 errors for the files under sdlc/: `sdlcFiles` is `{ path, text }` with repo-relative
@@ -275,6 +313,147 @@ export function instanceNeutralityErrors(sdlcFiles, hasInstanceProfile) {
     }
   }
   return errors;
+}
+
+// Bytes inspected for a NUL when deciding whether a file is text (git's heuristic).
+const TEXT_SNIFF_BYTES = 8000;
+
+/** True when `buffer` is text: no NUL byte in its first 8000 bytes (rule 9 and rule 10). */
+export function isTextContent(buffer) {
+  return !buffer.subarray(0, TEXT_SNIFF_BYTES).includes(0);
+}
+
+/**
+ * `{ path, text }` for every text file (`isTextContent`) under `sdlcDir`, recursively, sorted by
+ * path; `path` is POSIX and relative to `root` (rules 9 and 10).
+ */
+export async function readSdlcTextFiles(sdlcDir, root) {
+  const files = [];
+  for (const file of await listFilesDeep(sdlcDir, () => true)) {
+    const buffer = await fs.readFile(file);
+    if (isTextContent(buffer)) {
+      files.push({ path: path.relative(root, file).split(path.sep).join('/'), text: buffer.toString('utf8') });
+    }
+  }
+  return files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+// Upper-case `<NAME>` placeholders used under sdlc/ that are generic wording, not profile keys
+// (rule 10). Anything else in `<UPPER_CASE>` form must be a key of the template sdlc/PROFILE.md.
+export const NON_KEY_PLACEHOLDERS = ['KEY', 'N', 'LANE', 'OUTCOME', 'ASSOCIATION'];
+
+const KEY_REF_RE = /<([A-Z][A-Z0-9_]*)>/g;
+
+/**
+ * Rule 10: `{ path, line, key }` (1-based line) for every `<KEY>` in `sdlcFiles` that is neither
+ * a key of the template's Required/Optional tables nor in `NON_KEY_PLACEHOLDERS`. Code spans are
+ * not stripped: a key inside code is still a key.
+ */
+export function undefinedKeyRefs(sdlcFiles, templateText) {
+  const defined = new Set([
+    ...extractProfileRequiredKeys(templateText),
+    ...extractProfileOptionalKeys(templateText),
+    ...NON_KEY_PLACEHOLDERS,
+  ]);
+  const refs = [];
+  for (const { path: rel, text } of sdlcFiles ?? []) {
+    String(text ?? '')
+      .split(/\r?\n/)
+      .forEach((line, i) => {
+        for (const m of line.matchAll(KEY_REF_RE)) {
+          if (!defined.has(m[1])) {
+            refs.push({ path: rel, line: i + 1, key: m[1] });
+          }
+        }
+      });
+  }
+  return refs;
+}
+
+/** Key rows (`{ keys, value }`, as `extractProfileKeyRows`) of the table rows in `tableLines`. */
+function keyRowsOf(tableLines) {
+  const rows = [];
+  for (const line of tableLines) {
+    const cells = splitTableRow(line);
+    const keys = [...(cells[1] ?? '').matchAll(/`([A-Z][A-Z0-9_]*)`/g)].map((m) => m[1]);
+    if (keys.length > 0) {
+      rows.push({ keys, value: (cells[2] ?? '').trim() });
+    }
+  }
+  return rows;
+}
+
+/**
+ * Every key table in `text` (rule 8): a Markdown table whose header row's first cell, trimmed and
+ * compared case-insensitively, is `Key`. A table ends at the first non-table line. Returns
+ * `{ line, rows }` per table, `line` being the 1-based line of its header row.
+ */
+export function findKeyTables(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const tables = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!isTableRow(lines[i]) || (i > 0 && isTableRow(lines[i - 1]))) {
+      continue; // not the first row of a table
+    }
+    let end = i;
+    while (end < lines.length && isTableRow(lines[end])) {
+      end++;
+    }
+    if ((splitTableRow(lines[i])[1] ?? '').trim().toLowerCase() === 'key') {
+      tables.push({ line: i + 1, rows: keyRowsOf(lines.slice(i, end)) });
+    }
+    i = end - 1;
+  }
+  return tables;
+}
+
+/** 1-based line of the first table row after the first line starting with `label`, or -1. */
+function labelledTableLine(lines, label) {
+  const at = lines.findIndex((l) => l.startsWith(label));
+  if (at === -1) {
+    return -1;
+  }
+  const row = lines.findIndex((l, i) => i > at && isTableRow(l));
+  return row === -1 ? -1 : row + 1;
+}
+
+/**
+ * Rule 8: 1-based header lines of the key tables in a profile other than the Required and
+ * Optional tables (the first table after each of those lines, as `extractProfileKeyRows` reads).
+ */
+export function extraKeyTables(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const known = new Set([labelledTableLine(lines, 'Required'), labelledTableLine(lines, 'Optional')]);
+  return findKeyTables(text)
+    .map((t) => t.line)
+    .filter((line) => !known.has(line));
+}
+
+// Worked example profiles whose `## Keys` section must name every Required and Optional key of
+// the template sdlc/PROFILE.md (rule 8, issue #108). Same region shape as
+// `PROFILE_OPTIONAL_KEY_DOCS`, plus `binding`: the directory of the binding the example is for.
+export const PROFILE_EXAMPLE_DOCS = [
+  { path: 'docs/Development_SdlcProfileExample.md', binding: 'sdlc/bindings/gh-issue', start: /^## Keys\s*$/, end: /^## / },
+  { path: 'docs/Development_SdlcProfileExample_AdoFeature.md', binding: 'sdlc/bindings/ado-feature', start: /^## Keys\s*$/, end: /^## / },
+  { path: 'docs/Development_SdlcProfileExample_AdoPbi.md', binding: 'sdlc/bindings/ado-pbi', start: /^## Keys\s*$/, end: /^## / },
+];
+
+/**
+ * Whether rule 8 checks a worked example. A fork that declined a binding carries neither the
+ * binding directory nor its example, so that example is skipped. An example present without its
+ * binding is still checked, and so is a missing example whose binding is present.
+ */
+export function exampleDocApplies({ docExists, bindingExists }) {
+  return docExists || bindingExists;
+}
+
+async function pathExists(rel) {
+  try {
+    await fs.access(path.join(ROOT, ...rel.split('/')));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `{ line, match }` (1-based line) for every rule-9 instance path in `text`. */
@@ -640,9 +819,36 @@ async function main() {
     const unbound = unboundRequiredKeys(templateText, instanceText);
     if (unbound.length > 0) {
       errors.push(
-        `.sdlc/PROFILE.md: required key(s) ${unbound.join(', ')} have no row or an empty Value ` +
-          "(rule 8). Bind every key of the template's Required table.",
+        `.sdlc/PROFILE.md: required key(s) ${unbound.join(', ')} have no row, or a Value that is ` +
+          "empty or only a <placeholder> (rule 8). Bind every key of the template's Required table.",
       );
+    }
+    for (const line of extraKeyTables(instanceText)) {
+      errors.push(
+        `.sdlc/PROFILE.md:${line}: a key table outside the Required and Optional tables (rule 8). ` +
+          'Keep every key in those two tables.',
+      );
+    }
+  }
+  if (templateText !== null) {
+    const allKeys = [...extractProfileRequiredKeys(templateText), ...optionalKeys];
+    for (const doc of PROFILE_EXAMPLE_DOCS) {
+      let text = null;
+      try {
+        text = await fs.readFile(path.join(ROOT, ...doc.path.split('/')), 'utf8');
+      } catch {
+        // Missing file — its region is absent, so every key counts as missing.
+      }
+      if (!exampleDocApplies({ docExists: text !== null, bindingExists: await pathExists(doc.binding) })) {
+        continue;
+      }
+      const missing = missingOptionalKeys(allKeys, text === null ? null : extractKeyRegion(text, doc));
+      if (missing.length > 0) {
+        errors.push(
+          `${doc.path}: its ## Keys section misses ${missing.join(', ')} (rule 8). ` +
+            'A worked example names every Required and Optional key of sdlc/PROFILE.md.',
+        );
+      }
     }
   }
   for (const doc of PROFILE_OPTIONAL_KEY_DOCS) {
@@ -663,12 +869,19 @@ async function main() {
 
   // Rule 9: the copied sdlc/ tree is instance-neutral; with an instance profile the template's
   // values are blank (without one, sdlc/PROFILE.md is the filled profile and is exempt).
-  const sdlcFiles = [];
-  for (const file of await listFilesDeep(SDLC_DIR, (n) => /\.(md|mjs|json)$/.test(n))) {
-    const rel = path.relative(ROOT, file).split(path.sep).join('/');
-    sdlcFiles.push({ path: rel, text: await fs.readFile(file, 'utf8') });
-  }
+  const sdlcFiles = await readSdlcTextFiles(SDLC_DIR, ROOT);
   errors.push(...instanceNeutralityErrors(sdlcFiles, instanceText !== null));
+
+  // Rule 10: every <KEY> under sdlc/ is a key of the template sdlc/PROFILE.md (unreadable
+  // template: already reported by rule 8).
+  if (templateText !== null) {
+    for (const ref of undefinedKeyRefs(sdlcFiles, templateText)) {
+      errors.push(
+        `${ref.path}:${ref.line}: names <${ref.key}>, which is not a key of sdlc/PROFILE.md (rule 10). ` +
+          'Define the key in the template, or write the placeholder in lower case (e.g. <issue#>).',
+      );
+    }
+  }
 
   if (errors.length > 0) {
     console.error('Meta-drift check failed:\n');

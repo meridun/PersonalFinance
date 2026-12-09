@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   cavemanHookMatchesL1,
   CLARIFICATION_MARKER,
@@ -8,6 +11,7 @@ import {
   CLARIFICATION_MENTION_ANCHOR,
   exceedsLineCap,
   extraInstanceKeys,
+  extraKeyTables,
   extractKeyRegion,
   extractProfileKeyRows,
   extractProfileOptionalKeys,
@@ -19,16 +23,25 @@ import {
   filesMissingMarker,
   findIndexEolViolations,
   findInstancePaths,
+  findKeyTables,
   instanceNeutralityErrors,
+  isTextContent,
   L1_LINE_CAP,
   missingOptionalKeys,
+  NON_KEY_PLACEHOLDERS,
   nonBlankTemplateValues,
+  PROFILE_EXAMPLE_DOCS,
+  exampleDocApplies,
   PROFILE_OPTIONAL_KEY_DOCS,
+  readSdlcTextFiles,
   referenceSources,
   SKILL_LINE_CAP,
   splitTableRow,
   unboundRequiredKeys,
+  undefinedKeyRefs,
 } from '../scripts/check-meta-drift.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const RULE = 'Terse by default. No recap unless asked.';
 const l1 = `# L1\n\n## Tone\n\nx\n\n## Caveman mode\n\nTerse by default. No recap\nunless asked.\nWired as a hook.\n\n## graphify\n\ny\n`;
@@ -318,6 +331,7 @@ test('findInstancePaths flags Git Bash, WSL, home-relative, bare-drive and .gith
     ['(C:\\)', 'C:\\'],
     ['<C:/>', 'C:/'],
     ['see .github\\agents\\verifier.agent.md', '.github\\'],
+    ['/c/work/acme', '/c/work/'],
   ];
   for (const [line, match] of cases) {
     assert.deepEqual(findInstancePaths(line), [{ line: 1, match }], line);
@@ -325,7 +339,7 @@ test('findInstancePaths flags Git Bash, WSL, home-relative, bare-drive and .gith
   const nonMatches = [
     'https://x', 'file:///x', 'note: /x', 'a:b', '1:/', 'a/b/c', 'x~/y',
     'use /a/ as regex', 'GET /a/b', 'split(/a/)', "'/x/'", 'the /x/ flag', 'endpoint /v/1',
-    '/c/work/acme', 'x/c/Users/y',
+    'x/c/Users/y',
   ];
   for (const line of nonMatches) {
     assert.deepEqual(findInstancePaths(line), [], line);
@@ -346,11 +360,14 @@ test('extractProfileKeyRows keeps an escaped pipe in the Key cell from shifting 
   assert.deepEqual(nonBlankTemplateValues(text), ['A_KEY', 'B_KEY']);
 });
 
-test('unboundRequiredKeys names template Required keys missing or empty in the instance', () => {
-  const instance = TEMPLATE_FIXTURE.replace('| `BINDING` | |', '| `BINDING` | `gh-issue` |');
+test('unboundRequiredKeys names template Required keys missing, empty or placeholder-only in the instance', () => {
+  const instance = TEMPLATE_FIXTURE.replace('| `BINDING` | |', '| `BINDING` | `gh-issue` |').replace(
+    '| `PROJECT` | <project name> |',
+    '| `PROJECT` | acme |',
+  );
   assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, instance), []);
-  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, TEMPLATE_FIXTURE), ['BINDING']);
-  const dropped = instance.replace('| `PROJECT` | <project name> | name |\n', '');
+  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, TEMPLATE_FIXTURE), ['BINDING', 'PROJECT']);
+  const dropped = instance.replace('| `PROJECT` | acme | name |\n', '');
   assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, dropped), ['PROJECT']);
   assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, ''), ['BINDING', 'PROJECT']);
 });
@@ -392,13 +409,11 @@ test('rule 2 scans the instance profile, and its pf-* names resolve', async () =
   }
 });
 
-test('the live sdlc/ tree is instance-neutral and the template blank (rule 9)', () => {
-  const root = new URL('../sdlc/', import.meta.url);
-  const files = readdirSync(root, { recursive: true }).filter((f) => /\.(md|mjs|json)$/.test(f));
-  assert.ok(files.length > 10, files.join(','));
+test('the live sdlc/ tree is instance-neutral and the template blank (rule 9)', async () => {
+  const files = await readSdlcTextFiles(path.join(REPO_ROOT, 'sdlc'), REPO_ROOT);
+  assert.ok(files.length > 10, files.map((f) => f.path).join(','));
   for (const f of files) {
-    const hits = findInstancePaths(readFileSync(new URL(f.split('\\').join('/'), root), 'utf8'));
-    assert.deepEqual(hits, [], `sdlc/${f}`);
+    assert.deepEqual(findInstancePaths(f.text), [], f.path);
   }
   const template = readFileSync(new URL('../sdlc/PROFILE.md', import.meta.url), 'utf8');
   assert.ok(extractProfileRequiredKeys(template).includes('REPO_PATH'));
@@ -412,4 +427,138 @@ test('the live .sdlc/PROFILE.md names no key the template lacks and binds every 
   assert.ok(extractProfileOptionalKeys(instance).includes('VERIFY_STANCE'));
   assert.deepEqual(extraInstanceKeys(read('sdlc/PROFILE.md'), instance), []);
   assert.deepEqual(unboundRequiredKeys(read('sdlc/PROFILE.md'), instance), []);
+});
+
+// Issue #108: guard-coverage gaps.
+
+test('findInstancePaths flags any Git Bash drive path, machine POSIX roots and UNC paths (#108)', () => {
+  const cases = [
+    ['/c/work/acme', '/c/work/'],
+    ['cd /opt/acme', '/opt/'],
+    ['\\\\srv\\share\\x', '\\\\srv\\share'],
+    ['//host/share', '//host/share'],
+    ['data in /var/lib/acme', '/var/'],
+  ];
+  for (const [line, match] of cases) {
+    assert.deepEqual(findInstancePaths(line), [{ line: 1, match }], line);
+  }
+  const nonMatches = [
+    '#!/usr/bin/env node', '/tmp/x', '/dev/null', '// a/b comment', 'https://h/x', 'file:///x',
+    'etc. and so on', 'a/opt/b',
+  ];
+  for (const line of nonMatches) {
+    assert.deepEqual(findInstancePaths(line), [], line);
+  }
+});
+
+test('isTextContent is false only when the first 8000 bytes hold a NUL', () => {
+  assert.equal(isTextContent(Buffer.from('plain text\n')), true);
+  assert.equal(isTextContent(Buffer.from([0x61, 0x00, 0x62])), false);
+  assert.equal(isTextContent(Buffer.concat([Buffer.alloc(8000, 0x61), Buffer.from([0])])), true);
+});
+
+test('readSdlcTextFiles reads every text file under sdlc/, and rule 9 flags their paths (AC 1)', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'meta-drift-'));
+  try {
+    mkdirSync(path.join(tmp, 'sdlc', 'lanes'), { recursive: true });
+    mkdirSync(path.join(tmp, 'sdlc', 'tools'), { recursive: true });
+    writeFileSync(path.join(tmp, 'sdlc', 'lanes', 'x.md'), 'clone to /c/work/acme\nthen cd /opt/acme\n');
+    writeFileSync(path.join(tmp, 'sdlc', 'tools', 'x.ps1'), 'Set-Location C:\\work\\x\n');
+    writeFileSync(path.join(tmp, 'sdlc', 'x.bin'), Buffer.from([0x43, 0x3a, 0x2f, 0x00, 0x01]));
+    const files = await readSdlcTextFiles(path.join(tmp, 'sdlc'), tmp);
+    assert.deepEqual(files.map((f) => f.path).sort(), ['sdlc/lanes/x.md', 'sdlc/tools/x.ps1']);
+    const errors = instanceNeutralityErrors(files, true);
+    assert.equal(errors.length, 3, errors.join('\n'));
+    assert.ok(errors.some((e) => e.startsWith('sdlc/lanes/x.md:1: names "/c/work/"')), errors.join('\n'));
+    assert.ok(errors.some((e) => e.startsWith('sdlc/lanes/x.md:2: names "/opt/"')), errors.join('\n'));
+    assert.ok(errors.some((e) => e.startsWith('sdlc/tools/x.ps1:1: names "C:\\"')), errors.join('\n'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('undefinedKeyRefs flags a <KEY> the template does not define (AC 2)', () => {
+  assert.deepEqual(NON_KEY_PLACEHOLDERS, ['KEY', 'N', 'LANE', 'OUTCOME', 'ASSOCIATION']);
+  const files = [
+    { path: 'sdlc/lanes/x.md', text: 'run <BINDING> then\nuse <NOT_A_KEY> and <DOCS_ROOT>' },
+    { path: 'sdlc/y.md', text: '<KEY> <N> <LANE> <OUTCOME> <ASSOCIATION> <issue#> <run-id> <MIGRATE_UP_CMD>' },
+  ];
+  assert.deepEqual(undefinedKeyRefs(files, TEMPLATE_FIXTURE), [
+    { path: 'sdlc/lanes/x.md', line: 2, key: 'NOT_A_KEY' },
+  ]);
+});
+
+test('the live sdlc/ tree names only template-defined <KEY>s (rule 10)', async () => {
+  const files = await readSdlcTextFiles(path.join(REPO_ROOT, 'sdlc'), REPO_ROOT);
+  const template = readFileSync(new URL('../sdlc/PROFILE.md', import.meta.url), 'utf8');
+  assert.ok(files.length > 10);
+  assert.deepEqual(undefinedKeyRefs(files, template), []);
+});
+
+const EXTRA_TABLE_INSTANCE = [
+  TEMPLATE_FIXTURE.replace('| `BINDING` | |', '| `BINDING` | `gh-issue` |').replace(
+    '| `PROJECT` | <project name> |',
+    '| `PROJECT` | acme |',
+  ),
+  '',
+  '## More keys',
+  '',
+  '| Key | Value |',
+  '|---|---|',
+  '| `SNEAKY_KEY` | x |',
+].join('\n');
+
+test('findKeyTables finds every table whose header starts with Key', () => {
+  const tables = findKeyTables(EXTRA_TABLE_INSTANCE);
+  assert.deepEqual(tables.map((t) => t.line), [5, 12, 21]);
+  assert.deepEqual(tables[2].rows, [{ keys: ['SNEAKY_KEY'], value: 'x' }]);
+  assert.deepEqual(findKeyTables(PROFILE_FIXTURE).map((t) => t.line), [5, 11]);
+});
+
+test('rule 8 flags an extra key table in the instance and reads its keys (AC 3)', () => {
+  assert.deepEqual(extraKeyTables(EXTRA_TABLE_INSTANCE), [21]);
+  assert.deepEqual(extraKeyTables(TEMPLATE_FIXTURE), []);
+  assert.deepEqual(extraInstanceKeys(TEMPLATE_FIXTURE, EXTRA_TABLE_INSTANCE), ['SNEAKY_KEY']);
+});
+
+test('rule 8 treats a placeholder-only Required value as unbound (AC 3)', () => {
+  const bound = EXTRA_TABLE_INSTANCE;
+  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, bound), []);
+  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, bound.replace('| `PROJECT` | acme |', '| `PROJECT` | <x> |')), ['PROJECT']);
+  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, bound.replace('| `PROJECT` | acme |', '| `PROJECT` | `<x>` |')), ['PROJECT']);
+  assert.deepEqual(unboundRequiredKeys(TEMPLATE_FIXTURE, bound.replace('| `PROJECT` | acme |', '| `PROJECT` | `node <x>/y` |')), []);
+});
+
+test('the live example profiles name every template key (rule 8, AC 4)', () => {
+  const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
+  const template = read('sdlc/PROFILE.md');
+  const keys = [...extractProfileRequiredKeys(template), ...extractProfileOptionalKeys(template)];
+  assert.deepEqual(PROFILE_EXAMPLE_DOCS.map((d) => d.path), [
+    'docs/Development_SdlcProfileExample.md',
+    'docs/Development_SdlcProfileExample_AdoFeature.md',
+    'docs/Development_SdlcProfileExample_AdoPbi.md',
+  ]);
+  // A fork that declined a binding carries neither its directory nor its example: skip those.
+  const here = (p) => existsSync(new URL(`../${p}`, import.meta.url));
+  const applies = PROFILE_EXAMPLE_DOCS.filter((d) =>
+    exampleDocApplies({ docExists: here(d.path), bindingExists: here(d.binding) }),
+  );
+  assert.ok(applies.length > 0, 'no worked example applies');
+  for (const doc of applies) {
+    const missing = missingOptionalKeys(keys, extractKeyRegion(read(doc.path), doc));
+    assert.deepEqual(missing, [], `${doc.path} misses ${missing.join(', ')}`);
+  }
+  const doc = applies[applies.length - 1];
+  const dropped = read(doc.path).replace(/GARDEN_FINDINGS/g, 'GARDEN_X');
+  assert.deepEqual(missingOptionalKeys(keys, extractKeyRegion(dropped, doc)), ['GARDEN_FINDINGS']);
+});
+
+test('rule 8 skips a worked example only when its binding is absent too', () => {
+  assert.equal(exampleDocApplies({ docExists: false, bindingExists: false }), false);
+  assert.equal(exampleDocApplies({ docExists: true, bindingExists: false }), true);
+  assert.equal(exampleDocApplies({ docExists: false, bindingExists: true }), true);
+  assert.equal(exampleDocApplies({ docExists: true, bindingExists: true }), true);
+  for (const doc of PROFILE_EXAMPLE_DOCS) {
+    assert.match(doc.binding, /^sdlc\/bindings\/[a-z-]+$/);
+  }
 });

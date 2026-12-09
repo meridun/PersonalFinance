@@ -47,7 +47,7 @@ the point). Never spawn or delegate it. Skip this when `<VERIFY_STANCE>` is unbo
 - **Run the full suite yourself** — `<FULL_SUITE_CMD>` (not just the targeted files build ran; the
   point here is to catch regressions build's narrow run couldn't see), plus `<LINT_CMD>` (where
   bound to the ratchet: `<LINT_RATCHET_CMD>` passes **and** the branch's touched
-  files lint clean via `npx eslint <files>`) and any project-mandated extra gate (race detector, type-check, integration pass) — everything `<INVARIANTS>`
+  files lint clean with the linter `<LINT_CMD>` wraps, run on just those files) and any project-mandated extra gate (race detector, type-check, integration pass) — everything `<INVARIANTS>`
   and `<LANG_CONVENTIONS>` require. Diagnose failures rather than papering over them.
 - **Known environment limitations — honor them, don't re-derive them.** If the project's profile
   declares `<KNOWN_ENV_LIMITS>` (a gate that cannot run in this environment, its accepted
@@ -92,18 +92,11 @@ the point). Never spawn or delegate it. Skip this when `<VERIFY_STANCE>` is unbo
     or a missing fixture), and the green. A stated exemption (behavior-preserving refactor,
     docs/config-only, not forceable by an automated test) is acceptable when it is true of the
     diff; an exemption the diff contradicts is a BOUNCE.
-  - **Re-prove at least one red yourself**, and any row whose recorded red looks unconvincing:
-    by **revert-run-restore** in the worktree — take the implementation back to its pre-change
-    state with the test left in place, run the named test, confirm it fails on its assertion,
-    then restore. Precondition: `git status --porcelain -- <impl files>` is empty — **no**
-    uncommitted change to those files, whoever made it (an uncommitted edit you did not create
-    is never discarded, per README tree hygiene: skip the re-proof for that row and say so).
-    Revert files that existed before the change by reverse-applying their diff
-    (`git diff $(git merge-base HEAD origin/<DEFAULT_BRANCH>)..HEAD -- <pre-existing impl files> | git apply -R`);
-    files the change **created** are left out of that command — reverse-applying would delete
-    them, and the test would then fail on an import — and are instead edited down to a stub
-    that loads and returns a neutral value. Restore with `git checkout HEAD -- <impl files>`
-    and confirm `git status --porcelain -- <impl files>` is empty again. This is validation, not a fix — nothing from it is committed. A test
+  - **Re-prove at least one red yourself**, and any row whose recorded red looks unconvincing,
+    by **revert-run-restore** in the worktree (the procedure in the README,
+    *Revert-run-restore*). When its precondition fails because of an uncommitted edit you did
+    not create, skip the re-proof for that row and say so. This is validation, not a fix —
+    nothing from it is committed. A test
     that stays green without the implementation is a **BOUNCE → build** (failure class: test
     does not exercise the change).
   - A ledger that exists but omits a behavior-changing criterion with no exemption → **BOUNCE →
@@ -112,19 +105,16 @@ the point). Never spawn or delegate it. Skip this when `<VERIFY_STANCE>` is unbo
     build**, ledger or no ledger — except on the no-branch fallback, where build has no branch
     to add it to: there verify writes the missing test itself and commits it to the host branch,
     as above.
-  - **No ledger at all** is grandfathered only when the item provably predates the rule or
-    never passed through build: there is **no build ADVANCE comment** (built outside the
-    pipeline), or build's newest ADVANCE comment has **neither** a baseline section **nor** a
-    ledger (written under the old prompt). Then do not bounce for the missing section:
-    establish the red yourself for each criterion's test by revert-run-restore, record the
-    results in your report, and bounce only for a test that fails to go red. On this path you
-    state the exemptions yourself — a criterion that is a behavior-preserving refactor,
+  - **No ledger at all** is accepted only when the item never passed through build: there is
+    **no build ADVANCE comment** (built outside the pipeline). Then do not bounce for the
+    missing section: establish the red yourself for each criterion's test by revert-run-restore,
+    record the results in your report, and bounce only for a test that fails to go red. On this
+    path you state the exemptions yourself — a criterion that is a behavior-preserving refactor,
     docs/config-only, or not forceable by an automated test (and walked in your real run
-    instead) is recorded as exempt with the reason, not bounced for lacking a test. A build ADVANCE
-    that carries a baseline section but no ledger was written under this rule and skipped it →
-    **BOUNCE → build** (failure class: missing red evidence). The no-branch fallback (code already on `<DEFAULT_BRANCH>`) cannot
-    revert shipped code in place — record "red not demonstrable, change already merged" per
-    criterion instead.
+    instead) is recorded as exempt with the reason, not bounced for lacking a test. Any build
+    ADVANCE without a ledger → **BOUNCE → build** (failure class: missing red evidence). The
+    no-branch fallback (code already on `<DEFAULT_BRANCH>`) cannot revert shipped code in place —
+    record "red not demonstrable, change already merged" per criterion instead.
 - **Acceptance-criteria drift check.** Read the `### Acceptance criteria snapshot` in design's
   **newest** ADVANCE comment (`history`) and compare it with the current `## Acceptance criteria`
   section, ignoring checkbox state (workers may tick boxes) and whitespace-only reflow.
@@ -144,14 +134,11 @@ the point). Never spawn or delegate it. Skip this when `<VERIFY_STANCE>` is unbo
   weakened). Record the result either way: "no pre-existing test weakened", or each finding with
   the plan line that authorizes it. A test change that tightens or extends an existing test is
   not a finding.
-- **Grandfathering for both checks — narrow, never a bypass.** If design's newest ADVANCE
-  comment has no AC snapshot (design ran before the rule, or intake's already-built floor
-  bypassed design), record the AC check as "not applicable: no queued-gate snapshot
-  (<reason>)" and do not bounce for it. A plan with no *Pre-existing test changes* line is read
-  as `none`, with one exception: when design's newest ADVANCE predates the rule (it has no
-  snapshot), judge each test finding against the plan's prose instead and report it without
-  bouncing. A missing snapshot exempts only these, and only when design's newest ADVANCE lacks
-  it — nothing build does can cause that.
+- **Already-built floor for both checks — narrow, never a bypass.** When intake's
+  already-built floor routed the item past design, there is no design ADVANCE and so no AC
+  snapshot: record the AC check as "not applicable: no queued-gate snapshot (already-built
+  floor)" and do not bounce for it. A plan with no *Pre-existing test changes* line is read as
+  `none`. Only that routing exempts the AC check — nothing build does can cause it.
 - **Check the diff against the issue body's `## Implementation plan`** — the reviewed plan is the
   spec; an unexplained deviation (files touched outside the plan with no ADVANCE-comment
   rationale) is a BOUNCE.
@@ -200,13 +187,12 @@ against the remote.
   software is a half-done verify; behavior bugs hide where unit tests don't look.
 - **Green is only evidence if it was red first.** Verify checks build's Red-green ledger and
   re-proves at least one red by reverting the implementation in the worktree and restoring it.
-  Items that provably predate the rule or never passed through build (no build ADVANCE, or one
-  with neither baseline nor ledger) are not bounced for the missing section — verify establishes
-  the red itself. A build ADVANCE with a baseline but no ledger is a bounce.
+  Items that never passed through build (no build ADVANCE) are not bounced for the missing
+  ledger — verify establishes the red itself. A build ADVANCE without a ledger is a bounce.
 - **The spec and the existing tests are fixed.** Verify compares `## Acceptance criteria` to the
   snapshot in design's newest ADVANCE and reviews the diff for weakened pre-existing tests;
-  either change the plan does not name is a bounce. Items whose design ADVANCE carries no
-  snapshot are recorded not applicable, never bounced for it.
+  either change the plan does not name is a bounce. Items routed past design by intake's
+  already-built floor have no snapshot; they are recorded not applicable, never bounced for it.
 - **Prior work is re-checked, not trusted.** An existing report — green or not, current HEAD or
   not — is re-run, never skipped on (README WORK); a trusted human's rewind comment says where to
   look first. Evidence that the work already shipped (merged PR) → PARK with the evidence for a

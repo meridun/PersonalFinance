@@ -52,8 +52,11 @@ wherever this prompt passes the key on, including each worker prompt.
 Mint a **run-id** for this cycle (e.g. `dispatch-<yyyymmdd-hhmm>-<4 random hex>`) and pass it to
 every worker; workers use it in their claims.
 
-> If `<TOKEN_TOOL>` is set for this project, prefix every git/tracker command with it (it compacts output
-> when it has a matching filter and passes through unchanged otherwise). Otherwise ignore.
+> `<TOKEN_TOOL>` (a shell-output compactor) is handled per the mode the profile binds; the
+> worker agent's definition file describes both modes. **Explicit-prefix mode:** prefix every
+> git and tracker command with it (it compacts output when it has a matching filter and passes
+> through unchanged otherwise). **Transparent-wrapper mode:** the shell already routes those
+> commands through it, so call them bare and never prefix them. Unbound: ignore.
 
 ### The dispatcher never
 
@@ -231,14 +234,18 @@ eligible until a human cuts an edge). Auto-repair covers only the unambiguous ma
 lint is never repaired by automation.
 
 For each `sdlc:wip` item, `lock-age` gives the lock's owner and age from **server-side
-evidence** (the binding says which — never a whole-item modified stamp, which any edit resets;
+evidence** (the binding says which — never a whole-item modified stamp as the age itself, which
+any edit resets, though a binding may fall back to one as described under *Unprovable age*;
 gh-issue: the `=== gate ===` section or `sdlc gate`, each LIVE/REAP line ending `owner <run-id>`,
 or `owner unknown` when no trusted live claim can be read):
 
 - **Claim younger than 2 hours → live worker.** Leave it; the issue is simply ineligible this cycle.
   Do not abort the run.
-- **Unprovable age** (the binding can find no server-side record of when the lock was taken) →
-  leave the item and record it — never reap on unprovable age.
+- **Unprovable age** → leave the item and record it — never reap on unprovable age. Age is
+  unprovable when the binding has no server stamp that is never earlier than the lock was taken.
+  A binding's fallback stamp of that kind (gh-issue: `updatedAt`, used when the timeline has no
+  `labeled` event for the lock) counts as provable: it can only understate the age, so a reap on
+  it comes later, never earlier.
 - **Claim older than 2 hours → `reap`, verify-before-write.** The snapshot may be stale under
   concurrent dispatchers: another run may have already reaped this issue and a new worker claimed
   it since. So immediately before writing, re-run `lock-age` against live data. Still ≥2h →

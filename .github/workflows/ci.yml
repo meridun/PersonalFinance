@@ -20,8 +20,13 @@ jobs:
       - run: ruff check .
       - run: pytest
 
-  checks:
-    runs-on: ubuntu-latest
+  matrix:
+    # Windows too: line endings and Windows hosts motivated several fixes (model-repo #108).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,3 +41,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: npm test
+  # Branch protection on dev requires one status check named `checks`. The matrix legs report as
+  # `matrix (<os>)`, so this job is the single stable name: it passes only when every leg passed.
+  checks:
+    if: always()
+    needs: matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every matrix leg to pass
+        if: needs.matrix.result != 'success'
+        run: exit 1
