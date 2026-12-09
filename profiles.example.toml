@@ -35,11 +35,24 @@
 #                     then groups of 3), and the other one becomes the decimal separator
 #   negative_parentheses optional, default false: "(12.34)" means -12.34; applied before
 #                     positive_means, and refused in a debit or credit column
+#   amount_decimals   optional, 1 to 9: the exact number of decimal places EVERY amount carries,
+#                     for exports that pad, e.g. 250.000000; places beyond the currency's must
+#                     be zeros (250.001000 is still refused). Applied after the three keys
+#                     above. WARNING: do not set it for a file whose amounts may carry
+#                     thousands grouping (1,000) unless thousands_separator is declared; the
+#                     value 3 is refused without thousands_separator.
+#   skip_rows_where   optional: leave rows out by one column's value, as
+#                     { column = "Type", equals = [...], starts_with = [...], ends_with = [...] }
+#                     with at least one list; case-sensitive, verbatim, a row matching any
+#                     entry is skipped. Skipped rows are checked only for field count and
+#                     length (their values are not validated), are in no count, and are
+#                     reported as "skipped". Not to be confused with skip_rows.
 #
 # Amounts are read exactly (no floats, no rounding). Thousands separators, a currency symbol
 # and parentheses are read only when the profile opts in with the three keys above; otherwise
-# an amount is a plain decimal. A file that does not match its profile is refused whole and
-# nothing is written.
+# an amount is a plain decimal, and more decimal places than the currency has are refused
+# unless amount_decimals declares them. A file that does not match its profile is refused
+# whole and nothing is written.
 #
 # Account binding: with account_id_column or account_id_cell, the identifier is bound to the
 # account by a keyed fingerprint (never stored raw), as for OFX. Without one, --account is the
@@ -53,7 +66,8 @@
 #       so a row is never doubled);
 #   (b) a description the institution changes between exports (pending then posted, trailing
 #       reference numbers) imports the row again;
-#   (c) two genuinely identical rows differ only by their position in the file;
+#   (c) two genuinely identical rows differ only by their position in the file (counted among
+#       the rows skip_rows_where keeps);
 #   (d) a repeated id inside one file is refused;
 #   (e) rows imported once from OFX and once from CSV never match each other.
 
@@ -95,3 +109,12 @@ positive_means = "in"
 currency_symbol = "$"
 thousands_separator = ","
 negative_parentheses = true
+
+[profile.example-investment]
+date = "Date"
+date_format = "%m/%d/%y"
+description = "TransName"
+amount = "Amount"                 # invented values such as "250.000000"
+positive_means = "in"
+amount_decimals = 6
+skip_rows_where = { column = "TransName", ends_with = ["- Cash receipt", "- Cash disbursement"] }

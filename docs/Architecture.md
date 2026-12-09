@@ -878,6 +878,37 @@ parentheses is applied before `positive_means` or the debit sign. Dedup keys has
 `amount_minor`, so a plain and a currency-formatted export of the same rows match. Without the
 keys a formatted amount is refused as before.
 
+`amount_decimals = <N>` (an integer from 1 to 9; opt-in, CSV only) declares that the export
+writes every amount with exactly N decimal places, as some investment-activity exports pad
+`250.000000`. With it, an amount with any other count is refused (naming `amount_decimals`),
+and places beyond the currency's must be zeros, which are dropped (`250.000000` with N = 6 is
+25000 USD minor units); a non-zero extra digit (`250.001000`) is still refused with "refusing
+to round". It applies after the format keys, to the plain text `unformat_amount` produced and
+in whichever column carries the amount, and never to a row `skip_rows_where` leaves out.
+Without the key nothing changes: the strict shape's decimal-places check is the only guard
+against a thousands-grouped whole amount read through a profile with no `thousands_separator`
+(`1,000` or `1.000` USD, `12,000` JPY is refused rather than read as 1.00 or 12), so OFX
+`TRNAMT`, balance snapshots, agent extraction and rules bounds never take a declared count.
+The exact count keeps that guard for every N but 3, because a single thousands group always
+has exactly 3 digits after its separator; `amount_decimals = 3` is therefore refused when the
+profiles file is checked unless `thousands_separator` is set, which fixes the decimal
+separator. Do not set the key for a file whose amounts may carry thousands grouping unless
+`thousands_separator` is declared.
+
+`skip_rows_where = { column = <header name or position>, equals = [...], starts_with = [...],
+ends_with = [...] }` (opt-in; not to be confused with `skip_rows`, the count of preamble
+records) leaves rows out by one column's value, for exports that list each event twice (a fund
+row and a mirror cash row). At least one list is required; each holds 1 to 50 non-blank texts.
+A row is left out when its cell, trimmed and sanitised like other cells, equals, starts with or
+ends with any entry: case-sensitive, compared verbatim, no regular expressions. The column may
+be the description column. A skipped row is checked only for its field count and field length,
+so a malformed file is still refused whole; its date, amount, description, id and account
+identifier are not read or validated. Skipped rows are dropped before de-duplication, so
+occurrence numbers count kept rows only and a file imports identically with or without
+unrelated skipped rows between them. The result carries `skipped_rows` (the number left out;
+None for an `already_imported` result, whose file is not parsed) beside `counts`, which they
+are in none of; the CLI prints `skipped <n> (skip_rows_where)` when it is above zero.
+
 The pipeline is the OFX one with these differences:
 
 - **Refused whole.** A required column missing or ambiguous, a row with the wrong number of
@@ -886,12 +917,16 @@ The pipeline is the OFX one with these differences:
   profile's format keys do not allow (a misplaced grouping character, an unbalanced
   parenthesis, another symbol, a parenthesised value that also has a sign), debit and credit
   both filled or both blank, a signed or parenthesised debit or credit, a blank required field,
-  a repeated id, a field over 1,000 characters, malformed quoting or no data rows: nothing is
+  a repeated id, a field over 1,000 characters, malformed quoting or no data rows; under
+  `amount_decimals`, an amount with another number of places or a non-zero extra digit; under
+  `skip_rows_where`, a skipped row with the wrong field count or an over-long field, a skip
+  column missing from the file, or every data row skipped: nothing is
   written, and the message names the data row, line and column but never echoes a description,
   id or account identifier.
 - **Dedup key.** With an id column, `csv:id:<id>`. Without one,
   `csv:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`, where `<n>` is the
-  0-based occurrence of that triple in the file, in file order, and normalisation is Unicode
+  0-based occurrence of that triple among the file's kept rows (those `skip_rows_where` does not
+  leave out), in file order, and normalisation is Unicode
   NFKC, case-fold, and whitespace collapsed. A hash key embeds date and amount, so it can only be
   `new` or `duplicate`; a `conflict` can come only from an id key. The key, not the file hash,
   is what lets an overlapping export re-import without duplicates.
