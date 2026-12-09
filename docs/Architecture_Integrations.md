@@ -1,8 +1,8 @@
 # Architecture — Integrations
 
 How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches and on hand-entered or backfilled balances are built; this page records the seam and the facts it was designed against
-(verified against the sibling repos on 2026-12-03).
+import batches and on hand-entered or backfilled balances are built; this page records the seam
+and the facts it was designed against (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
 
@@ -17,6 +17,26 @@ PersonalFinance stores **references only**, never another app's bytes or records
 The OFX importer also uses the seam internally: an account's statement-account fingerprint is
 an `external_ref` with `system='ofx'`, `ref_kind='acct_fingerprint'` (see
 [Architecture.md](Architecture.md#ingest)).
+
+## Cross-tool contract
+
+The canonical statement of how the sibling tools interoperate is FilingCabinet's
+[cross-tool interop contract][interop] (meridun/FilingCabinet#38). PersonalFinance's side of it:
+
+[interop]: https://github.com/meridun/FilingCabinet/blob/dev/docs/Architecture_Interop.md
+
+- **Document key.** A document is identified by sha256 over its raw file bytes (`importer.py`
+  hashes a statement file with `hashlib.sha256(data)`), the key the contract fixes for every
+  tool.
+- **References, exchanged as files.** PersonalFinance holds only references (`external_ref`).
+  Data crosses between tools through versioned files and the agent, never by reading another
+  tool's database.
+- **Every integration is optional.** The engine works with no sibling installed; without one,
+  no references are recorded.
+- **No calls.** The engine never calls a sibling app.
+- **No shared runtime.** Instance tooling never runs on another tool's interpreter or virtual
+  environment. The engine is stdlib-only, with no runtime dependencies and no PDF library, so an
+  instance-side script that needs one (a PDF reader, say) brings its own environment.
 
 ## FilingCabinet (document storage)
 
@@ -44,6 +64,12 @@ Status: **built for import batches and balance snapshots**; receipts on `txn` ar
 - **Lookup:** `pf batch lookup --batch N | --sha256 HEX` (MCP `import_batch_lookup`) traces a
   batch to its document and a document to its batch. A sha256 matches only a recorded
   reference, never the bare file hash.
+- **Resolve a sha256 to a path** (planned, not yet built). FilingCabinet's export manifest
+  ([meridun/FilingCabinet#39](https://github.com/meridun/FilingCabinet/issues/39)) and its
+  `locate <sha256>` lookup
+  ([meridun/FilingCabinet#40](https://github.com/meridun/FilingCabinet/issues/40)) are the
+  supported ways to turn a stored sha256 into a document's current path. Until they land, the
+  agent resolves it with FilingCabinet's own `find`.
 - **Order:** confirm filed by hash in FilingCabinet, record the reference, and only then clear
   the file from the inbox ([AGENTS.md](../AGENTS.md#filing-imported-statement-files)). The app
   never reads, moves or deletes inbox files for this.
