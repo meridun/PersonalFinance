@@ -80,7 +80,15 @@ only hashed; the batch identity is (document sha256, account), so one document h
 statements for several accounts imports once per account, and the batches share its hash. The
 rows are validated, must reconcile with any stated totals, are keyed ``ext:<hash of date,
 amount and normalised description>#<occurrence>``, and go through the same write transaction
-as ``format = 'extraction'`` with no account binding.
+as ``format = 'extraction'`` with no account binding. Dedup spans the account's batches, so a
+row a later statement repeats (an overlapping period, or a charge billed again with its original
+date and text) is a ``duplicate`` and not stored; ``reconciliation`` then says how many rows
+were not stored and what the stored rows sum to, and a warning names the owner's recovery,
+``add_missing`` (CLI only: ``pf import-extraction ... --add-missing``), which adds to the
+document's existing batch exactly the rows of a reconciled submission the batch lacks.
+
+Every result lists each row counted ``duplicate`` in ``duplicates`` (ordinal, date, amount,
+description and the matched ``txn_id``), whatever the format.
 """
 
 from __future__ import annotations
@@ -728,10 +736,11 @@ def _prior_batch(conn: sqlite3.Connection, sha256: str, fmt: str,
     twice). The lowest batch id wins."""
     if fmt != "extraction":
         return conn.execute(
-            "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ? "
-            "ORDER BY import_batch_id LIMIT 1", (sha256,)).fetchone()
+            "SELECT import_batch_id, imported_at, format, account_id FROM import_batch "
+            "WHERE source_sha256 = ? ORDER BY import_batch_id LIMIT 1", (sha256,)).fetchone()
     return conn.execute(
-        "SELECT import_batch_id, imported_at FROM import_batch WHERE source_sha256 = ? "
+        "SELECT import_batch_id, imported_at, format, account_id FROM import_batch "
+        "WHERE source_sha256 = ? "
         "AND (format <> 'extraction' OR account_id IS NULL OR account_id = ?) "
         "ORDER BY import_batch_id LIMIT 1", (sha256, account_id)).fetchone()
 
@@ -775,6 +784,8 @@ def _new_result(acct: sqlite3.Row, fmt: str, filename: str, sha256: str) -> dict
         "binding": None,
         "counts": {"new": 0, "duplicate": 0, "conflict": 0},
         "conflicts": [],
+        "duplicates": [],
+        "added": [],
         "date_range": None,
         "ledger_balance": None,
         "balance_parts": None,
@@ -849,6 +860,7 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
             elif (existing["posted_on"], existing["amount_minor"]) == (
                     row["posted_on"], row["amount_minor"]):
                 counts["duplicate"] += 1
+                result["duplicates"].append(_listed(row, existing["txn_id"]))
             else:
                 counts["conflict"] += 1
                 result["conflicts"].append({
@@ -887,6 +899,13 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
         conn.rollback()
         raise
     return result
+
+
+def _listed(row: dict, txn_id: int | None) -> dict:
+    """A ``duplicates`` / ``added`` entry: the incoming row and the txn it is stored as."""
+    return {"ordinal": row["ordinal"], "posted_on": row["posted_on"],
+            "amount_minor": row["amount_minor"], "description": row["description"],
+            "txn_id": txn_id}
 
 
 def _insert_investment(conn: sqlite3.Connection, txn_id: int, inv: dict, now: str) -> None:
@@ -1071,6 +1090,7 @@ def import_extraction(
     submission: Mapping,
     dry_run: bool = False,
     rules_file: str | Path | None = None,
+    add_missing: bool = False,
 ) -> dict:
     """Import the rows an agent extracted from one statement document into ``account``.
 
@@ -1091,6 +1111,18 @@ def import_extraction(
     ``not_reconciled`` adds :data:`extraction.NOT_RECONCILED_WARNING` to ``warnings``. An
     invalid or mismatching submission raises :class:`extraction.ExtractionError` with nothing
     written.
+
+    On ``imported`` and ``dry_run``, ``reconciliation`` also carries ``stored_sum_minor`` (the
+    sum of the rows counted ``new``) and ``not_stored`` (``duplicate`` + ``conflict``). A
+    reconciled submission with rows not stored gets a warning naming them (they are in
+    ``duplicates`` / ``conflicts``) and the owner's ``--add-missing``; a ``not_reconciled`` one
+    with duplicates gets a warning that they may be real repeated rows.
+
+    ``add_missing`` (the owner's decision, CLI only) is :func:`_add_missing`: for a document
+    already imported into this account, it adds to that batch the submission's rows the batch
+    lacks, returning ``missing_added`` (or ``dry_run``) with the rows in ``added``;
+    ``ledger_balance``, ``balance_source`` and ``balance_snapshot`` are None, since no
+    statement balance is recorded.
     """
     _, acct, _, sha256, filename = _identify(conn, document_path, account)
     result = _new_result(acct, "extraction", filename, sha256)
@@ -1098,7 +1130,10 @@ def import_extraction(
     result["internal_rows"] = None
     result["balance_source"] = None
     prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
-    if prior is not None:
+    if add_missing and prior is None:
+        raise ValueError("--add-missing needs a document already imported for this account; "
+                         "import it without the flag first - nothing imported")
+    if prior is not None and not add_missing:
         return _already(conn, acct, result, prior)
 
     currency = acct["currency"]
@@ -1126,11 +1161,151 @@ def import_extraction(
         last_posted_on=dates[-1],
         reconciliation=reconciliation,
     )
+    if add_missing:
+        return _add_missing(conn, acct, prior, sub, reconciliation, dry_run=dry_run,
+                            rules_file=rules_file, result=result)
     if reconciliation["status"] == "not_reconciled":
         result["warnings"].append(extraction.NOT_RECONCILED_WARNING)
-    return _write_batch(conn, acct, list(sub.rows), sha256=sha256, filename=filename,
-                        currency=currency, bind=lambda c: "unbound", dry_run=dry_run,
-                        rules_file=rules_file, result=result)
+    result = _write_batch(conn, acct, list(sub.rows), sha256=sha256, filename=filename,
+                          currency=currency, bind=lambda c: "unbound", dry_run=dry_run,
+                          rules_file=rules_file, result=result)
+    if result["status"] not in ("imported", "dry_run"):
+        return result
+    counts = result["counts"]
+    not_stored = counts["duplicate"] + counts["conflict"]
+    # Exactly the rows inserted: every submitted row less the duplicates and conflicts.
+    stored_sum = (reconciliation["row_sum_minor"]
+                  - sum(d["amount_minor"] for d in result["duplicates"])
+                  - sum(c["incoming"]["amount_minor"] for c in result["conflicts"]))
+    reconciliation.update(stored_sum_minor=stored_sum, not_stored=not_stored)
+    if reconciliation["status"] == "reconciled" and not_stored:
+        result["warnings"].append(_not_stored_warning(not_stored, stored_sum,
+                                                      reconciliation["row_sum_minor"], currency))
+    elif reconciliation["status"] == "not_reconciled" and counts["duplicate"]:
+        result["warnings"].append(_unverified_duplicates_warning(counts["duplicate"]))
+    return result
+
+
+def _not_stored_warning(not_stored: int, stored_sum: int, row_sum: int, currency: str) -> str:
+    """A reconciled statement some of whose rows were not stored (duplicates or conflicts)."""
+    def fmt(minor: int) -> str:
+        return f"{money.format_minor(minor, currency)} {currency}"
+
+    return (f"{not_stored} row(s) of this reconciled statement are not stored: they match rows "
+            f"already imported (listed in duplicates and conflicts), so the stored rows sum to "
+            f"{fmt(stored_sum)}, not the statement's {fmt(row_sum)}. An overlapping statement "
+            "repeats earlier rows legitimately and nothing is missing; a real repeated row "
+            "(such as a charge billed again) is added by the owner with pf import-extraction "
+            "<document> --account <name> --submission <file> --add-missing")
+
+
+def _unverified_duplicates_warning(duplicates: int) -> str:
+    """A submission with no statement totals some of whose rows matched earlier rows."""
+    return (f"{duplicates} row(s) match rows already imported from another statement and are "
+            "not stored; with no statement totals the engine cannot tell whether they are real "
+            "repeated rows (such as a charge billed again) - review duplicates against the "
+            "document")
+
+
+def _add_missing(conn: sqlite3.Connection, acct: sqlite3.Row, prior: sqlite3.Row,
+                 sub: extraction.Submission, reconciliation: dict, *, dry_run: bool,
+                 rules_file: str | Path | None, result: dict) -> dict:
+    """Add to ``prior`` (this document's extraction batch for ``acct``) exactly the rows of
+    ``sub`` the batch lacks, matched by :func:`extraction.key_hash` as a multiset.
+
+    Refused, with nothing written (``ValueError``): ``prior`` is not this account's extraction
+    batch, ``sub`` states no totals (``reconciliation`` not ``reconciled``), or it is not a
+    superset of the batch's stored rows. An added row gets the account's next free occurrence
+    for its hash, joins the batch (and gets its ``txn_investment`` row); no statement balance is
+    recorded. Idempotent: with nothing missing it adds nothing."""
+    nothing = " - nothing imported"
+    batch_id = prior["import_batch_id"]
+    not_ours = ValueError(
+        f"--add-missing: batch #{batch_id}, which holds this document, is not an extraction "
+        f"batch of this account (a file-format or legacy batch){nothing}")
+    if prior["format"] != "extraction" or prior["account_id"] != acct["account_id"]:
+        raise not_ours
+    if reconciliation["status"] != "reconciled":
+        raise ValueError("--add-missing needs a submission that reconciles against stated "
+                         "totals (opening and closing balance, or period_total; market_value "
+                         f"does not count){nothing}")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Re-read inside the transaction: a concurrent run then finds nothing missing.
+        batch = conn.execute("SELECT format, account_id FROM import_batch "
+                             "WHERE import_batch_id = ?", (batch_id,)).fetchone()
+        if batch is None or batch["format"] != "extraction" \
+                or batch["account_id"] != acct["account_id"]:
+            raise not_ours
+        stored: dict[str, list[int]] = {}
+        stored_sum = 0
+        for t in conn.execute("SELECT txn_id, dedup_key, amount_minor FROM txn "
+                              "WHERE import_batch_id = ? ORDER BY txn_id", (batch_id,)):
+            stored.setdefault(extraction.key_hash(t["dedup_key"] or ""), []).append(t["txn_id"])
+            stored_sum += t["amount_minor"]
+        submitted = Counter(extraction.key_hash(r["dedup_key"]) for r in sub.rows)
+        lacking = sum(max(0, len(ids) - submitted[h]) for h, ids in stored.items())
+        if lacking:
+            raise ValueError(
+                f"--add-missing: this submission is not a superset of batch #{batch_id}'s "
+                f"stored rows ({lacking} stored row(s) have no counterpart in it){nothing}")
+        now = db.utc_now()
+        counts = result["counts"]
+        seen: Counter = Counter()
+        first_added = None
+        for row in sub.rows:
+            h = extraction.key_hash(row["dedup_key"])
+            index = seen[h]
+            seen[h] += 1
+            ids = stored.get(h, [])
+            if index < len(ids):
+                counts["duplicate"] += 1
+                result["duplicates"].append(_listed(row, ids[index]))
+                continue
+            used = [k.rpartition("#")[2] for (k,) in conn.execute(
+                "SELECT dedup_key FROM txn WHERE account_id = ? AND dedup_key LIKE ?",
+                (acct["account_id"], f"{h}#%"))]  # h is 'ext:' + hex: no LIKE wildcards
+            occurrence = max((int(n) for n in used if n.isdigit()), default=-1) + 1
+            txn_id = conn.execute(
+                "INSERT INTO txn (account_id, posted_on, amount_minor, currency, description, "
+                "payee, import_batch_id, dedup_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (acct["account_id"], row["posted_on"], row["amount_minor"], acct["currency"],
+                 row["description"], row["payee"], batch_id, f"{h}#{occurrence}", now),
+            ).lastrowid
+            if row.get("investment") is not None:
+                _insert_investment(conn, txn_id, row["investment"], now)
+            first_added = txn_id if first_added is None else first_added
+            counts["new"] += 1
+            stored_sum += row["amount_minor"]
+            result["added"].append(_listed(row, txn_id))
+        if rules_file is not None and first_added is not None:
+            try:
+                loaded = rules.load_rules(conn, rules_file)
+            except rules.RulesError as exc:
+                result["warnings"].append(f"{exc} - the added rows are left uncategorized")
+            else:
+                applied = rules.apply_rules(conn, loaded,
+                                            ["t.import_batch_id = ?", "t.txn_id >= ?"],
+                                            [batch_id, first_added])
+                result["categorized"] = applied["counts"]["assigned"]
+        in_batch = sum(len(ids) for ids in stored.values()) + counts["new"]
+        reconciliation.update(stored_sum_minor=stored_sum, not_stored=len(sub.rows) - in_batch)
+        result.update(binding="unbound", import_batch_id=batch_id, ledger_balance=None,
+                      balance_source=None, balance_snapshot=None,
+                      batch_accounts=[acct["name"]] if in_batch else [], account_matches=True)
+        if dry_run:
+            conn.rollback()
+            result["status"] = "dry_run"
+            for entry in result["added"]:
+                entry["txn_id"] = None
+        else:
+            conn.commit()
+            result["status"] = "missing_added"
+    except BaseException:
+        conn.rollback()
+        raise
+    return result
 
 
 def binding_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:

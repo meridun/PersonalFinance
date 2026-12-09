@@ -77,7 +77,8 @@ def test_real_run_records_one_extraction_batch(loan):
     assert (result["first_posted_on"], result["last_posted_on"]) == ("2026-01-15", "2026-01-31")
     assert result["reconciliation"] == {"status": "reconciled", "row_sum_minor": 10000,
                                         "opening_minor": -100000, "closing_minor": -90000,
-                                        "total_minor": None}
+                                        "total_minor": None, "stored_sum_minor": 10000,
+                                        "not_stored": 0}
     assert result["warnings"] == []
     batch = loan.execute("SELECT * FROM import_batch").fetchone()
     assert batch["format"] == "extraction"
@@ -105,6 +106,9 @@ def test_overlapping_statements_import_without_duplicates(loan):
     result = imp(loan, document=OVERLAP, submission=SUB_OVERLAP)
     assert result["counts"] == {"new": 1, "duplicate": 2, "conflict": 0}
     assert loan.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 3
+    # #93: the overlap's repeated rows are listed and warned about (true and accepted).
+    assert [d["ordinal"] for d in result["duplicates"]] == [1, 2]
+    assert len(not_stored_warnings(result)) == 1
 
 
 def test_mismatched_totals_write_nothing(loan):
@@ -678,3 +682,264 @@ def test_mcp_tool_schema_has_market_value():
     description = tools["import_extraction"].description
     for phrase in ("investment", "market_value", "reinvest", "period_total", "OFX"):
         assert phrase in description, phrase
+
+
+# --- a row repeated on a later statement (#93) ----------------------------------------------
+
+def not_stored_warnings(result):
+    return [w for w in result["warnings"] if "not stored" in w and "--add-missing" in w]
+
+
+def unverified_warnings(result):
+    return [w for w in result["warnings"] if "cannot tell whether" in w]
+
+
+STORE = "EXAMPLE STORE"
+# The issue's example: the 2030-02-14 charge is disputed (credit 02-20) and billed again on the
+# next statement with its original date and text; the next statement's period reaches back.
+CARD_1 = {"period_start": "2030-02-01", "period_end": "2030-02-28",
+          "opening_balance": "-100.00", "closing_balance": "-100.00",
+          "rows": [{"posted_on": "2030-02-14", "amount": "-40.00", "description": STORE},
+                   {"posted_on": "2030-02-20", "amount": "40.00", "description": STORE}]}
+CARD_2 = {"period_start": "2030-02-14", "period_end": "2030-03-31",
+          "opening_balance": "-100.00", "closing_balance": "-140.00",
+          "rows": [{"posted_on": "2030-02-14", "amount": "-40.00", "description": STORE}]}
+
+
+def named_doc(conn, name, data):
+    path = Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent / name
+    path.write_bytes(data)
+    return path
+
+
+@pytest.fixture()
+def card(conn):
+    accounts.add_account(conn, name="Card A", type="credit_card")
+    first = named_doc(conn, "card-a-2030-03.pdf", b"%PDF-1.4\n% fabricated card 2030-03\n")
+    second = named_doc(conn, "card-a-2030-04.pdf", b"%PDF-1.4\n% fabricated card 2030-04\n")
+    return conn, first, second
+
+
+def card_imp(conn, document, submission, **kwargs):
+    return importer.import_extraction(conn, document, account="Card A", submission=submission,
+                                      **kwargs)
+
+
+def batch_sums(conn):
+    return [tuple(r) for r in conn.execute(
+        "SELECT import_batch_id, SUM(amount_minor) FROM txn GROUP BY import_batch_id "
+        "ORDER BY import_batch_id")]
+
+
+def snapshot_count(conn):
+    return conn.execute("SELECT COUNT(*) FROM balance_snapshot").fetchone()[0]
+
+
+def test_rebilled_row_is_listed_and_warned(card):
+    conn, first, second = card
+    card_imp(conn, first, CARD_1)
+    txn_id = conn.execute("SELECT txn_id FROM txn WHERE amount_minor = -4000").fetchone()[0]
+    listed = [{"ordinal": 1, "posted_on": "2030-02-14", "amount_minor": -4000,
+               "description": STORE, "txn_id": txn_id}]
+    for dry_run in (True, False):
+        result = card_imp(conn, second, CARD_2, dry_run=dry_run)
+        assert result["status"] == ("dry_run" if dry_run else "imported")
+        assert result["counts"] == {"new": 0, "duplicate": 1, "conflict": 0}
+        assert result["duplicates"] == listed
+        rec = result["reconciliation"]
+        assert rec["status"] == "reconciled"
+        assert (rec["row_sum_minor"], rec["stored_sum_minor"], rec["not_stored"]) == \
+            (-4000, 0, 1)
+        warning, = not_stored_warnings(result)
+        assert "1 row(s)" in warning and "-40.00 USD" in warning
+        assert not unverified_warnings(result)
+    assert conn.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 2
+
+
+def test_add_missing_recovers_the_rebilled_row(card):
+    conn, first, second = card
+    one = card_imp(conn, first, CARD_1)
+    two = card_imp(conn, second, CARD_2)
+    snaps = snapshot_count(conn)
+    before = state(conn)
+    dry = card_imp(conn, second, CARD_2, add_missing=True, dry_run=True)
+    assert dry["status"] == "dry_run"
+    assert dry["counts"] == {"new": 1, "duplicate": 0, "conflict": 0}
+    assert dry["added"] == [{"ordinal": 1, "posted_on": "2030-02-14", "amount_minor": -4000,
+                             "description": STORE, "txn_id": None}]
+    assert state(conn) == before
+
+    result = card_imp(conn, second, CARD_2, add_missing=True)
+    assert result["status"] == "missing_added"
+    assert result["import_batch_id"] == two["import_batch_id"]
+    assert result["counts"] == {"new": 1, "duplicate": 0, "conflict": 0}
+    added, = result["added"]
+    assert added["txn_id"] is not None and added["amount_minor"] == -4000
+    assert (result["ledger_balance"], result["balance_source"],
+            result["balance_snapshot"]) == (None, None, None)
+    assert result["reconciliation"]["stored_sum_minor"] == -4000
+    assert result["reconciliation"]["not_stored"] == 0
+    assert result["batch_accounts"] == ["Card A"] and result["account_matches"] is True
+    assert result["internal_rows"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 3
+    # Each batch's stored rows sum to its statement's closing minus opening balance.
+    assert batch_sums(conn) == [(one["import_batch_id"], 0), (two["import_batch_id"], -4000)]
+    assert snapshot_count(conn) == snaps
+
+    again = card_imp(conn, second, CARD_2, add_missing=True)
+    assert again["status"] == "missing_added"
+    assert again["counts"] == {"new": 0, "duplicate": 1, "conflict": 0}
+    assert again["added"] == []
+    assert [d["txn_id"] for d in again["duplicates"]] == [added["txn_id"]]
+    assert conn.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 3
+
+
+def test_add_missing_key_is_next_free_occurrence(card):
+    conn, first, second = card
+    card_imp(conn, first, CARD_1)
+    card_imp(conn, second, CARD_2)
+    added, = card_imp(conn, second, CARD_2, add_missing=True)["added"]
+    keys = {r["txn_id"]: r["dedup_key"] for r in conn.execute(
+        "SELECT txn_id, dedup_key FROM txn WHERE amount_minor = -4000")}
+    original = next(k for t, k in keys.items() if t != added["txn_id"])
+    assert original.endswith("#0") and keys[added["txn_id"]].endswith("#1")
+    assert extraction.key_hash(keys[added["txn_id"]]) == extraction.key_hash(original)
+    assert extraction.key_hash(original) == original[:-2]
+
+
+def test_add_missing_refusals(card):
+    conn, first, second = card
+    with pytest.raises(ValueError, match="already imported for this account"):
+        card_imp(conn, second, CARD_2, add_missing=True)
+    assert conn.execute("SELECT COUNT(*) FROM import_batch").fetchone()[0] == 0
+    card_imp(conn, first, CARD_1)
+    card_imp(conn, second, CARD_2)
+    before = state(conn)
+    snaps = snapshot_count(conn)
+    refused = [
+        ({"rows": CARD_2["rows"]}, "reconcile"),  # no stated totals
+        (dict(CARD_2, closing_balance="-150.00"), "does not reconcile"),
+    ]
+    for sub, match in refused:
+        for dry_run in (True, False):
+            with pytest.raises(ValueError, match=match):
+                card_imp(conn, second, sub, add_missing=True, dry_run=dry_run)
+    # Not a superset: batch 1 stores the +40.00 credit, which this submission lacks.
+    partial = dict(CARD_1, closing_balance="-140.00", rows=CARD_1["rows"][:1])
+    with pytest.raises(ValueError, match="superset"):
+        card_imp(conn, first, partial, add_missing=True)
+    assert state(conn) == before and snapshot_count(conn) == snaps
+
+
+def test_add_missing_refuses_a_batch_that_is_not_this_accounts_extraction(card):
+    """A prior batch with the document's hash that is a file-format batch, or a legacy
+    extraction with no account, is refused: only this account's extraction batch is added to."""
+    conn, first, _ = card
+    sha = hashlib.sha256(first.read_bytes()).hexdigest()
+    bid = conn.execute("INSERT INTO import_batch (source_sha256, format, imported_at, "
+                       "account_id) VALUES (?, 'ofx', 'now', 1)", (sha,)).lastrowid
+    conn.commit()
+    before = state(conn)
+    with pytest.raises(ValueError, match="not an extraction batch of this account"):
+        card_imp(conn, first, CARD_1, add_missing=True)
+    assert state(conn) == before
+    conn.execute("UPDATE import_batch SET format = 'extraction' WHERE import_batch_id = ?",
+                 (bid,))
+    conn.execute("UPDATE import_batch SET account_id = NULL WHERE import_batch_id = ?", (bid,))
+    conn.commit()
+    before = state(conn)
+    with pytest.raises(ValueError, match="not an extraction batch of this account"):
+        card_imp(conn, first, CARD_1, add_missing=True)
+    assert state(conn) == before
+
+
+def test_no_totals_duplicates_warn(loan):
+    imp(loan)
+    clean = imp(loan, document=tmp_doc(loan, b"bare"),
+                submission={"rows": [{"posted_on": "2026-01-20", "amount": "-1.00",
+                                      "description": "Fee"}]})
+    assert clean["counts"]["duplicate"] == 0 and not unverified_warnings(clean)
+    result = imp(loan, document=OVERLAP, submission={"rows": SUB["rows"][:1]})
+    assert result["status"] == "imported"
+    assert result["counts"] == {"new": 0, "duplicate": 1, "conflict": 0}
+    assert [d["ordinal"] for d in result["duplicates"]] == [1]
+    assert len(unverified_warnings(result)) == 1
+    assert not not_stored_warnings(result)
+    assert extraction.NOT_RECONCILED_WARNING in result["warnings"]
+
+
+def test_add_missing_investment_row_gets_its_action(invest):
+    inv_imp(invest)
+    reinvest = INV_SUB["rows"][3]
+    second = {"period_start": "2026-01-01", "period_end": "2026-02-28",
+              "period_total": "-10.00", "market_value": "10500.00",
+              "rows": [dict(reinvest),
+                       {"posted_on": "2026-02-05", "amount": "20.00",
+                        "description": "Transfer from bank", "investment": {"action": "cash"}}]}
+    doc = named_doc(invest, "invest-2026-02.pdf", b"%PDF-1.4\n% fabricated invest 2026-02\n")
+    result = inv_imp(invest, document=doc, submission=second)
+    assert result["counts"] == {"new": 1, "duplicate": 1, "conflict": 0}
+    assert [d["ordinal"] for d in result["duplicates"]] == [1]
+    assert len(not_stored_warnings(result)) == 1
+    snaps = statement_snapshots(invest)
+    added = inv_imp(invest, document=doc, submission=second, add_missing=True)
+    assert added["status"] == "missing_added" and added["counts"]["new"] == 1
+    assert added["internal_rows"] == 1
+    rows = investment_rows(invest)
+    assert rows[-1] == (-3000, "reinvest", 1, "1.4", "21.4286")
+    assert [r[1] for r in rows].count("reinvest") == 2
+    assert statement_snapshots(invest) == snaps
+
+
+def test_zero_sum_dropped_rows_still_warn(invest):
+    inv_imp(invest)
+    pair = {"period_total": "0.00", "rows": [dict(r) for r in INV_SUB["rows"][2:]]}
+    result = inv_imp(invest, document=tmp_doc(invest, b"%PDF-1.4\n% pair\n"), submission=pair)
+    rec = result["reconciliation"]
+    assert rec["status"] == "reconciled"
+    assert rec["stored_sum_minor"] == rec["row_sum_minor"] == 0
+    assert rec["not_stored"] == 2
+    assert len(not_stored_warnings(result)) == 1
+
+
+def test_market_value_without_totals_warns_unverified(invest):
+    inv_imp(invest)
+    sub = {"period_end": "2026-01-31", "market_value": "10450.00",
+           "rows": [dict(INV_SUB["rows"][0])]}
+    doc = tmp_doc(invest, b"%PDF-1.4\n% market value only\n")
+    result = inv_imp(invest, document=doc, submission=sub)
+    assert result["reconciliation"]["status"] == "not_reconciled"
+    assert [d["ordinal"] for d in result["duplicates"]] == [1]
+    assert len(unverified_warnings(result)) == 1
+    before = state(invest)
+    with pytest.raises(ValueError, match="reconcile"):
+        inv_imp(invest, document=doc, submission=sub, add_missing=True)
+    assert state(invest) == before
+
+
+def test_cli_add_missing_end_to_end(pf, tmp_path):
+    assert pf("account", "add", "--name", "Card A", "--type", "credit_card")[0] == 0
+    first, second = tmp_path / "card-a-2030-03.pdf", tmp_path / "card-a-2030-04.pdf"
+    first.write_bytes(b"%PDF-1.4\n% fabricated card 2030-03\n")
+    second.write_bytes(b"%PDF-1.4\n% fabricated card 2030-04\n")
+    sub1, sub2 = write(tmp_path, CARD_1, "c1.json"), write(tmp_path, CARD_2, "c2.json")
+    assert pf("import-extraction", first, "--account", "Card A", "--submission", sub1)[0] == 0
+    rc, out, err = pf("import-extraction", second, "--account", "Card A", "--submission", sub2)
+    assert rc == 0, err
+    assert "duplicate: row 1 = txn #1: 2030-02-14 -40.00 EXAMPLE STORE" in out
+    assert "stored rows sum 0.00 - 1 row(s) not stored" in out
+    assert "--add-missing" in err
+    backups = tmp_path / "backups"
+    rc, out, err = pf("--backup-dir", backups, "import-extraction", second, "--account",
+                      "Card A", "--submission", sub2, "--add-missing", "--json")
+    assert rc == 0, err
+    result = json.loads(out)
+    assert result["status"] == "missing_added" and len(result["added"]) == 1
+    assert result["snapshot"] and len(backup.list_snapshots(backups)) == 1
+    rc, out, err = pf("import-extraction", second, "--account", "Card A", "--submission", sub2,
+                      "--add-missing")
+    assert rc == 0, err
+    assert "added 0 missing row(s) of card-a-2030-04.pdf to 'Card A' in batch #2" in out
+    assert "ledger balance" not in out
+    rc, out, err = pf("import-extraction", second, "--account", "Card A", "--submission", sub2)
+    assert rc == 0 and "already imported" in out

@@ -177,9 +177,12 @@ hash.
 4. Mask any account or card number in a description or payee to its last 4 digits (a run of
    9 or more digits is refused); there is no field for one, and never send it.
 5. **Always run `import_extraction(..., dry_run=true)` first and have the owner review it**:
-   the counts (new, duplicate, conflict), the statement dates, the closing balance and the
-   `reconciliation` (or the not-reconciled warning). Only after the owner agrees, run it again
-   without `dry_run`, with exactly the same rows and totals.
+   the counts (new, duplicate, conflict), every row listed in `duplicates` (the existing
+   transaction each one matched), the statement dates, the closing balance and the
+   `reconciliation` (or the not-reconciled warning). `reconciliation.not_stored` and
+   `stored_sum_minor` say how many rows would not be stored and what the stored rows sum to;
+   when a reconciled statement has rows not stored, a not-stored warning says so. Only after the
+   owner agrees, run it again without `dry_run`, with exactly the same rows and totals.
 6. Report every refusal and every warning verbatim, in particular the warning that the
    extraction was not reconciled (no statement totals given) and that the account binding is
    none (only the owner's choice of account guarded the import). `already_imported` means this
@@ -205,13 +208,29 @@ hash.
    `market_value` with `period_end`, recorded as the statement balance (never reconciled). In
    the dry run also review `internal_rows` and the balance snapshot. The same period imported
    later from an OFX download is the owner's concern: extracted and OFX rows never match as
-   duplicates, so tell the owner which dates an extraction covered.
+   duplicates, so tell the owner which dates an extraction covered. A dropped internal row is
+   listed in `duplicates` and warned about like any other, including a pair that nets to zero
+   (a dividend and its reinvestment).
+9. **A run of consecutive statements** (a backlog for one account): a dry run only sees rows
+   already imported, so dry runs of statements not yet imported all show `duplicate: 0` and
+   cannot reveal a row that a later statement repeats from an earlier one. Import in date
+   order, and dry-run each statement only after the previous one is imported. A row repeated
+   across statements is a `duplicate` and is not stored: report every not-stored warning (and
+   every duplicates warning on a submission without totals) to the owner, with the listed
+   rows. The owner decides: an overlapping period repeats earlier rows legitimately (nothing
+   to do), while a real repeated row, such as a disputed charge billed again with its original
+   date and text, is added by the owner with `pf import-extraction <document> --account <name>
+   --submission <file.json> --add-missing`. That flag is CLI-only and never run by you.
 
 The CLI equivalent, for the owner: `pf import-extraction <document> --account <name>
---submission <file.json> [--dry-run]`, the JSON file holding the same `rows` and totals.
+--submission <file.json> [--dry-run]`, the JSON file holding the same `rows` and totals. With
+`--add-missing` (owner only), the same document's existing batch gets exactly the rows of the
+submission it lacks; it is refused unless the submission reconciles against stated totals and
+holds every row the batch stored, records no statement balance, and a second run adds nothing.
 
 There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
-the owner. An import that adds rows takes a snapshot automatically when a backup directory is
+the owner; rows a reconciled statement did not store are recovered with `--add-missing`
+instead. An import that adds rows takes a snapshot automatically when a backup directory is
 configured; pass any `warnings` from the result on to the owner.
 
 ## Categorizing

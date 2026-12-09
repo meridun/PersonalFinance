@@ -47,7 +47,9 @@ override. With no stated totals the result is ``not_reconciled`` and the caller 
 
 **Dedup key** (:func:`dedup_key`): ``ext:<sha256 of "<ISO date>|<amount_minor>|<normalised
 description>">#<n>``, ``<n>`` the 0-based occurrence of that triple in the submission, the same
-rule and limits as the CSV hash key (``docs/Architecture.md``, Ingest).
+rule and limits as the CSV hash key (``docs/Architecture.md``, Ingest). :func:`key_hash` is the
+part before ``#<n>``, shared by every occurrence; ``--add-missing`` matches rows by it and gives
+an added row the account's next free ``<n>`` for its hash.
 """
 
 from __future__ import annotations
@@ -387,3 +389,9 @@ def dedup_key(posted_on: str, amount_minor: int, description: str, occurrence: i
     """``ext:<sha256 of "date|amount_minor|normalised description">#<occurrence>``."""
     triple = f"{posted_on}|{amount_minor}|{csvfile.normalise_description(description)}"
     return f"{KEY_PREFIX}{hashlib.sha256(triple.encode('utf-8')).hexdigest()}#{occurrence}"
+
+
+def key_hash(key: str) -> str:
+    """The part of an extraction :func:`dedup_key` before its last ``#``: the same for every
+    occurrence of one (date, amount, description) triple."""
+    return key.rpartition("#")[0]

@@ -394,7 +394,10 @@ def import_extraction(document: str, account: str, rows: list, dry_run: bool = F
     ``document`` is only hashed (the batch identity); the rows and the optional statement
     totals are the submission (:mod:`personalfinance.extraction`), passed as arguments. After
     an import that inserted rows it snapshots like the CLI; the unbound notice, a
-    not-reconciled warning and snapshot problems are listed in ``warnings``.
+    not-reconciled warning, a not-stored warning and snapshot problems are listed in
+    ``warnings``. Every row counted ``duplicate`` is listed in ``duplicates``. Adding rows an
+    earlier import did not store is the owner's decision, the CLI-only
+    ``pf import-extraction ... --add-missing``, so this tool has no such parameter.
     """
     dry_run = _flag(dry_run, "dry_run")
     try:

@@ -157,6 +157,18 @@ def test_overlapping_export_with_ids(books, write_csv):
     assert imp(books, second, IDS)["counts"] == {"new": 1, "duplicate": 1, "conflict": 0}
 
 
+def test_duplicate_rows_are_listed_with_the_matched_txn(books, write_csv):
+    """#93: every row counted ``duplicate`` is listed with the txn it matched."""
+    head = "Date,Description,Amount,Ref\n"
+    imp(books, write_csv("a.csv", head + "2026-01-05,x,-1.00,R1\n2026-01-05,x,-1.00,R2\n"), IDS)
+    r2 = books.execute("SELECT txn_id FROM txn ORDER BY txn_id").fetchall()[1][0]
+    result = imp(books, write_csv("b.csv", head + "2026-01-06,y,-3.00,R3\n"
+                                  "2026-01-05,x,-1.00,R2\n"), IDS)
+    assert result["counts"] == {"new": 1, "duplicate": 1, "conflict": 0}
+    assert result["duplicates"] == [{"ordinal": 2, "posted_on": "2026-01-05",
+                                     "amount_minor": -100, "description": "x", "txn_id": r2}]
+
+
 def test_id_conflict_is_reported_and_never_overwritten(books, write_csv):
     head = "Date,Description,Amount,Ref\n"
     imp(books, write_csv("a.csv", head + "2026-01-05,x,-1.00,R1\n"), IDS)
