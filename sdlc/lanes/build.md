@@ -47,7 +47,8 @@ Decide the sub-case first (idempotency — schedulers fire on a clock, not on ne
   instead with your evidence. A bounce for a **pre-existing test weakened** is fixed by restoring
   the test and fixing the code; if the test genuinely must change, BOUNCE → `stage:design` so
   the plan names it.
-  One bounce names no defect: ship's "code committed after the audited SHA". There the work is
+  One bounce names no defect: ship's or audit's bounce for commits after the verified or
+  audited SHA (class `unreviewed-commits`). There the work is
   to account for those commits, not to fix them — read each against the plan and the
   acceptance criteria. Within the plan → make sure tests cover them, add or update their
   ledger rows (re-proving the red), and ADVANCE so verify and audit see the real HEAD. Not
@@ -144,17 +145,10 @@ Decide the sub-case first (idempotency — schedulers fire on a clock, not on ne
     behavior-preserving refactor (the existing tests staying green *are* the evidence), a
     docs- or config-only criterion, and behavior no automated test can force here (say why, and
     what verify should exercise instead). Where the implementation already exists — an adopted
-    branch, a CONTINUE pass — prove the red by **revert-run-restore**: in the worktree, take the
-    implementation back to its pre-change state, run the test, then restore. Precondition:
-    `git status --porcelain -- <impl files>` is empty — **no** uncommitted change to those files,
-    yours or anyone's (commit your own first; someone else's uncommitted edit means you do not
-    run this, per README tree hygiene — PARK if it blocks the work). Revert files that existed
-    before the change by reverse-applying their diff
-    (`git diff $(git merge-base HEAD origin/<DEFAULT_BRANCH>)..HEAD -- <pre-existing impl files> | git apply -R`).
-    Files the change **created** are left out of that command — reverse-applying would delete
-    them — and are instead edited down to the neutral stub. Restore with
-    `git checkout HEAD -- <impl files>` and confirm `git status --porcelain -- <impl files>` is
-    empty again.
+    branch, a CONTINUE pass — prove the red by **revert-run-restore**, the procedure in the
+    README (*Revert-run-restore*). Commit your own changes to the implementation files first;
+    someone else's uncommitted edit to them means you do not run it — PARK if it blocks the
+    work.
   - **Implement to the AC and the plan, nothing more** (minimal change; extra scope is a new issue,
     not this branch). Reuse and extend existing code, don't fork parallel logic, guard boundaries
     (esp. undefined / external results), never assume single-user state. Don't touch unrelated files.
@@ -170,7 +164,8 @@ Decide the sub-case first (idempotency — schedulers fire on a clock, not on ne
     Verify checks both. Run the lint gate (`<LINT_CMD>`) clean — where the project binds
     it to the **ratchet** (`<LINT_RATCHET_CMD>`: no new lint errors vs the
     committed per-rule baseline), the files you touched must *also* lint clean on their own
-    (`npx eslint <files>`); the inherited backlog is grandfathered, growth is not. Do **not** run
+    (the linter `<LINT_CMD>` wraps, run on just those files); errors already in the baseline
+    may stay, new ones may not. Do **not** run
     the full suite here — that's verify's job.
   - **Invariant check before advancing:** does the change preserve every one of `<INVARIANTS>`? If the
     AC itself conflicts with an invariant, that's a BOUNCE to intake (decision needed), not a silent

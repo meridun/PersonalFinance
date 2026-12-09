@@ -2,8 +2,8 @@
 
 This is the *why* behind the prompts. Read it once; the prompts are self-contained after that.
 
-> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`402b152`**
-> (2026-12-07; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
+> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`67c49c6`**
+> (2026-12-08; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
 > re-sync, read model-repo's `CHANGELOG.md` Porting notes since the pin, then diff its `sdlc/`,
 > `test/sdlc.test.mjs`, `test/fixtures/`, `.github/agents/sdlc-worker.agent.md`,
 > `docs/Development_AgenticSDLC.md` and `docs/Development_Sdlc*.md` against the same paths here
@@ -13,7 +13,9 @@ This is the *why* behind the prompts. Read it once; the prompts are self-contain
 > template); CI in `.github/workflows/ci.yml` adds a `pytest` job; the `ado-feature` / `ado-pbi`
 > bindings and their profile examples and the `sdlc/tools/` lint ratchet **declined** (declared
 > in `.sdlc/PROFILE.md` § Known deviations), with the links to them pointed at model-repo; the
-> gardening generator carried but off (`GARDEN_FINDINGS` unbound). `sdlc.mjs` and
+> gardening generator on with no detector yet (`GARDEN_FINDINGS` bound; nothing writes the
+> findings file, so it files nothing); CI keeps the `pytest` job on ubuntu only while the Node
+> checks run the upstream OS matrix. `sdlc.mjs` and
 > `test/sdlc.test.mjs` are upstream-verbatim. Seeded
 > originally from [meridun/agentic-sdlc](https://github.com/meridun/agentic-sdlc) `34b769e`
 > (2026-09-05, retired).
@@ -338,11 +340,10 @@ closes a gap where a pass could look complete while proving nothing.
   right-reason red, then the green, in a **Red-green ledger** in its ADVANCE comment;
   exemptions (behavior-preserving refactor, docs/config-only, not forceable) are stated, never
   implied. Verify checks the ledger against the criteria and re-proves at least one red itself
-  by reverting the implementation in the worktree and restoring it. **Grandfathering is built
-  in, and narrow:** an item that never passed through build, or whose build ADVANCE has neither
-  a baseline section nor a ledger (written under the old prompt), is not bounced for the missing
-  section; verify establishes the red itself and bounces only a test that fails to go red. A
-  build ADVANCE with a baseline but no ledger was written under the rule and is a bounce — so
+  by reverting the implementation in the worktree and restoring it (the one revert-run-restore
+  procedure, in `sdlc/README.md`). **The exemption is narrow:** an item that never passed
+  through build is not bounced for the missing ledger; verify establishes the red itself and
+  bounces only a test that fails to go red. Any build ADVANCE without a ledger is a bounce — so
   omitting the ledger is not a way around it. New code is reverted to a neutral stub, not
   deleted, so the red is an assertion failure rather than an import error.
 - **Spec and tests are fixed (design → build → verify).** Build could otherwise reach green by
@@ -354,12 +355,13 @@ closes a gap where a pass could look complete while proving nothing.
   design. Verify compares the criteria with the snapshot in design's newest ADVANCE (checkbox
   state ignored). It also reviews the diff for deleted, skipped, or loosened pre-existing
   tests. An unsanctioned change of either kind bounces to build; a criterion that was factually
-  wrong continues on to intake through build. **Grandfathering is narrow:** an item whose design
-  ADVANCE carries no snapshot (designed before the rule, or the already-built floor) has the
-  criteria check recorded not applicable rather than bounced.
+  wrong continues on to intake through build. **The exemption is narrow:** an item the
+  already-built floor routed past design has no snapshot, so its criteria check is recorded
+  not applicable rather than bounced.
 - **Evidence at HEAD (ship).** Verify and audit record the branch HEAD SHA they evaluated. Ship
-  bounces to build if the branch carries non-doc commits after the audited SHA (reports with no
-  SHA fall back to comment dates), runs the full suite once when the tree it is about to
+  bounces to build if the branch carries non-doc commits after the audited SHA, or between the
+  verified and audited SHAs (audit applies the same rule to a late push before it ADVANCEs, so
+  it never hands ship a head ship would bounce), and PARKs on a report with no SHA; it runs the full suite once when the tree it is about to
   ship differs from the audited one outside the docs — its own `origin/<DEFAULT_BRANCH>` merge,
   or one already on the branch (a red there pushes the merge and bounces;
   build then merges unconditionally and runs its baseline check on that same tree, so the

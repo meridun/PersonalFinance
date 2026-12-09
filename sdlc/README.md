@@ -246,8 +246,8 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
    otherwise PARK for a human answer. Don't carry it as a note or a workaround. Put the defect
    (with evidence) and any question you would have parked on in the bounce body, so the owning
    lane fixes the one and the question isn't lost. The bounce cap below still applies. An open
-   clarification marker in a consumed section is not a defect but a missing input: the lane
-   PARKs on it (see *Clarification markers* under evidence anatomy).
+   clarification marker in a consumed section is not a defect but a missing input: a scanning
+   lane (intake, design) PARKs on it (see *Clarification markers* under evidence anatomy).
 
    **Bounce cap (bounded loops).** Before EMITting a BOUNCE, read the issue's outcome history
    (`history`) for this lane's prior BOUNCEs to the same target lane for the same class of
@@ -333,6 +333,25 @@ for *missing inputs* mid-phase: parked items beg for an answer; queued items sit
    sweep see the tree as dirty (lesson of #688). All EMIT goes through the emit ritual in step 3
    — never a hand-rolled `echo`/`gh` that echoes the result line.
 
+### Revert-run-restore
+
+The one procedure build and verify use to prove a test's red when the implementation already
+exists (an adopted branch, a CONTINUE pass, verify's re-proof): in the worktree, take the
+implementation back to its pre-change state with the test left in place, run the test, confirm
+it fails on its assertion, then restore. Each lane's own file says what it does when a step
+cannot run.
+
+- **Precondition.** `git status --porcelain -- <impl files>` is empty: **no** uncommitted change
+  to those files, yours or anyone's. An uncommitted edit you did not create is never discarded
+  (*Tree hygiene*, above).
+- **Revert.** Files that existed before the change are reverse-applied:
+  `git diff $(git merge-base HEAD origin/<DEFAULT_BRANCH>)..HEAD -- <pre-existing impl files> | git apply -R`.
+  Files the change **created** are left out of that command (reverse-applying would delete them,
+  and the test would then fail on an import) and are instead edited down to a stub that loads
+  and returns a neutral value.
+- **Restore.** `git checkout HEAD -- <impl files>`, then confirm
+  `git status --porcelain -- <impl files>` is empty again.
+
 ## Project invariants (bind in every lane)
 
 These come from the profile — they are acceptance criteria on **every** change, checked at build,
@@ -358,8 +377,12 @@ proven at verify, and audited at audit:
 
 The issue's **evidence record** holds the durable, addressable artifacts as named sections, one
 per owner; **comments** (the binding's discussion channel) are protocol traffic (claims, emits,
-PARK questions, verify/audit reports). Workers edit only their own sections and always preserve
-the original author text at the top. The section headings are canonical; *where* they live (issue
+PARK questions, verify/audit reports). Workers edit only their own sections, with two sanctioned
+exceptions, and always preserve the original author text at the top. The exceptions: design
+replaces an answered clarification marker in intake's sections, touching only the marker span
+(*Clarification markers*, Resume); and build restores `## Acceptance criteria` verbatim from the
+`### Acceptance criteria snapshot` in design's newest ADVANCE on an acceptance-criteria-drift
+bounce (`lanes/build.md`). The section headings are canonical; *where* they live (issue
 body, Feature description, PBI description) is the binding's `read` / `write-section` row.
 
 | Artifact section | Written by | Consumed by |
@@ -376,34 +399,39 @@ An unresolved ambiguity is never carried forward as prose. Its author writes one
 inline marker at the point of ambiguity, so "is this section settled?" is a search for the
 literal prefix `[NEEDS CLARIFICATION:` **in plain prose**, not a judgment each lane repeats:
 
-    [NEEDS CLARIFICATION: <question> Recommended: <answer>]
+```text
+[NEEDS CLARIFICATION: <question> Recommended: <answer>]
+```
 
 - **Where.** Only in `## Requirements`, `## Acceptance criteria` (written by intake) and
   `## Implementation plan` (written by design). Only the lane that owns a section writes a
   marker in it.
-- **Mention versus marker.** A marker is **open** only when it sits in plain prose. The same
-  syntax inside an inline code span or a fenced or indented code block is a
-  mention, not a marker: it never blocks ADVANCE, never causes a PARK, and is never replaced on
-  resume. So an author who means an open marker writes it in plain prose, never in backticks,
-  and anyone who cites the syntax (a requirement about markers, a spec, a quote) always puts it
-  in code. The scan is mechanical: find the literal prefix, discard hits inside code spans or
-  code blocks; what remains is open.
+- **Mention versus marker.** This bullet is the one full statement of the rule; the lanes link
+  here. A marker is **open** only when it sits in plain prose. The same syntax inside an inline
+  code span or a fenced code block is a mention, not a marker: it never blocks ADVANCE, never
+  causes a PARK, and is never replaced on resume. An **indented** code block is not a mention:
+  it is read as prose, so a marker in one is open and blocks ADVANCE (the binding's `emit`
+  guard strips fenced blocks and inline code spans only). So an author who means an open marker
+  writes it in plain prose, never in backticks, and anyone who cites the syntax (a requirement
+  about markers, a spec, a quote) always puts it in an inline code span or a fenced block, never
+  in an indented one. The scan is mechanical: find the literal prefix, discard hits inside
+  inline code spans or fenced code blocks; what remains is open.
 - **When.** Only for a missing input with **no defensible default**. Where a reasonable default
   exists, the worker decides and the human vetoes later (at `stage:queued` for the plan, through
   intake's debate for scope). A marker is not a way to avoid deciding.
-- **Gate.** A lane may not ADVANCE while an open marker sits in any section it **owns or
-  consumes at its own stage**: intake checks `## Requirements` and `## Acceptance criteria`;
-  design checks those two and `## Implementation plan`. An open marker means PARK
-  (`sdlc:needs-human`, lane unchanged), with **every** open marker gathered into **one**
-  checklist comment, one item per marker: `- [ ] <section>: <question> (recommended: <answer>)`.
+- **Gate.** Only the two **scanning lanes**, intake and design, scan for markers. A scanning
+  lane may not ADVANCE while an open marker sits in any section it **owns or consumes at its own
+  stage**: intake checks `## Requirements` and `## Acceptance criteria`; design checks those two
+  and `## Implementation plan`. An open marker means PARK (`sdlc:needs-human`, lane unchanged),
+  with **every** open marker gathered into **one** checklist comment, one item per marker:
+  `- [ ] <section>: <question> (recommended: <answer>)`. Build, verify, audit and ship never
+  scan, though build consumes intake's and design's sections: an item reaches them only past
+  design's gate. No lane scans a section it neither owns nor consumes at its stage.
 - **Resume.** After a trusted human answers in-thread, the worker replaces each answered marker **in
   place** with the settled text (`write-section`; the body holds only the current version), then
   proceeds. A marker left unanswered stays, and the item re-PARKs with the same checklist. Design
-  may replace a marker in intake's sections, touching only the marker span; that is the one
-  exception to section ownership.
-- **Grandfather clause.** Items already past a lane when this rule lands are not re-gated:
-  build, verify, audit and ship do not scan for markers, and no lane scans sections it neither
-  owns nor consumes at its stage.
+  may replace a marker in intake's sections, touching only the marker span; that is one of the
+  sanctioned exceptions to section ownership (*Evidence anatomy*, above).
 
 ## Files
 

@@ -47,14 +47,13 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
     pass's fan-out or lesson entry) or
     merges with no hand-resolved non-doc hunk → the evidence covers the code; proceed.
   - Any commit touching a non-doc path after the audited SHA — or between the verified SHA and
-    the audited one — is un-reviewed code: **BOUNCE → build**, naming the commits. Build
+    the audited one — is un-reviewed code: **BOUNCE → build**, naming the commits (class
+    `unreviewed-commits`, the same class audit uses for a late push). Build
     accounts for them and re-advances (or PARKs commits the plan does not explain), and verify and audit re-run on the real HEAD; ship never
     re-verifies or re-audits in their place.
-  - A report that names no SHA (written before this rule): fall back to dates — a non-doc commit
-    that reached the branch after that report's comment timestamp is the same bounce (judge by
-    push time where the code host shows it — on GitHub that is the PR timeline, so only once a
-    PR exists — since a commit date can predate its push; commit date otherwise); none →
-    proceed, and say "reports predate SHA recording; checked by date" in the proof block.
+  - A verify or audit report that names no SHA: **PARK** naming the report. Verify's report
+    and audit's audited-SHA input always record one, so a missing SHA is an anomaly for a
+    human, not something to judge by dates.
   - The no-branch fallback runs this gate on the host branch verify cut, like any issue branch.
 - **Merge `origin/<DEFAULT_BRANCH>` unconditionally** — ship is the exception to the staleness rule's
   overlap check, because the PR must be mergeable. Docs-only conflicts you may resolve yourself; any
@@ -65,8 +64,8 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
   `<FULL_SUITE_CMD>` and `<LINT_CMD>` on it before opening the PR. The gate above already
   ruled out un-reviewed branch code, so any such path came in through a merge of
   `<DEFAULT_BRANCH>` — yours just now, or one already on the branch that no suite has run on —
-  which is why the trigger is the audited SHA and not whether your own merge was a no-op. No
-  audited SHA to diff against (pre-rule report) → run the check. Red → **push the merge commit**, then
+  which is why the trigger is the audited SHA and not whether your own merge was a no-op. Red →
+  **push the merge commit**, then
   **BOUNCE → build** with the failing test names and output, stating that the red is from the
   post-merge check: build then works on the same merged tree, and its baseline check sorts a
   broken `<DEFAULT_BRANCH>` from a real interaction between this change and what landed. Never
@@ -123,7 +122,7 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
   evidence from the issue thread. End the PR body with any attribution your repo policy requires.
   The block is **copied from the reports, never restated from memory**; a field with nothing
   behind it says "none recorded" rather than being filled in:
-  - **Head:** the branch HEAD SHA after your docs commit (the PR's head), and the SHAs verify and audit evaluated (or "checked by date").
+  - **Head:** the branch HEAD SHA after your docs commit (the PR's head), and the SHAs verify and audit evaluated.
   - **Verify:** suite and lint-gate results, any `<KNOWN_ENV_LIMITS>` substitution in its declared
     wording, link to the report comment.
   - **Audit:** verdict, count of advisory findings, link to the report comment.
@@ -150,7 +149,7 @@ Otherwise, in the issue's worktree (`<WORKTREE_ROOT>/<issue#>`) on build's branc
   check). Swap `stage:ship` → `stage:build`, remove `sdlc:wip`, comment the
   specific issue. Rare — the earlier gates should have caught code.
 - **PARK** — needs a human: the fan-out exposes a docs/behavior contradiction a human must reconcile,
-  or merge policy needs a human decision. Add `sdlc:needs-human`, remove `sdlc:wip`, comment specifics.
+  or merge policy needs a human decision, or a verify or audit report names no SHA. Add `sdlc:needs-human`, remove `sdlc:wip`, comment specifics.
   Lane stays `stage:ship`. (Code merge conflicts BOUNCE to build, not PARK.)
 
 ### 4. STOP

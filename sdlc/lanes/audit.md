@@ -41,6 +41,13 @@ Apply `<AUDIT_STANCE>` **inline**, adversarially. Never spawn or delegate it. Sk
     (`test/<issue#>-<slug>`, named in verify's report) diffed against `origin/<DEFAULT_BRANCH>` —
     its marker commit and any tests verify added. Note in the report that you reviewed the
     introducing commits plus the host branch's diff.
+- **Commits after verify — before the review.** Read the branch HEAD SHA from verify's newest
+  ADVANCE report and list the branch's own commits after it:
+  `git log --name-only <verify-sha>..origin/<branch> --not origin/<DEFAULT_BRANCH>`. Classify
+  them with ship's rule (`ship.md`, *Evidence-at-HEAD gate*): commits confined to
+  `<DOCS_SINKS>` or `<LESSONS_DIR>` paths, and merges with no hand-resolved non-doc hunk, are
+  fine. Any other commit is un-reviewed code that ship's gate would always bounce: **BOUNCE →
+  build** naming the commits (class `unreviewed-commits`), without reviewing.
 - **Review the diff inline, read-only**, against:
   - **Authorization** at every trust boundary — does each state-changing path check the actor may do it?
   - **Input validation** of all externally-supplied data; **injection** surfaces (SQL / command /
@@ -76,13 +83,18 @@ Apply `<AUDIT_STANCE>` **inline**, adversarially. Never spawn or delegate it. Sk
   on the no-branch fallback it is the host branch head): the outcome records it as the audited
   head, and the op refuses, writing nothing, when the branch's remote head is no longer that SHA or
   cannot be read — your claim stays live. On a
-  mismatch (a push landed after your review), re-review the diff at the new head once and emit
-  again with its SHA; a second mismatch is a **PARK** (someone keeps pushing to a branch under
-  audit). An unreadable head that persists after one retry is a PARK too.
+  mismatch (a push landed after your review), classify the commits between the head you
+  reviewed and the new head with the same rule as above. Doc-only: re-review the diff at the new
+  head once and emit again with its SHA (ship's gate accepts doc-only commits). Any non-doc
+  commit: **BOUNCE → build** naming them (class `unreviewed-commits`). A second mismatch is a
+  **PARK** (someone keeps pushing to a branch under audit). An unreadable head that persists
+  after one retry is a PARK too.
 - **BOUNCE → `stage:build`** — a blocking, fixable defect: a missing authz check, unvalidated input, an
   injection surface, a single-actor assumption, an invariant violation. Swap `stage:audit` →
   `stage:build`, remove `sdlc:wip`, comment the specific finding (**file:line** + fix direction).
-  Apply the README **bounce cap**: two prior audit→build bounces on this issue for the same finding
+  Second reason: un-reviewed non-doc commits after verify's SHA or after the head you reviewed
+  (above) — not a finding, so name the commits instead of a file:line, with class
+  `unreviewed-commits`. Apply the README **bounce cap**: two prior audit→build bounces on this issue for the same finding
   class (the `bounces:` line of `sdlc context <issue>` gives the pair counts; the class is your call)
   → PARK with the loop history instead of a third bounce. The
   fix re-flows build → verify → audit — that re-validation is intended, not waste. **Audit finds; build

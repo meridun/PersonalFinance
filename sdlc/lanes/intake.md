@@ -165,8 +165,8 @@ the design worker — never write or edit those here.
 ### 3. EMIT exactly one outcome
 - **ADVANCE** — coherent, scoped, novel, requirements + AC written into the body, no open
   `[NEEDS CLARIFICATION:` marker left in `## Requirements` or `## Acceptance criteria` (scan both
-  before emitting; only a marker in plain prose is open: the syntax inside a code span or code
-  block is a mention, not a marker, and does not block), and no product/scope question open (either
+  before emitting; which hits are a mention, not a marker, is stated once in the README,
+  *Clarification markers*, Mention versus marker), and no product/scope question open (either
   none existed, or a trusted human's answer to a prior PARK is now in-thread). If you are graduating
   an answered debate: append the one-line decision + issue link to `<DECISION_RECORD>` and land it
   on `<DEFAULT_BRANCH>` now — decisions are shared reference, not build-branch cargo. Never use the
@@ -266,8 +266,6 @@ dependency edge).
   artifacts — read them before deciding anything is missing; and an issue filed to **enroll
   in-flight developer work** starts from a branch that already exists — intake's job there is to
   describe the *gap*, not to pretend the work is greenfield.
-- **Clarification markers are not retroactive.** Items already past intake when the marker rule
-  landed are not re-gated, and intake scans only the two sections it owns.
 - **No code changes, no branches.** Intake reads, re-stages, and edits only the
   `## Requirements` / `## Acceptance criteria` sections; its sole repo edit is the
   `<DECISION_RECORD>` graduation via the throwaway docs-only worktree.

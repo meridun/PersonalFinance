@@ -18,7 +18,7 @@ Required:
 |---|---|---|
 | `BINDING` | `gh-issue` | which `bindings/<name>/BINDING.md` is bound (`gh-issue` here; `ado-feature` · `ado-pbi` live upstream in model-repo and are not carried) |
 | `SDLC_CLI` | `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` | the binding's deterministic core invocation, or `none` (`sdlc …` in any prompt means this). Pinned to the main checkout (`<REPO_PATH>`) so a worker inside an issue worktree never runs its branch's unmerged copy of the CLI. `<REPO_PATH>` is derived, so the dispatcher resolves it to an absolute path once and inlines it in each worker prompt; no tracked file holds a machine-specific path |
-| `SPEC_VERSION` | `model-repo 402b152 (unreleased, 2026-12-07)` | model-repo sha this profile tracks: unreleased `dev`, taken deliberately to dogfood it before a release tag exists; see the pin in `docs/Development_AgenticSDLC.md` |
+| `SPEC_VERSION` | `model-repo 67c49c6 (unreleased, 2026-12-08)` | model-repo sha this profile tracks: unreleased `dev`, taken deliberately to dogfood it before a release tag exists; see the pin in `docs/Development_AgenticSDLC.md` |
 | `PROJECT` | `PersonalFinance` | project name (every worker's opening line) |
 | `REPO_PATH` | the main checkout: the first entry of `git worktree list` (derived, never a literal path) | local working directory the scheduled agent runs in |
 | `WORKER_AGENT` | `sdlc-worker` | the isolated worker agent's `subagent_type` name — `.github/agents/sdlc-worker.agent.md` here |
@@ -59,7 +59,7 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 | `VERIFY_STANCE` | the `verifier` role's adversarial stance, checklist in `.github/agents/verifier.agent.md` (this repo ships the role agents, `docs/Development_ModelRouting.md`) | verify: an extra review stance or checklist the lane applies **inline** — never spawned, never delegated. Unbound → that clause is skipped |
 | `AUDIT_STANCE` | the `security-executor` role's checklist in `.github/agents/security-executor.agent.md` | audit: an extra review stance or checklist the lane applies **inline**, adversarially — never spawned, never delegated. Unbound → that clause is skipped |
 | `TELEMETRY_ENV` | | dispatch: where the dispatcher's launch environment enables Claude Code telemetry, and the static resource tag it sets (variable list in `docs/Development_SdlcAdoption.md`); never the secret itself. Unbound → no telemetry, and the digest says `telemetry: off`. Prompt, response and tool content stay redacted; never bind a content-logging variable |
-| `GARDEN_FINDINGS` | | dispatch Step 0c: path, relative to `<REPO_PATH>`, of a drift detector's findings file (a JSON array of `{"title", "body", "duplicate_of"?}`, the `discover` schema). Bound → the binding's `garden` op files each new finding as a `stage:intake` issue on `sdlc:hold`, at most 3 open at once; a human removes the hold to release each one. Unbound → Step 0c is skipped and the digest says `garden: off`. A detector must never write a security-sensitive finding there. Unbound here: upstream ships no detector yet, and the `sdlc:garden` label is not created |
+| `GARDEN_FINDINGS` | `.sdlc/garden-findings.json` | dispatch Step 0c: path, relative to `<REPO_PATH>`, of a drift detector's findings file (a JSON array of `{"title", "body", "duplicate_of"?}`, the `discover` schema). Bound → the binding's `garden` op files each new finding as a `stage:intake` issue on `sdlc:hold`, at most 3 open at once; a human removes the hold to release each one. Unbound → Step 0c is skipped and the digest says `garden: off`. A detector must never write a security-sensitive finding there. Unbound here: upstream ships no detector yet, and the `sdlc:garden` label is not created |
 
 ## Variation points (`docs/Development_SdlcComposability.md`)
 
@@ -69,7 +69,8 @@ three cap keys, that cap is not applied; `dispatch.md` per-lane step 5 holds wha
 - **VP2 topology:** single repo.
 - **VP3 modules:** design UX track **off** (`DESIGN_ARTIFACTS` unbound — spec track only); PSI
   lane **off**; lessons loop **on** (`LESSONS_DIR` bound; the directory is created by the first
-  entry); gardening generator **off** (`GARDEN_FINDINGS` unbound — dispatch Step 0c skipped).
+  entry); gardening generator **on** (`GARDEN_FINDINGS` bound, `sdlc:garden` label created); no detector
+  writes the findings file yet, so Step 0c runs and files nothing until one does.
 - **VP4 dispatcher:** trigger is an **hourly scheduled task**, a thin pointer to `dispatch.md`
   registered on the machine that runs it (not stored in this repo), one cycle per run; focused
   runs (`focus.md`, one issue at a time) under `attended.md` stay available on request. Worker
@@ -93,7 +94,7 @@ List each with why. Undeclared divergence is drift; declared divergence is legit
 - `bindings/ado-feature`, `bindings/ado-pbi` and `docs/Development_SdlcProfileExample_Ado*.md`
   are not carried. As in pemr, the links to them in `docs/Development_SdlcAdoption.md`,
   `docs/Development_SdlcComposability.md` and `sdlc/bindings/README.md` point at
-  `meridun/model-repo` at `402b152` and are marked model-repo only. Why: no Azure DevOps.
+  `meridun/model-repo` at `67c49c6` and are marked model-repo only. Why: no Azure DevOps.
 - `sdlc/tools/` lint ratchet (and `test/check-lint-baseline.test.mjs`) is not carried;
   `LINT_RATCHET_CMD` unbound. The core file `sdlc/README.md` keeps its link to
   `tools/check-lint-baseline.mjs`, which is dead here (core left verbatim, as pemr does). Why:
