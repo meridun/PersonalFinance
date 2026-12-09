@@ -92,6 +92,12 @@ _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 # most one '.' or ',' separator), kept as text and never converted.
 _DECIMAL_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)")
 _MAX_DECIMAL_TEXT = 40
+
+
+def is_decimal_text(value: str) -> bool:
+    """True when ``value`` has the ``UNITS`` / ``UNITPRICE`` decimal-text shape: at most
+    ``_MAX_DECIMAL_TEXT`` characters, optional sign, digits, at most one '.' or ','."""
+    return len(value) <= _MAX_DECIMAL_TEXT and _DECIMAL_TEXT_RE.fullmatch(value) is not None
 # A run of U+FFFD (the replacement character a lossy export leaves where a character was lost).
 _REPLACEMENT_RE = re.compile("\ufffd+")
 

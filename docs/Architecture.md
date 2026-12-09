@@ -145,7 +145,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
 | `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status`. A `manual` or `backfill` row's FilingCabinet documents are `external_ref` rows (`entity_type='balance_snapshot'`, see "Balance snapshots") |
 | `balance_document_note` | the optional note on one balance document reference (011): `external_ref_id` (unique; a `balance_snapshot` reference), `note` (non-blank), `created_at`; never updated; deleted with its reference or its balance; not counted by `status` |
-| `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
+| `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's or the extraction submission's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
@@ -161,8 +161,8 @@ from transactions, and it never creates or changes one.
 - **Sources.** `statement`: the ledger balance an import stated (OFX/QFX `LEDGERBAL`; for an
   investment statement, its total market value as of `DTASOF`: every `INVPOSLIST` position's
   `MKTVAL` plus `INVBAL` `AVAILCASH`, unless the broker also lists that cash as a position, per
-  the cash rule under "Market value" in "Statement import"; or the closing balance and period
-  end of an agent extraction
+  the cash rule under "Market value" in "Statement import"; or the closing balance, or for an
+  investment or retirement account the `market_value`, and period end of an agent extraction
   passed to `import_extraction`), recorded
   inside the import's write transaction, so a failed import leaves none; re-imports and dry runs
   record none. `manual`: `pf balance add --account --date --amount [--filed SHA256 [--note
@@ -974,8 +974,9 @@ with these differences:
   (`YYYY-MM-DD`), `amount` (decimal **text**, account-relative; a JSON number is refused, so no
   float reaches the engine), `description`, optional `payee` and `currency`; and optional
   `currency`, `period_start`/`period_end`, `opening_balance`/`closing_balance` (both or
-  neither, ledger sign: a debt owed is negative) and `period_total`. Unknown keys, a bad date,
-  an amount `money.parse_amount` refuses, a currency other than the account's, a blank
+  neither, ledger sign: a debt owed is negative) and `period_total`; for an investment or
+  retirement account also a row `investment` object and `market_value` (below). Unknown keys,
+  a bad date, an amount `money.parse_amount` refuses, a currency other than the account's, a blank
   description, a field over 1,000 characters, a row outside the stated period or a start after
   the end refuse the whole submission with nothing written. Messages name the row and field,
   never a description, payee, amount or date.
@@ -988,8 +989,25 @@ with these differences:
   `period_total`, whichever are given; a mismatch is refused, with the expected and actual
   totals in the message, and there is no override. With no stated totals the import proceeds,
   `reconciliation.status` is `not_reconciled`, and `warnings` says so (the CLI prints it). The
-  result's `date_range` is the stated period and `ledger_balance` the closing balance as of
-  the period end.
+  result's `date_range` is the stated period and `ledger_balance` the closing balance (or the
+  `market_value`) as of the period end, with `balance_source` naming which.
+- **Investment statements.** A broker's download often reaches back only a limited time, so
+  an `investment` or `retirement` account's older history is extracted too. Each row may carry
+  an `investment` object, on every row or on none (a partial set is refused naming the first
+  row without one): `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`, the OFX
+  path's vocabulary; `extraction.ACTION_INTERNAL`), optional `units` and `unit_price` as
+  decimal text, sanitised and checked as in the OFX path and never converted. `internal` is
+  derived from the action (buy, sell, reinvest) and refused if submitted; the row gets a
+  `txn_investment` row, so the reports leave it out exactly as an OFX one. A `buy` with a
+  positive amount or a `sell` with a negative one is refused (as for OFX); zero and the other
+  actions are not checked. The object on any other account type refuses the submission.
+  `market_value` (decimal text, ledger sign) needs `period_end`, is refused with
+  `closing_balance` (one statement balance per batch) and for any other account type, and is
+  recorded as the batch's first-wins `statement` snapshot; it never enters reconciliation, so
+  these statements reconcile through `period_total`, the net cash movement. The result adds
+  `internal_rows` and `balance_source` (both None for `already_imported`). The dedup key is
+  unchanged (the action is not in it). An OFX download later imported over the same dates is the owner's concern: `ext:`
+  and `ofx:` keys never match, so overlapping rows import twice.
 - **Dedup key.** `ext:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`,
   exactly the CSV no-id key under its own prefix, so it can only be `new` or `duplicate`, an
   overlapping statement re-imports without duplicates, and the CSV limits (a), (b) and (c)

@@ -1,0 +1,19 @@
+{
+  "currency": "USD",
+  "period_start": "2026-01-01",
+  "period_end": "2026-01-31",
+  "period_total": "0.00",
+  "market_value": "10450.00",
+  "rows": [
+    {"posted_on": "2026-01-05", "amount": "50.00", "description": "Transfer from bank",
+     "investment": {"action": "cash"}},
+    {"posted_on": "2026-01-06", "amount": "-50.00", "description": "Bought Example Index Fund",
+     "payee": "Example Index Fund",
+     "investment": {"action": "buy", "units": "2.5", "unit_price": "20.00"}},
+    {"posted_on": "2026-01-20", "amount": "30.00", "description": "Dividend",
+     "payee": "Example Index Fund", "investment": {"action": "income"}},
+    {"posted_on": "2026-01-20", "amount": "-30.00", "description": "Dividend reinvested",
+     "payee": "Example Index Fund",
+     "investment": {"action": "reinvest", "units": "1.4", "unit_price": "21.4286"}}
+  ]
+}

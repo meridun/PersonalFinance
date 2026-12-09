@@ -278,3 +278,146 @@ def test_load_submission_file_refusals(tmp_path):
         extraction.load_submission_file(tmp_path / "missing.json")
     with pytest.raises(extraction.ExtractionError, match="regular file"):
         extraction.load_submission_file(tmp_path)
+
+
+# --- investment statements (#91) ------------------------------------------------------------
+
+def inv(action, amount="-1.00", **extra):
+    return row(amount=amount, investment={"action": action, **extra})
+
+
+def inv_sub(*rows, **overrides):
+    return {"rows": list(rows), **overrides}
+
+
+def validate_inv(data, currency="USD"):
+    return extraction.validate(data, currency, investment_account=True)
+
+
+def refused_inv(data, *secret, match=None, investment_account=True):
+    with pytest.raises(extraction.ExtractionError, match=match) as info:
+        extraction.validate(data, "USD", investment_account=investment_account)
+    message = str(info.value)
+    for text in secret:
+        assert text not in message
+    assert message.endswith("nothing imported")
+    return message
+
+
+@pytest.mark.parametrize(("action", "amount", "internal"), [
+    ("buy", "-50.00", True), ("sell", "50.00", True), ("reinvest", "-30.00", True),
+    ("income", "30.00", False), ("expense", "-2.00", False), ("cash", "50.00", False)])
+def test_each_action_maps_to_its_internal_flag(action, amount, internal):
+    s = validate_inv(inv_sub(inv(action, amount)))
+    assert s.rows[0]["investment"] == {"action": action, "internal": internal,
+                                       "units_text": None, "unit_price_text": None}
+
+
+def test_action_table_matches_the_ofx_path():
+    from personalfinance import importer, ofx
+
+    assert set(extraction.ACTION_INTERNAL) == set(importer.INVESTMENT_ACTIONS)
+    for action, internal, _ in ofx.INVESTMENT_TYPES.values():
+        assert extraction.ACTION_INTERNAL[action] is internal
+
+
+def test_units_and_unit_price_are_kept_as_sanitised_text():
+    s = validate_inv(inv_sub(
+        inv("buy", "-50.00", units=" 2.5\x00 ", unit_price="20,00"),
+        inv("cash", "50.00", units=None)))
+    assert s.rows[0]["investment"]["units_text"] == "2.5"
+    assert s.rows[0]["investment"]["unit_price_text"] == "20,00"
+    assert s.rows[1]["investment"]["units_text"] is None
+    assert s.rows[1]["investment"]["unit_price_text"] is None
+    # never arithmetic: the row sum is the amounts only
+    assert extraction.reconcile(s, "USD")["row_sum_minor"] == 0
+
+
+@pytest.mark.parametrize("bad", [12, 1.5, True, "", "   ", "1.2.3", "12abc", "9" * 41])
+@pytest.mark.parametrize("field", ["units", "unit_price"])
+def test_bad_units_and_unit_price_are_refused_without_echo(field, bad):
+    message = refused_inv(inv_sub(inv("buy", **{field: bad})),
+                          match=f"row 1, investment, {field}")
+    if isinstance(bad, str) and bad.strip():
+        assert bad not in message
+
+
+def test_unknown_or_missing_action_is_refused_without_echo():
+    message = refused_inv(inv_sub(inv("SECRETACTION")), "SECRETACTION",
+                          match="row 1, investment, action")
+    assert "buy" in message and "reinvest" in message
+    refused_inv(inv_sub(row(investment={"units": "1"})), match="row 1, investment, action")
+    refused_inv(inv_sub(inv(7)), match="row 1, investment, action")
+
+
+def test_unknown_key_and_internal_are_refused():
+    refused_inv(inv_sub(inv("buy", secret_key="x")), "secret_key",
+                match="row 1, investment: unknown key")
+    message = refused_inv(inv_sub(inv("cash", "1.00", internal=False)),
+                          match="row 1, investment, internal")
+    assert "derived from action" in message
+    refused_inv(inv_sub(row(investment="buy")), match="row 1, investment")
+    refused_inv(inv_sub(row(investment=None)), match="row 1, investment")
+
+
+def test_investment_object_on_a_non_investment_account_is_refused():
+    refused_inv(inv_sub(inv("cash", "1.00")), investment_account=False,
+                match="row 1, investment: only for an investment or retirement account")
+
+
+def test_mixed_submission_is_refused_naming_the_row():
+    refused_inv(inv_sub(inv("cash", "1.00"), row(), inv("buy")),
+                match="row 2, investment: is missing")
+    refused_inv(inv_sub(row(), inv("buy")), match="row 1, investment: is missing")
+
+
+def test_plain_submission_on_an_investment_account_is_unchanged():
+    plain = extraction.validate(sub(), "USD")
+    on_inv = validate_inv(sub())
+    assert on_inv == plain
+    assert all("investment" not in r for r in on_inv.rows)
+
+
+@pytest.mark.parametrize(("action", "amount"), [("buy", "50.00"), ("sell", "-50.00")])
+def test_wrong_sign_buy_or_sell_is_refused_without_echo(action, amount):
+    message = refused_inv(inv_sub(inv("cash", "1.00"), inv(action, amount)), "50.00",
+                          match="row 2, amount")
+    assert ("money out" if action == "buy" else "money in") in message
+
+
+@pytest.mark.parametrize(("action", "amount"), [
+    ("buy", "-50.00"), ("sell", "50.00"), ("buy", "0.00"), ("sell", "0.00"),
+    *[(a, s) for a in ("reinvest", "income", "expense", "cash") for s in ("5.00", "-5.00")]])
+def test_right_sign_and_unchecked_actions_are_accepted(action, amount):
+    validate_inv(inv_sub(inv(action, amount)))
+
+
+def test_market_value_is_parsed_and_never_reconciled():
+    data = inv_sub(inv("cash", "50.00"), inv("buy", "-50.00"), period_end="2026-01-31",
+                   period_total="0.00", market_value="10450.00")
+    s = validate_inv(data)
+    assert s.market_minor == 1045000
+    rec = extraction.reconcile(s, "USD")
+    without = extraction.reconcile(validate_inv({k: v for k, v in data.items()
+                                                 if k != "market_value"}), "USD")
+    assert rec == without
+
+
+def test_market_value_refusals():
+    base = inv_sub(inv("cash", "50.00"), period_end="2026-01-31", market_value="100.00")
+    refused_inv({k: v for k, v in base.items() if k != "period_end"},
+                match="market_value: needs period_end")
+    refused_inv(dict(base, opening_balance="0.00", closing_balance="50.00"),
+                match="market_value: give it or closing_balance, not both")
+    refused_inv(dict(base, rows=[row()]), investment_account=False,
+                match="market_value: only for an investment or retirement account")
+    refused_inv(dict(base, market_value=100), match="market_value")
+    refused_inv(dict(base, market_value="1,000.00"), "1,000.00", match="market_value")
+
+
+def test_new_fields_do_not_mutate_the_submission():
+    data = inv_sub(inv("buy", "-5.00", units="1"), period_end="2026-01-31",
+                   market_value="5.00")
+    before = copy.deepcopy(data)
+    validate_inv(data)
+    assert data == before

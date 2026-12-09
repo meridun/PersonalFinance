@@ -1082,29 +1082,46 @@ def import_extraction(
     Same result keys, guards and refusals as :func:`import_ofx`, except: ``format`` is
     ``extraction``, ``binding`` is always ``unbound`` (no key file is read or created),
     ``currency`` is the account's, ``date_range`` is the stated period, ``ledger_balance`` is
-    the closing balance as of the period end (recorded as a ``statement`` balance snapshot
-    when both are given, see ``balance_snapshot``), and ``reconciliation`` (None for
-    ``already_imported``) is :func:`extraction.reconcile`'s result; ``not_reconciled`` adds
-    :data:`extraction.NOT_RECONCILED_WARNING` to ``warnings``. An invalid or mismatching
-    submission raises :class:`extraction.ExtractionError` with nothing written.
+    the ``market_value`` (an investment or retirement account) or else the closing balance, as
+    of the period end (recorded as a ``statement`` balance snapshot when a date is given, see
+    ``balance_snapshot``), ``balance_source`` says which (``market_value`` |
+    ``closing_balance`` | None), ``internal_rows`` counts the rows whose ``investment`` action
+    is internal (buy, sell, reinvest), and ``reconciliation`` is
+    :func:`extraction.reconcile`'s result; the last three are None for ``already_imported``.
+    ``not_reconciled`` adds :data:`extraction.NOT_RECONCILED_WARNING` to ``warnings``. An
+    invalid or mismatching submission raises :class:`extraction.ExtractionError` with nothing
+    written.
     """
     _, acct, _, sha256, filename = _identify(conn, document_path, account)
     result = _new_result(acct, "extraction", filename, sha256)
     result["reconciliation"] = None
+    result["internal_rows"] = None
+    result["balance_source"] = None
     prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
     if prior is not None:
         return _already(conn, acct, result, prior)
 
     currency = acct["currency"]
-    sub = extraction.validate(submission, currency)
+    sub = extraction.validate(submission, currency,
+                              investment_account=acct["type"] in INVESTMENT_ACCOUNT_TYPES)
     reconciliation = extraction.reconcile(sub, currency)
     dates = sorted(r["posted_on"] for r in sub.rows)
+    if sub.market_minor is not None:
+        ledger_balance = {"amount_minor": sub.market_minor, "as_of": sub.period_end}
+        balance_source = "market_value"
+    elif sub.closing_minor is not None:
+        ledger_balance = {"amount_minor": sub.closing_minor, "as_of": sub.period_end}
+        balance_source = "closing_balance"
+    else:
+        ledger_balance = balance_source = None
     result.update(
         currency=currency,
         date_range=({"start": sub.period_start, "end": sub.period_end}
                     if sub.period_start or sub.period_end else None),
-        ledger_balance=({"amount_minor": sub.closing_minor, "as_of": sub.period_end}
-                        if sub.closing_minor is not None else None),
+        ledger_balance=ledger_balance,
+        balance_source=balance_source,
+        internal_rows=sum(1 for r in sub.rows
+                          if r.get("investment") and r["investment"]["internal"]),
         first_posted_on=dates[0],
         last_posted_on=dates[-1],
         reconciliation=reconciliation,

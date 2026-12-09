@@ -40,7 +40,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `balance_lookup` | read | the stored balances a FilingCabinet document backs, by its `sha256`: account, date, source (`manual` or `backfill`), amount and each balance's `documents` (sha256 and note); an error when none does, naming an import batch that holds the reference instead (`pf balance lookup`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
-| `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download; the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
+| `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download, or an investment account's older statements (rows carry an `investment` action, `market_value` records the statement value); the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed; a dry run also lists each row whose category or rule tags would change (`rows`, at most 200, `rows_truncated`) (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
@@ -156,8 +156,10 @@ again. A statement balance's document is its import batch's (see the filing step
 ## Extraction procedure
 
 Only for an account whose institution offers no OFX/QFX or CSV export (commonly a loan or a
-credit line): the statement exists only as a document (a PDF) or an on-screen list. You read
-the document; the engine validates what you submit and records the document only by its hash.
+credit line), or for an investment or retirement account's history older than the broker's
+download reaches: the statement exists only as a document (a PDF) or an on-screen list. You
+read the document; the engine validates what you submit and records the document only by its
+hash.
 
 1. Put a copy of the statement document in the inbox directory, with the owner's agreement;
    `import_extraction` refuses any path outside it. The kept copy stays in the documents
@@ -189,6 +191,21 @@ the document; the engine validates what you submit and records the document only
    sha256, so each traces back to the original the owner keeps. `already_imported` is per
    account: resubmitting the document for an account already imported is refused, while
    another account in it still imports.
+8. **Investment statements** (an `investment` or `retirement` account): transcribe every
+   transaction, including the internal ones (buys, sells, reinvestments), and give each row an
+   `investment` object, on every row or on none: `action` is one of `buy`, `sell`, `reinvest`,
+   `income`, `expense` or `cash` (money moved in or out of the account), with optional `units`
+   and `unit_price` as text. A `buy` must be negative (money out) and a `sell` positive (money
+   in); the other actions are not sign-checked. Never send `internal`: the engine derives it
+   (buy, sell and reinvest are left out of spending and cash flow). A dividend that was
+   reinvested is two rows: the dividend (`income`, positive) and the reinvestment (`reinvest`,
+   negative). The statement's opening and closing **values** are market values, not row sums:
+   never give them as `opening_balance`/`closing_balance`. Give `period_total` as the net cash
+   movement (from the statement's own figures where it prints them), and the closing value as
+   `market_value` with `period_end`, recorded as the statement balance (never reconciled). In
+   the dry run also review `internal_rows` and the balance snapshot. The same period imported
+   later from an OFX download is the owner's concern: extracted and OFX rows never match as
+   duplicates, so tell the owner which dates an extraction covered.
 
 The CLI equivalent, for the owner: `pf import-extraction <document> --account <name>
 --submission <file.json> [--dry-run]`, the JSON file holding the same `rows` and totals.
