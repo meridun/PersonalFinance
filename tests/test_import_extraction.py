@@ -459,3 +459,222 @@ def test_mcp_dry_run_must_be_a_real_boolean_through_call_tool(live):
             "dry_run": "yes"}
     with pytest.raises(Exception, match="dry_run"):
         asyncio.run(server.call_tool("import_extraction", args))
+
+
+# --- investment statements (#91) ------------------------------------------------------------
+
+INV_STMT = FIXTURES / "invest_stmt.pdf"
+INV_SUB = load("invest_submission.json")
+
+
+@pytest.fixture()
+def invest(loan):
+    accounts.add_account(loan, name="Brokerage", type="investment")
+    accounts.add_account(loan, name="IRA", type="retirement")
+    return loan
+
+
+def inv_imp(conn, **kwargs):
+    kwargs.setdefault("account", "Brokerage")
+    kwargs.setdefault("submission", INV_SUB)
+    return imp(conn, document=kwargs.pop("document", INV_STMT), **kwargs)
+
+
+def investment_rows(conn):
+    return [tuple(r) for r in conn.execute(
+        "SELECT t.amount_minor, v.action, v.internal, v.units_text, v.unit_price_text "
+        "FROM txn t JOIN txn_investment v ON v.txn_id = t.txn_id ORDER BY t.txn_id")]
+
+
+def statement_snapshots(conn):
+    return [tuple(r) for r in conn.execute(
+        "SELECT a.name, s.as_of, s.balance_minor FROM balance_snapshot s "
+        "JOIN account a ON a.account_id = s.account_id WHERE s.source = 'statement' "
+        "ORDER BY s.balance_snapshot_id")]
+
+
+@pytest.mark.parametrize("account", ["Brokerage", "IRA"])
+def test_investment_rows_store_their_action_and_internal_flag(invest, account):
+    result = inv_imp(invest, account=account)
+    assert result["status"] == "imported", result
+    assert result["counts"] == {"new": 4, "duplicate": 0, "conflict": 0}
+    assert result["internal_rows"] == 2
+    assert investment_rows(invest) == [
+        (5000, "cash", 0, None, None),
+        (-5000, "buy", 1, "2.5", "20.00"),
+        (3000, "income", 0, None, None),
+        (-3000, "reinvest", 1, "1.4", "21.4286")]
+
+
+def test_internal_rows_are_left_out_of_spending_and_cash_flow(invest):
+    from personalfinance import reports
+
+    inv_imp(invest)
+    assert reports.spending(invest)["currencies"] == []
+    flow = reports.cashflow(invest)["currencies"]
+    assert flow[0]["totals"] == {"income_minor": 8000, "expenses_minor": 0,
+                                 "net_minor": 8000}
+
+
+def test_market_value_records_the_statement_snapshot(invest):
+    result = inv_imp(invest)
+    assert result["balance_source"] == "market_value"
+    assert result["ledger_balance"] == {"amount_minor": 1045000, "as_of": "2026-01-31"}
+    assert result["balance_snapshot"]["status"] == "recorded"
+    assert result["reconciliation"]["status"] == "reconciled"
+    assert result["reconciliation"]["row_sum_minor"] == 0
+    assert statement_snapshots(invest) == [("Brokerage", "2026-01-31", 1045000)]
+
+
+def test_a_different_stored_statement_value_is_kept_with_a_warning(invest):
+    inv_imp(invest, document=tmp_doc(invest, b"%PDF-1.4\n% fabricated earlier copy\n"),
+            submission=dict(INV_SUB, market_value="10000.00"))
+    result = inv_imp(invest)
+    assert result["status"] == "imported"
+    assert result["balance_snapshot"]["status"] == "conflict"
+    assert any("differs from the stored statement balance" in w for w in result["warnings"])
+    assert statement_snapshots(invest) == [("Brokerage", "2026-01-31", 1000000)]
+
+
+def test_investment_dry_run_reports_and_writes_nothing(invest):
+    before = state(invest)
+    snaps = statement_snapshots(invest)
+    result = inv_imp(invest, dry_run=True)
+    assert result["status"] == "dry_run"
+    assert result["internal_rows"] == 2
+    assert result["balance_source"] == "market_value"
+    assert result["balance_snapshot"]["status"] == "recorded"
+    assert result["balance_snapshot"]["balance_minor"] == 1045000
+    assert state(invest) == before
+    assert statement_snapshots(invest) == snaps
+    assert invest.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 0
+
+
+def test_investment_resubmission_is_already_imported(invest):
+    inv_imp(invest)
+    before = state(invest)
+    again = inv_imp(invest)
+    assert again["status"] == "already_imported"
+    assert again["internal_rows"] is None and again["balance_source"] is None
+    assert state(invest) == before
+
+
+def test_investment_object_on_a_loan_account_writes_nothing(invest):
+    before = state(invest)
+    with pytest.raises(extraction.ExtractionError,
+                       match="investment: only for an investment or retirement account"):
+        inv_imp(invest, account="Loan",
+                submission={k: v for k, v in INV_SUB.items() if k != "market_value"})
+    with pytest.raises(extraction.ExtractionError, match="market_value: only for"):
+        inv_imp(invest, account="Loan",
+                submission=dict(INV_SUB, rows=SUB["rows"], period_total="100.00"))
+    assert state(invest) == before
+
+
+@pytest.mark.parametrize("bad", [
+    {"action": "buy", "internal": False}, {"action": "transfer"}, {"action": "buy", "x": "1"}])
+def test_bad_investment_object_writes_nothing(invest, bad):
+    rows = [dict(INV_SUB["rows"][0]), dict(INV_SUB["rows"][1], investment=bad)]
+    before = state(invest)
+    with pytest.raises(extraction.ExtractionError, match="row 2, investment"):
+        inv_imp(invest, submission={"rows": rows})
+    assert state(invest) == before
+
+
+def test_wrong_sign_buy_writes_nothing(invest):
+    rows = [dict(r) for r in INV_SUB["rows"]]
+    rows[1]["amount"] = "50.00"
+    before = state(invest)
+    with pytest.raises(extraction.ExtractionError, match="row 2, amount") as info:
+        inv_imp(invest, submission={"rows": rows})
+    assert "50.00" not in str(info.value)
+    assert state(invest) == before
+
+
+def test_plain_submission_on_an_investment_account_is_unchanged(invest):
+    result = inv_imp(invest, submission=SUB, document=STMT)
+    assert result["status"] == "imported"
+    assert result["internal_rows"] == 0
+    assert result["balance_source"] == "closing_balance"
+    assert invest.execute("SELECT COUNT(*) FROM txn_investment").fetchone()[0] == 0
+
+
+def test_loan_result_reports_closing_balance_source(loan):
+    result = imp(loan)
+    assert result["internal_rows"] == 0 and result["balance_source"] == "closing_balance"
+    assert imp(loan, document=tmp_doc(loan, b"bare"),
+               submission={"rows": SUB["rows"]})["balance_source"] is None
+
+
+@pytest.fixture()
+def pf_inv(pf):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    return pf
+
+
+def test_cli_shows_market_value_and_internal_rows(pf_inv, tmp_path):
+    sub = write(tmp_path, INV_SUB)
+    rc, out, err = pf_inv("import-extraction", INV_STMT, "--account", "Brokerage",
+                          "--submission", sub, "--dry-run")
+    assert rc == 0, err
+    assert "market value 10450.00 USD as of 2026-01-31" in out
+    assert "ledger balance" not in out
+    assert "internal 2 (buys, sells and reinvestments: left out of spending and cash flow)" \
+        in out
+    assert "balance would be recorded" in out
+    rc, out, err = pf_inv("import-extraction", INV_STMT, "--account", "Brokerage",
+                          "--submission", sub, "--json")
+    assert rc == 0, err
+    result = json.loads(out)
+    assert result["internal_rows"] == 2 and result["balance_source"] == "market_value"
+    rc, out, err = pf_inv("import-extraction", INV_STMT, "--account", "Brokerage",
+                          "--submission", sub)
+    assert rc == 0 and "already imported" in out
+
+
+def test_cli_plain_output_has_no_internal_line(pf, tmp_path):
+    rc, out, err = pf("import-extraction", STMT, "--account", "Loan", "--submission",
+                      write(tmp_path, SUB), "--dry-run")
+    assert rc == 0, err
+    assert "internal" not in out and "market value" not in out
+    assert "ledger balance -900.00 USD as of 2026-01-31" in out
+
+
+def test_mcp_market_value_matches_the_cli(live, tmp_path, capsys):
+    db_path, inbox = live
+    conn = db.connect(db_path)
+    accounts.add_account(conn, name="Brokerage", type="investment")
+    conn.close()
+    shutil.copyfile(INV_STMT, inbox / "invest_stmt.pdf")
+    data = dict(INV_SUB)
+    rows = data.pop("rows")
+    dry = mcp_server.import_extraction("invest_stmt.pdf", "Brokerage", rows, dry_run=True,
+                                       **data)
+    assert dry["status"] == "dry_run" and dry["internal_rows"] == 2
+    result = mcp_server.import_extraction("invest_stmt.pdf", "Brokerage", rows, **data)
+    assert result["status"] == "imported"
+    other = tmp_path / "cli.db"
+    assert run(capsys, "--db", other, "migrate")[0] == 0
+    assert run(capsys, "--db", other, "account", "add", "--name", "Brokerage", "--type",
+               "investment")[0] == 0
+    rc, out, err = run(capsys, "--db", other, "import-extraction", INV_STMT, "--account",
+                       "Brokerage", "--submission", write(tmp_path, INV_SUB), "--json")
+    assert rc == 0, err
+    cli_result = json.loads(out)
+    for key in ("counts", "reconciliation", "internal_rows", "balance_source",
+                "ledger_balance"):
+        assert cli_result[key] == result[key], key
+    assert cli_result["balance_snapshot"]["balance_minor"] == \
+        result["balance_snapshot"]["balance_minor"]
+
+
+def test_mcp_tool_schema_has_market_value():
+    pytest.importorskip("mcp.server.fastmcp")
+    import asyncio
+
+    server = mcp_server.build_server()
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert "market_value" in tools["import_extraction"].inputSchema["properties"]
+    description = tools["import_extraction"].description
+    for phrase in ("investment", "market_value", "reinvest", "period_total", "OFX"):
+        assert phrase in description, phrase

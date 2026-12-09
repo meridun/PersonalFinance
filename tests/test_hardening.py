@@ -336,7 +336,7 @@ def test_build_server_registers_exactly_the_declared_tools():
     # rows and totals as arguments: no path, rebind, rules or key parameter.
     assert set(tools["import_extraction"].inputSchema["properties"]) == {
         "document", "account", "rows", "dry_run", "currency", "period_start", "period_end",
-        "opening_balance", "closing_balance", "period_total"}
+        "opening_balance", "closing_balance", "period_total", "market_value"}
     # A FilingCabinet reference is recorded and looked up by batch id and sha256 only (the
     # lookup may add an account name to choose among batches sharing a document): no file or
     # path parameter, so the tools never read, move or delete an inbox file.

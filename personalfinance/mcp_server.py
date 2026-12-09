@@ -386,7 +386,8 @@ def import_extraction(document: str, account: str, rows: list, dry_run: bool = F
                       currency: str | None = None, period_start: str | None = None,
                       period_end: str | None = None, opening_balance: str | None = None,
                       closing_balance: str | None = None,
-                      period_total: str | None = None) -> dict[str, Any]:
+                      period_total: str | None = None,
+                      market_value: str | None = None) -> dict[str, Any]:
     """[write] Import the rows an agent extracted from one statement document in the inbox.
     Mirrors ``pf import-extraction --json``.
 
@@ -405,7 +406,8 @@ def import_extraction(document: str, account: str, rows: list, dry_run: bool = F
     path = inbox_file(document, inbox_dir)
     submission = {"rows": rows, "currency": currency, "period_start": period_start,
                   "period_end": period_end, "opening_balance": opening_balance,
-                  "closing_balance": closing_balance, "period_total": period_total}
+                  "closing_balance": closing_balance, "period_total": period_total,
+                  "market_value": market_value}
     submission = {k: v for k, v in submission.items() if v is not None}
     rules_file = _rules_file(required=False)
     db_path = _db_path()
@@ -797,19 +799,29 @@ def build_server():
                                period_end: StrictStr | None = None,
                                opening_balance: StrictStr | None = None,
                                closing_balance: StrictStr | None = None,
-                               period_total: StrictStr | None = None) -> dict:
+                               period_total: StrictStr | None = None,
+                               market_value: StrictStr | None = None) -> dict:
         """Import the transactions you read from one statement document (a PDF in the inbox
-        directory) for an account with no OFX/QFX or CSV download. The document is only
-        hashed, never read by the engine. Each row: posted_on (YYYY-MM-DD), amount (decimal
-        text, account-relative: positive into the account, negative out), description, and
-        optional payee and currency. Give the statement's totals whenever it shows them:
-        opening_balance and closing_balance (both, ledger sign: a debt owed is negative)
-        and/or period_total; rows that do not sum to them are refused. Mask any account or
-        card number to its last 4 digits. Run with dry_run=true first, show the owner the
-        counts, the reconciliation and any warnings, and commit only after the owner
-        agrees."""
+        directory) for an account with no OFX/QFX or CSV download, or with history older than
+        its download reaches. The document is only hashed, never read by the engine. Each row:
+        posted_on (YYYY-MM-DD), amount (decimal text, account-relative: positive into the
+        account, negative out), description, and optional payee and currency. Give the
+        statement's totals whenever it shows them: opening_balance and closing_balance (both,
+        ledger sign: a debt owed is negative) and/or period_total; rows that do not sum to
+        them are refused. Mask any account or card number to its last 4 digits.
+        For an investment or retirement account statement, give every row (or none) an
+        investment object: action buy|sell|reinvest|income|expense|cash and optional units
+        and unit_price as text. A buy must be negative and a sell positive. Include the
+        internal rows (buy, sell, reinvest: left out of spending and cash flow); a dividend
+        reinvested is two rows (income +, reinvest -). Give period_total as the net cash
+        movement, and the statement's value as market_value with period_end, never as
+        opening_balance/closing_balance. A later OFX import overlapping the same dates is not
+        matched against these rows: tell the owner. Run with dry_run=true first, show the owner
+        the counts, the reconciliation, internal_rows, the balance snapshot and any warnings,
+        and commit only after the owner agrees."""
         return import_extraction(document, account, rows, dry_run, currency, period_start,
-                                 period_end, opening_balance, closing_balance, period_total)
+                                 period_end, opening_balance, closing_balance, period_total,
+                                 market_value)
 
     @server.tool(name="categorize", annotations={"readOnlyHint": False,
                                                  "destructiveHint": False,

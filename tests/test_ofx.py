@@ -823,3 +823,10 @@ def test_bank_and_investment_statements_in_one_file():
     doc = parse_text(bank.replace("</OFX>", body + "</OFX>"))
     assert [s.kind for s in doc.statements] == ["bank", "investment"]
     assert [len(s.transactions) for s in doc.statements] == [1, 2]
+
+
+def test_is_decimal_text_matches_the_units_shape():
+    for good in ("1", "-2.5", "+0,25", ".5", "10."):
+        assert ofx.is_decimal_text(good)
+    for bad in ("", "1.2.3", "1e5", "abc", "1 000", "9" * 41):
+        assert not ofx.is_decimal_text(bad)

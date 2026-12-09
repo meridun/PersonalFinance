@@ -537,6 +537,9 @@ def _print_import(result: dict) -> None:
           f"conflict {counts['conflict']}")
     if result.get("skipped_rows"):
         print(f"  skipped {result['skipped_rows']} (skip_rows_where)")
+    if result.get("internal_rows"):
+        print(f"  internal {result['internal_rows']} (buys, sells and reinvestments: left out "
+              "of spending and cash flow)")
     print(f"  categorized {result['categorized']}")
     note = result.get("rebind_note")
     if note:
@@ -556,7 +559,9 @@ def _print_import(result: dict) -> None:
     if result["ledger_balance"]:
         bal = result["ledger_balance"]
         as_of = f" as of {bal['as_of']}" if bal["as_of"] else ""
-        print(f"  ledger balance {money.format_minor(bal['amount_minor'], currency)} "
+        label = ("market value" if result.get("balance_source") == "market_value"
+                 else "ledger balance")
+        print(f"  {label} {money.format_minor(bal['amount_minor'], currency)} "
               f"{currency}{as_of}")
     if result.get("balance_parts"):
         print(f"  balance parts: {_balance_parts_text(result['balance_parts'], currency)}")

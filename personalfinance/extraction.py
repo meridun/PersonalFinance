@@ -12,14 +12,27 @@ validates the submission here::
       "opening_balance": "-1000.00",      # optional decimal text, both or neither; ledger
       "closing_balance": "-900.00",       #   sign: a debt owed is negative
       "period_total": "100.00",           # optional decimal text: the statement's net change
+      "market_value": "10450.00",         # optional, investment/retirement accounts only
       "rows": [                           # required, 1 to MAX_ROWS
         {"posted_on": "2026-01-15",       # YYYY-MM-DD
          "amount": "150.00",              # decimal text, account-relative (+ in, - out)
          "description": "Payment",        # required, non-blank
          "payee": "Example Lending Co.",  # optional
-         "currency": "USD"}               # optional: must equal the account's currency
+         "currency": "USD",               # optional: must equal the account's currency
+         "investment": {"action": "buy",  # optional, investment/retirement accounts only
+                        "units": "2.5", "unit_price": "20.00"}}  # optional decimal text
       ]
     }
+
+**Investment statements** (an ``investment`` or ``retirement`` account): each row may carry an
+``investment`` object, given on every row or on none. ``action`` is one of
+:data:`ACTION_INTERNAL`; ``internal`` is derived from it (buy, sell and reinvest are internal,
+left out of spending and cash flow) and is never accepted. ``units`` and ``unit_price`` are kept
+as sanitised text and never converted. As in the OFX path, a ``buy`` with a positive amount or a
+``sell`` with a negative one is refused. ``market_value`` (needs ``period_end``; not with
+``closing_balance``) is the statement's value, recorded as the batch's ``statement`` snapshot;
+it never takes part in reconciliation, so these statements reconcile through
+``period_total`` (the net cash movement).
 
 Unknown keys are refused at both levels, amounts must be JSON strings (a number is refused, so
 no float reaches the engine), and any problem refuses the whole submission
@@ -58,9 +71,11 @@ MAX_ROWS = ofx.MAX_TRANSACTIONS
 KEY_PREFIX = "ext:"
 ACCOUNT_DIGITS = 9
 
-ROW_KEYS = frozenset({"posted_on", "amount", "description", "payee", "currency"})
+ROW_KEYS = frozenset({"posted_on", "amount", "description", "payee", "currency",
+                      "investment"})
 SUBMISSION_KEYS = frozenset({"rows", "currency", "period_start", "period_end",
-                             "opening_balance", "closing_balance", "period_total"})
+                             "opening_balance", "closing_balance", "period_total",
+                             "market_value"})
 
 NOT_RECONCILED_WARNING = (
     "NOT reconciled: the submission states no opening/closing balance or period total, so its "
@@ -85,6 +100,16 @@ class Submission:
     opening_minor: int | None = None
     closing_minor: int | None = None
     total_minor: int | None = None
+    market_minor: int | None = None
+
+
+# An investment row's action -> its internal flag: the same pairs as ofx.INVESTMENT_TYPES and
+# importer.INVESTMENT_ACTIONS (importing the importer here would be a cycle; a test pins them).
+ACTION_INTERNAL: dict[str, bool] = {
+    "buy": True, "sell": True, "reinvest": True,
+    "income": False, "expense": False, "cash": False,
+}
+INVESTMENT_KEYS = frozenset({"action", "units", "unit_price"})
 
 
 def _fail(where: str, problem: str) -> ExtractionError:
@@ -191,9 +216,48 @@ def _unknown(data: Mapping, allowed: frozenset, where: str) -> None:
                            f"{', '.join(sorted(allowed))}")
 
 
-def validate(data: Mapping, currency: str) -> Submission:
+def _decimal_text(value, where: str) -> str | None:
+    """An optional ``units`` / ``unit_price``: sanitised decimal text, never converted."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _fail(where, "must be decimal text (a JSON string such as \"2.5\"), not a number")
+    cleaned = sanitize_text(value).strip()
+    if not cleaned:
+        raise _fail(where, "is blank")
+    if not ofx.is_decimal_text(cleaned):
+        raise _fail(where, "is not a plain decimal number (optional sign, digits, at most one "
+                           "'.' or ',')")
+    return cleaned
+
+
+def _investment(value, where: str) -> dict:
+    """A row's ``investment`` object as the importer's ``{action, internal, units_text,
+    unit_price_text}``; ``internal`` comes from the action, never from the submission."""
+    if not isinstance(value, Mapping):
+        raise _fail(where, "must be an object")
+    if "internal" in value:
+        raise _fail(f"{where}, internal", "is derived from action and must not be given")
+    _unknown(value, INVESTMENT_KEYS, where)
+    action = value.get("action")
+    allowed = f"allowed: {', '.join(ACTION_INTERNAL)}"
+    if action is None:
+        raise _fail(f"{where}, action", f"is required - {allowed}")
+    if not isinstance(action, str) or action not in ACTION_INTERNAL:
+        raise _fail(f"{where}, action", f"is not a known action - {allowed}")
+    return {
+        "action": action,
+        "internal": ACTION_INTERNAL[action],
+        "units_text": _decimal_text(value.get("units"), f"{where}, units"),
+        "unit_price_text": _decimal_text(value.get("unit_price"), f"{where}, unit_price"),
+    }
+
+
+def validate(data: Mapping, currency: str, *, investment_account: bool = False) -> Submission:
     """``data`` checked against the shape in the module docstring for an account in
-    ``currency``; raises :class:`ExtractionError` on any problem. ``data`` is not modified."""
+    ``currency``; raises :class:`ExtractionError` on any problem. ``data`` is not modified.
+    ``investment_account`` (the account is ``investment`` or ``retirement``) allows the row
+    ``investment`` object and ``market_value``; both are refused otherwise."""
     if not isinstance(data, Mapping):
         raise ExtractionError(f"the submission must be a JSON object{_NOTHING}")
     unknown = [k for k in data if k not in SUBMISSION_KEYS]
@@ -216,6 +280,17 @@ def validate(data: Mapping, currency: str) -> Submission:
     closing_minor = None if closing is None else _amount(closing, currency, "closing_balance")
     total = data.get("period_total")
     total_minor = None if total is None else _amount(total, currency, "period_total")
+    market = data.get("market_value")
+    market_minor = None
+    if market is not None:
+        if not investment_account:
+            raise _fail("market_value", "only for an investment or retirement account")
+        if end is None:
+            raise _fail("market_value", "needs period_end")
+        if closing is not None:
+            raise _fail("market_value", "give it or closing_balance, not both - one statement "
+                                        "balance per batch")
+        market_minor = _amount(market, currency, "market_value")
 
     rows_in = data.get("rows")
     if not isinstance(rows_in, list) or not rows_in:
@@ -239,20 +314,39 @@ def validate(data: Mapping, currency: str) -> Submission:
         _currency(r.get("currency"), currency, f"{loc}, currency")
         description = _text(r.get("description"), f"{loc}, description", required=True)
         payee = _text(r.get("payee"), f"{loc}, payee", required=False)
+        investment = None
+        if "investment" in r:
+            if not investment_account:
+                raise _fail(f"{loc}, investment", "only for an investment or retirement account")
+            investment = _investment(r["investment"], f"{loc}, investment")
+            # As in the OFX path: a buy is money out, a sale money in (zero is not checked).
+            if investment["action"] == "buy" and amount_minor > 0:
+                raise _fail(f"{loc}, amount", "is positive for a buy - a purchase is money out "
+                                              "of the account, so give it negative")
+            if investment["action"] == "sell" and amount_minor < 0:
+                raise _fail(f"{loc}, amount", "is negative for a sell - a sale is money into "
+                                              "the account, so give it positive")
         triple = (posted_on, amount_minor, csvfile.normalise_description(description))
         occurrence = seen[triple]
         seen[triple] += 1
-        rows.append({
+        out = {
             "ordinal": ordinal,
             "posted_on": posted_on,
             "amount_minor": amount_minor,
             "payee": payee,
             "description": description,
             "dedup_key": dedup_key(posted_on, amount_minor, description, occurrence),
-        })
+        }
+        if investment is not None:
+            out["investment"] = investment
+        rows.append(out)
+    with_object = [r for r in rows if "investment" in r]
+    if with_object and len(with_object) != len(rows):
+        missing = next(r["ordinal"] for r in rows if "investment" not in r)
+        raise _fail(f"row {missing}, investment", "is missing - give it on every row or on none")
     return Submission(rows=tuple(rows), period_start=start, period_end=end,
                       opening_minor=opening_minor, closing_minor=closing_minor,
-                      total_minor=total_minor)
+                      total_minor=total_minor, market_minor=market_minor)
 
 
 def reconcile(sub: Submission, currency: str) -> dict:
