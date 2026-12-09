@@ -599,6 +599,12 @@ currencies or converted. Each result carries `notes` stating what it excludes.
 - **Migrations are forward-only.** Each `migrations/NNN_*.sql` runs once, in lexicographic order,
   in its own transaction, recorded in `schema_migrations`. Never edit an applied file; add the
   next number.
+- **Canonical test pins.** Each surface has exactly one literal pin in the tests. Migrations:
+  `ALL_MIGRATIONS` and the `migrations_applied` count in `tests/test_db.py` (guarded by
+  `test_migrations_dir_matches_canonical_pin`). MCP tools: `test_tool_registry_canonical_pin` in
+  `tests/test_hardening.py` (`READ_ONLY_TOOLS`, `WRITE_TOOLS`, `TOOL_NAMES`). Adding a migration
+  or an MCP tool updates only those pins; every other test reads `conftest.all_migrations()` or
+  the `mcp_server` constants, and never adds a new literal list.
 
 ## Data outside the repo
 

@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 
 import pytest
+from conftest import all_migrations
 
 from personalfinance import accounts, cli, db, ledger, mcp_server, transfers
 
@@ -83,11 +84,7 @@ def test_migration_from_a_populated_004_database(tmp_path, db_path):
         _txn(conn, 1, "2026-01-05", "k1", -2500)
         _txn(conn, 2, "2026-01-05", "k2", 2500)
         before = _txn_state(conn)
-        assert db.migrate(conn) == ["005_transfer_link.sql", "006_account_rebind.sql",
-                                    "007_tag.sql", "008_balance.sql",
-                                    "009_investment.sql", "010_account_group.sql",
-                                    "011_balance_document.sql", "012_import_batch_account.sql",
-                                    "013_transfer_dismissal.sql", "014_txn_note.sql"]
+        assert db.migrate(conn) == all_migrations()[4:]
         after = _txn_state(conn)  # 014 adds a trailing, NULL note column
         assert [r[-1] for r in after] == [None] * len(before)
         assert [r[:-1] for r in after] == before

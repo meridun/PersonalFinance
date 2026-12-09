@@ -38,8 +38,8 @@ def _fixed(conn, txn_id):
 
 # --- migration ------------------------------------------------------------------------------
 
-def test_migration_014_is_newest_and_adds_a_nullable_note(conn):
-    assert db.applied_versions(conn)[-1] == "014_txn_note.sql"
+def test_migration_014_adds_a_nullable_note(conn):
+    assert "014_txn_note.sql" in db.applied_versions(conn)
     cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(txn)")}
     assert "note" in cols and cols["note"]["notnull"] == 0 and cols["note"]["type"] == "TEXT"
 

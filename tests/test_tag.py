@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 
 import pytest
-from conftest import build_ofx, txn
+from conftest import all_migrations, build_ofx, txn
 from test_category import COFFEE, NOW, _setup, _toml, _txn, run
 
 from personalfinance import db, ledger, mcp_server, reports, rules, tags
@@ -106,7 +106,7 @@ def test_cli_migrate_upgrades_and_status_ignores_tags(capsys, tmp_path):
     assert run(capsys, "--db", db_path, "migrate")[0] == 0
     rc, out, _ = run(capsys, "--db", db_path, "status", "--json")
     result = json.loads(out)
-    assert rc == 0 and result["schema_version"] == "014_txn_note.sql"
+    assert rc == 0 and result["schema_version"] == all_migrations()[-1]
     assert "tag" not in result["counts"] and "txn_tag" not in result["counts"]
 
 

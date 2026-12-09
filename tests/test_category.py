@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from conftest import build_ofx, txn
+from conftest import all_migrations, build_ofx, txn
 
 from personalfinance import accounts, categories, cli, config, db, ledger, mcp_server, rules, tags
 
@@ -145,12 +145,7 @@ def test_migration_from_a_populated_003_database(tmp_path, db_path):
                   for t in tables}
         objects_before = _objects(conn)
 
-        assert db.migrate(conn) == ["004_category_source.sql", "005_transfer_link.sql",
-                                    "006_account_rebind.sql", "007_tag.sql",
-                                    "008_balance.sql", "009_investment.sql",
-                                    "010_account_group.sql", "011_balance_document.sql",
-                                    "012_import_batch_account.sql", "013_transfer_dismissal.sql",
-                                    "014_txn_note.sql"]
+        assert db.migrate(conn) == all_migrations()[3:]
 
         for t in tables:
             after = [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")]

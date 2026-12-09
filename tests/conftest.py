@@ -13,6 +13,14 @@ import pytest
 from personalfinance import db
 
 
+def all_migrations() -> list[str]:
+    """The shipped migration filenames in run order, from the runner's own discovery.
+
+    Every test that needs the newest migration or the full list reads this; the one literal
+    pin is ``ALL_MIGRATIONS`` (and the count) in ``tests/test_db.py``."""
+    return [p.name for p in db._migration_files(db.DEFAULT_MIGRATIONS_DIR)]
+
+
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch, tmp_path):
     monkeypatch.delenv("PF_DB", raising=False)

@@ -3,9 +3,12 @@
 import sqlite3
 
 import pytest
+from conftest import all_migrations
 
 from personalfinance import accounts, db
 
+# Canonical migration pin: the one literal list of shipped migrations (with the count in
+# test_status_reports_version_and_counts). Every other test reads conftest.all_migrations().
 ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "004_category_source.sql", "005_transfer_link.sql",
                   "006_account_rebind.sql", "007_tag.sql",
@@ -13,6 +16,12 @@ ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "011_balance_document.sql",
                   "012_import_batch_account.sql", "013_transfer_dismissal.sql",
                   "014_txn_note.sql"]
+
+
+def test_migrations_dir_matches_canonical_pin():
+    assert all_migrations() == ALL_MIGRATIONS, (
+        "migrations/ changed: update ALL_MIGRATIONS and the migrations_applied count in "
+        "tests/test_db.py (the canonical migration pin)")
 
 
 def test_connect_enables_foreign_keys_and_migrate_sets_wal(db_path):
@@ -79,8 +88,8 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
-    assert result["schema_version"] == "014_txn_note.sql"
-    assert result["migrations_applied"] == 14
+    assert result["schema_version"] == ALL_MIGRATIONS[-1]
+    assert result["migrations_applied"] == 14  # canonical migration-count pin
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
 

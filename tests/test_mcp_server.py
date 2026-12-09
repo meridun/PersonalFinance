@@ -20,21 +20,6 @@ def test_tools_mirror_engine(conn):
     assert mcp_server.account_list(conn) == accounts.list_accounts(conn)
 
 
-def test_tool_names():
-    assert set(mcp_server.READ_ONLY_TOOLS) == {
-        "status", "owner_list", "account_list", "account_owner_history", "category_list",
-        "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
-        "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
-        "tag_list", "report_net_worth", "balance_lookup"}
-    assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed",
-                                      "txn_set_note")
-    assert set(mcp_server.TOOL_NAMES) == set(mcp_server.READ_ONLY_TOOLS) | {
-        "import_file", "import_extraction", "categorize", "txn_set_category",
-        "import_batch_record_filed", "txn_set_tags", "balance_record_filed", "txn_set_note"}
-
-
 def test_connect_refuses_missing_db(tmp_path, monkeypatch):
     missing = tmp_path / "nope.db"
     monkeypatch.setenv("PF_DB", str(missing))

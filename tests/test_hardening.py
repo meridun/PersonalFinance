@@ -310,6 +310,23 @@ def test_fixture_allow_list(path, ignored):
     assert (res.returncode == 0) == ignored
 
 
+def test_tool_registry_canonical_pin():
+    # Canonical MCP tool pin: the one literal list of tool names in the tests. Adding,
+    # removing or reclassifying a tool must fail here until this pin is updated on purpose.
+    # Needs no `mcp` SDK; every other test reads the mcp_server constants.
+    assert set(mcp_server.READ_ONLY_TOOLS) == {
+        "status", "owner_list", "account_list", "account_owner_history", "category_list",
+        "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
+        "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
+        "tag_list", "report_net_worth", "balance_lookup"}
+    assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
+                                      "txn_set_category", "import_batch_record_filed",
+                                      "txn_set_tags", "balance_record_filed",
+                                      "txn_set_note")
+    assert mcp_server.TOOL_NAMES == mcp_server.READ_ONLY_TOOLS + mcp_server.WRITE_TOOLS
+    assert len(set(mcp_server.TOOL_NAMES)) == len(mcp_server.TOOL_NAMES)
+
+
 def test_build_server_registers_exactly_the_declared_tools():
     pytest.importorskip("mcp.server.fastmcp")
     import asyncio
@@ -322,10 +339,6 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert "paths" in mcp_server.READ_ONLY_TOOLS
     assert tools["paths"].annotations.readOnlyHint is True
     assert tools["paths"].inputSchema.get("properties", {}) == {}
-    assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
-                                      "txn_set_category", "import_batch_record_filed",
-                                      "txn_set_tags", "balance_record_filed",
-                                      "txn_set_note")
     assert all(tools[name].annotations.readOnlyHint is False
                for name in mcp_server.WRITE_TOOLS)
     # --rebind-account is a human-only CLI decision: never exposed to an agent; a CSV profile
