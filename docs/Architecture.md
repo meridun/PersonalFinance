@@ -1005,8 +1005,8 @@ with these differences:
   `closing_balance` (one statement balance per batch) and for any other account type, and is
   recorded as the batch's first-wins `statement` snapshot; it never enters reconciliation, so
   these statements reconcile through `period_total`, the net cash movement. The result adds
-  `internal_rows` (None for `already_imported`). The dedup key is unchanged (the action is not
-  in it). An OFX download later imported over the same dates is the owner's concern: `ext:`
+  `internal_rows` and `balance_source` (both None for `already_imported`). The dedup key is
+  unchanged (the action is not in it). An OFX download later imported over the same dates is the owner's concern: `ext:`
   and `ofx:` keys never match, so overlapping rows import twice.
 - **Dedup key.** `ext:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`,
   exactly the CSV no-id key under its own prefix, so it can only be `new` or `duplicate`, an
