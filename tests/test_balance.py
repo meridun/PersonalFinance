@@ -11,7 +11,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import build_ofx, txn
+from conftest import all_migrations, build_ofx, txn
 
 from personalfinance import accounts, balances, cli, db, importer
 
@@ -98,7 +98,7 @@ def test_table_is_strict_and_not_a_core_table(conn):
                        ).fetchone()[0]
     assert "STRICT" in sql
     assert "balance_snapshot" not in db.CORE_TABLES
-    assert db.applied_versions(conn)[-1] == "014_txn_note.sql"
+    assert db.applied_versions(conn)[-1] == all_migrations()[-1]
 
 
 def test_migration_008_on_a_populated_007_database(tmp_path, db_path):

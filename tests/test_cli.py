@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from conftest import all_migrations
 
 from personalfinance import cli
 
@@ -65,7 +66,7 @@ def test_status_counts(capsys, db_path):
     rc, out, _ = run(capsys, "--db", str(db_path), "status", "--json")
     assert rc == 0
     result = json.loads(out)
-    assert result["schema_version"] == "014_txn_note.sql"
+    assert result["schema_version"] == all_migrations()[-1]
     assert result["counts"]["account"] == 1
     assert result["counts"]["institution"] == 1
 
