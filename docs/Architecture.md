@@ -18,6 +18,10 @@ Hub doc for PersonalFinance. Subsystem pages:
 | Owners | first-class `owner` table; every account has one owner at a time, which can change on a date; totals are per owner (see "Owners") |
 | Categories | hierarchical, addressed by `:` paths; assigned by hand or by the owner's private rules file (first match wins), never stored in the repo (see "Categories and rules") |
 | Tags | flat labels orthogonal to the category tree: a transaction keeps one category and may carry any number of tags, set by hand or added by every matching rule; grouping by tag is non-additive (see "Categories and rules") |
+| CLI layout | one `personalfinance/cli.py`, not split by command group: declined; handlers are thin and delegate to domain modules, so a split is churn with no behaviour gain (reviewed 2026-12-09) |
+| Rule matching | substring plus account, owner, direction and amount bounds, first match in file order; regular-expression matching declined (reviewed 2026-12-09) |
+| Report scope | single-period, grouped by currency, never converted; period-over-period comparison and currency conversion declined for now, no demand (reviewed 2026-12-09) |
+| Not planned | parent-category roll-up in reports and rule suggestions mined from manual categorizations; reasonable future candidates if demand appears (reviewed 2026-12-09) |
 
 ## Layout
 
