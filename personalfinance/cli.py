@@ -5,7 +5,7 @@ rename|set-dates|owner-history|unset-owner-change|binding-history, category add|
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|set-owner|set-category|set-tags|set-note, transfer
 candidates|confirm|unlink|dismiss|undismiss|list, batch
-list|lookup|record-filed, balance add|remove|list|backfill|record-filed|detach|lookup, report
+list|lookup|record-filed|revert, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
@@ -1263,6 +1263,74 @@ def _cmd_batch_lookup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_revert(result: dict, verb: str) -> None:
+    """``pf batch revert`` text output: a header line, then one line per non-empty table."""
+    account = (sanitize_text(result["account"]) if result["account"] is not None
+               else "account unknown")
+    print(f"{verb} batch #{result['import_batch_id']} ({sanitize_text(result['format'])} "
+          f"{sanitize_text(result['original_filename'] or '')}, imported "
+          f"{result['imported_at']}, {account})"
+          + (" - nothing written" if verb == "dry run:" else ""))
+    for table, ids in result["removed"].items():
+        if not ids:
+            continue
+        shown = (", ".join(f"#{t}/#{g}" for t, g in ids) if table == "txn_tag"
+                 else ", ".join(f"#{i}" for i in ids))
+        print(f"  {table} {len(ids)}: {shown}")
+
+
+def _cmd_batch_revert(args: argparse.Namespace) -> int:
+    db_path = _db_path(args)
+    conn = db.open_existing(db_path)
+    try:
+        plan = ledger.plan_batch_revert(conn, batch_id=args.batch_id)
+    finally:
+        conn.close()
+    refusal = ledger.revert_refusal(plan)
+    if args.dry_run:
+        result = {**plan, "snapshot": None}
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return 0
+        _print_revert(result, "dry run:")
+        if refusal is not None:
+            print("  refused without --force:")
+            for key, ids in plan["blockers"].items():
+                if ids:
+                    print(f"    {ledger.REVERT_BLOCKERS[key]}: "
+                          f"{', '.join(f'#{i}' for i in ids)}")
+        return 0
+    if refusal is not None and not args.force:
+        raise CliError(refusal)
+    # The snapshot is taken before any write and has no opt-out: a revert deletes ledger rows.
+    try:
+        backup_dir = config.resolve_backup_dir(args.backup_dir, args.config)
+    except config.NoBackupDir as exc:
+        raise CliError(f"{exc}; a revert snapshots the database first - {_BACKUP_DIR_HINT}; "
+                       "nothing changed") from exc
+    keep_last = config.resolve_keep_last(args.config)
+    snapshot = backup.create_backup(db_path, backup_dir)
+    try:
+        pruned = backup.prune(backup_dir, keep_last, protect=snapshot)
+    except OSError as exc:
+        pruned = []
+        _warn(f"pruning old snapshots failed: {exc}")
+    conn = db.open_existing(db_path, readonly=False)
+    try:
+        result = ledger.revert_import_batch(conn, batch_id=args.batch_id, force=args.force)
+    finally:
+        conn.close()
+    result["snapshot"] = str(snapshot)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"snapshot {snapshot}")
+    _print_revert(result, "reverted")
+    if pruned:
+        print(f"pruned {len(pruned)} old snapshot(s)")
+    return 0
+
+
 def _undocumented(source: str | None, documents: list[dict]) -> str:
     """``  undocumented`` for a manual or backfill balance with no FilingCabinet document."""
     return "  undocumented" if source in balances.DOCUMENTED and not documents else ""
@@ -1808,6 +1876,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "was imported for several accounts")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_lookup)
+    p = batch_sub.add_parser(
+        "revert", help="remove one import batch and the rows it created (snapshot first)")
+    p.add_argument("batch_id", type=int, help="import batch id (see `pf batch list`)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list what would be removed and any refusals; write nothing")
+    p.add_argument("--force", action="store_true",
+                   help="also remove transactions with owner edits (manual category, note, "
+                        "owner override, manual tag) and their transfer links and dismissals")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_revert)
 
     p_balance = sub.add_parser("balance", help="balance snapshots: what an account was worth "
                                "on a date (statement imports record them too)")

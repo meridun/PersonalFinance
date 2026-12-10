@@ -1,6 +1,6 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
-per-transaction owner override, manual transaction categories, transaction tags and
-owner-written transaction notes."""
+per-transaction owner override, manual transaction categories, transaction tags,
+owner-written transaction notes and the CLI-only import batch revert."""
 
 from __future__ import annotations
 
@@ -521,3 +521,147 @@ def _batch_list(rows: list[dict]) -> str:
         f"#{r['import_batch_id']} "
         + (f"({r['account']!r})" if r["account"] is not None else "(account unknown)")
         for r in rows)
+
+
+
+# Reverting one import batch (`pf batch revert`; docs/Architecture.md, "Reverting a batch").
+# The blockers are owner edits and transfer pairing on the batch's transactions: a revert
+# refuses them unless forced. Rule categories and rule tags are derived data and go silently.
+REVERT_TABLES = ("txn", "txn_tag", "txn_investment", "transfer_link", "transfer_dismissal",
+                 "balance_snapshot", "external_ref", "import_batch")
+REVERT_BLOCKERS = {
+    "manual_category": "manual category",
+    "note": "note",
+    "owner_override": "owner override",
+    "manual_tag": "manual tag",
+    "transfer_link": "transfer link",
+    "transfer_dismissal": "transfer dismissal",
+}
+_BATCH_TXNS = "SELECT txn_id FROM txn WHERE import_batch_id = :b"
+_BLOCKER_SQL = {
+    "manual_category": "SELECT txn_id FROM txn WHERE import_batch_id = :b "
+                       "AND category_source = 'manual'",
+    "note": "SELECT txn_id FROM txn WHERE import_batch_id = :b AND note IS NOT NULL",
+    "owner_override": "SELECT txn_id FROM txn WHERE import_batch_id = :b "
+                      "AND owner_override_id IS NOT NULL",
+    "manual_tag": f"SELECT DISTINCT txn_id FROM txn_tag WHERE source = 'manual' "
+                  f"AND txn_id IN ({_BATCH_TXNS})",
+    "transfer_link": f"SELECT txn_id FROM ({_BATCH_TXNS}) WHERE txn_id IN "
+                     f"(SELECT out_txn_id FROM transfer_link UNION "
+                     f"SELECT in_txn_id FROM transfer_link)",
+    "transfer_dismissal": f"SELECT txn_id FROM ({_BATCH_TXNS}) WHERE txn_id IN "
+                          f"(SELECT low_txn_id FROM transfer_dismissal UNION "
+                          f"SELECT high_txn_id FROM transfer_dismissal)",
+}
+_SNAPSHOTS = "SELECT balance_snapshot_id FROM balance_snapshot WHERE import_batch_id = :b"
+_EXTERNAL_REFS = (
+    f"SELECT external_ref_id FROM external_ref WHERE "
+    f"(entity_type = 'txn' AND entity_id IN ({_BATCH_TXNS})) "
+    f"OR (entity_type = 'import_batch' AND entity_id = :b) "
+    f"OR (entity_type = 'balance_snapshot' AND entity_id IN ({_SNAPSHOTS}))"
+)
+
+
+def _ids(conn: sqlite3.Connection, sql: str, batch_id: int) -> list[int]:
+    return sorted(row[0] for row in conn.execute(sql, {"b": batch_id}))
+
+
+def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
+    row = conn.execute(
+        "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
+        "a.name AS account FROM import_batch b LEFT JOIN account a "
+        "ON a.account_id = b.account_id WHERE b.import_batch_id = ?", (batch_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no import batch #{batch_id} - see `pf batch list` (unknown, or "
+                         "already reverted); nothing changed")
+    removed = {
+        "txn": _ids(conn, _BATCH_TXNS, batch_id),
+        "txn_tag": sorted([r[0], r[1]] for r in conn.execute(
+            f"SELECT txn_id, tag_id FROM txn_tag WHERE txn_id IN ({_BATCH_TXNS})",
+            {"b": batch_id})),
+        "txn_investment": _ids(
+            conn, f"SELECT txn_id FROM txn_investment WHERE txn_id IN ({_BATCH_TXNS})",
+            batch_id),
+        "transfer_link": _ids(
+            conn, f"SELECT transfer_link_id FROM transfer_link WHERE out_txn_id IN "
+                  f"({_BATCH_TXNS}) OR in_txn_id IN ({_BATCH_TXNS})", batch_id),
+        "transfer_dismissal": _ids(
+            conn, f"SELECT transfer_dismissal_id FROM transfer_dismissal WHERE low_txn_id IN "
+                  f"({_BATCH_TXNS}) OR high_txn_id IN ({_BATCH_TXNS})", batch_id),
+        "balance_snapshot": _ids(conn, _SNAPSHOTS, batch_id),
+        "external_ref": _ids(conn, _EXTERNAL_REFS, batch_id),
+        "import_batch": [batch_id],
+    }
+    blockers = {key: _ids(conn, sql, batch_id) for key, sql in _BLOCKER_SQL.items()}
+    return {**dict(row), "removed": removed, "blockers": blockers}
+
+
+def revert_refusal(plan: dict) -> str | None:
+    """The refusal message for a plan with blockers (revert without ``force``), else None."""
+    parts = [f"{REVERT_BLOCKERS[key]} {', '.join(f'#{i}' for i in ids)}"
+             for key, ids in plan["blockers"].items() if ids]
+    if not parts:
+        return None
+    return (f"batch #{plan['import_batch_id']} has transactions the owner edited or paired: "
+            f"{'; '.join(parts)} - pass --force to remove them with the batch; "
+            "nothing changed")
+
+
+def plan_batch_revert(conn: sqlite3.Connection, *, batch_id: int) -> dict:
+    """What reverting import batch ``batch_id`` would remove, without writing anything.
+
+    Returns ``import_batch_id``, ``format``, ``original_filename``, ``imported_at``,
+    ``account`` (name or None), ``removed`` (every table in :data:`REVERT_TABLES` mapped to the
+    sorted ids it would lose; ``txn_tag`` as ``[txn_id, tag_id]`` pairs) and ``blockers``
+    (every key of :data:`REVERT_BLOCKERS` mapped to the sorted batch txn ids it applies to).
+    An unknown batch id, which includes one already reverted, raises ``ValueError``.
+    """
+    db.require_migrated(conn)
+    return _revert_plan(conn, _batch_id(batch_id, " - nothing changed"))
+
+
+def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
+                        force: bool = False) -> dict:
+    """Remove import batch ``batch_id``, its transactions and every row hanging off them, in
+    one transaction; returns :func:`plan_batch_revert`'s plan with ``status`` ``reverted``.
+
+    Without ``force``, any blocker (an owner edit or a transfer link or dismissal on one of the
+    batch's transactions) refuses with nothing written. The plan is recomputed inside
+    ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal. The batch row is
+    deleted, so its source file can be imported again and a second revert is unknown. Foreign
+    keys are deferred to the COMMIT (migration 015 lets a statement balance go once its batch
+    row is gone); any failure, including a failed COMMIT, rolls everything back.
+    """
+    db.require_migrated(conn)
+    batch_id = _batch_id(batch_id, " - nothing changed")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("PRAGMA defer_foreign_keys=ON")
+        if conn.execute("PRAGMA defer_foreign_keys").fetchone()[0] != 1:
+            raise db.DbError("could not defer foreign key checks; nothing changed")
+        plan = _revert_plan(conn, batch_id)
+        refusal = revert_refusal(plan)
+        if refusal is not None and not force:
+            raise ValueError(refusal)
+        params = {"b": batch_id}
+        conn.execute(f"DELETE FROM transfer_link WHERE out_txn_id IN ({_BATCH_TXNS}) "
+                     f"OR in_txn_id IN ({_BATCH_TXNS})", params)
+        conn.execute(f"DELETE FROM transfer_dismissal WHERE low_txn_id IN ({_BATCH_TXNS}) "
+                     f"OR high_txn_id IN ({_BATCH_TXNS})", params)
+        conn.execute(f"DELETE FROM txn_tag WHERE txn_id IN ({_BATCH_TXNS})", params)
+        conn.execute(f"DELETE FROM txn_investment WHERE txn_id IN ({_BATCH_TXNS})", params)
+        # A note hangs off a balance document reference (011); none should exist for a
+        # statement balance, but a note never outlives its reference.
+        conn.execute(f"DELETE FROM balance_document_note WHERE external_ref_id IN "
+                     f"({_EXTERNAL_REFS})", params)
+        conn.execute(f"DELETE FROM external_ref WHERE external_ref_id IN ({_EXTERNAL_REFS})",
+                     params)
+        conn.execute("DELETE FROM import_batch WHERE import_batch_id = :b", params)
+        conn.execute("DELETE FROM balance_snapshot WHERE import_batch_id = :b", params)
+        conn.execute("DELETE FROM txn WHERE import_batch_id = :b", params)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**plan, "status": "reverted"}
