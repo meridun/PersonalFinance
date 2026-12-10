@@ -489,7 +489,7 @@ def _cmd_import_extraction(args: argparse.Namespace) -> int:
     try:
         result = importer.import_extraction(conn, document, account=args.account,
                                             submission=submission, dry_run=args.dry_run,
-                                            rules_file=rules_file)
+                                            rules_file=rules_file, add_missing=args.add_missing)
     finally:
         conn.close()
     return _finish_import(args, db_path, result)
@@ -498,7 +498,7 @@ def _cmd_import_extraction(args: argparse.Namespace) -> int:
 def _finish_import(args: argparse.Namespace, db_path: Path, result: dict) -> int:
     """Snapshot after a committed import with new rows, warnings to stderr, then the output."""
     result["snapshot"] = None
-    if result["status"] == "imported" and result["counts"]["new"] > 0:
+    if result["status"] in ("imported", "missing_added") and result["counts"]["new"] > 0:
         result["snapshot"], warnings = importer.snapshot_after_import(
             db_path, backup_arg=args.backup_dir, config_arg=args.config
         )
@@ -530,6 +530,9 @@ def _print_import(result: dict) -> None:
         return
     if status == "dry_run":
         print(f"dry run: {where} - nothing written")
+    elif status == "missing_added":
+        print(f"added {result['counts']['new']} missing row(s) of {result['original_filename']} "
+              f"to {result['account']!r} in batch #{result['import_batch_id']}")
     else:
         print(f"imported {where} as batch #{result['import_batch_id']}")
     counts = result["counts"]
@@ -553,6 +556,16 @@ def _print_import(result: dict) -> None:
               f"ledger {old['posted_on']} {money.format_minor(old['amount_minor'], currency)}, "
               f"file {new['posted_on']} {money.format_minor(new['amount_minor'], currency)} "
               "- not changed")
+    for a in result.get("added", []):
+        txn = f" as txn #{a['txn_id']}" if a["txn_id"] is not None else ""
+        print(f"  added: row {a['ordinal']}{txn}: {a['posted_on']} "
+              f"{money.format_minor(a['amount_minor'], currency)} "
+              f"{sanitize_text(a['description'] or '')}")
+    if result["format"] == "extraction":  # OFX/CSV overlaps repeat many rows: count only
+        for d in result.get("duplicates", []):
+            print(f"  duplicate: row {d['ordinal']} = txn #{d['txn_id']}: {d['posted_on']} "
+                  f"{money.format_minor(d['amount_minor'], currency)} "
+                  f"{sanitize_text(d['description'] or '')}")
     if result["date_range"]:
         span = result["date_range"]
         print(f"  statement {span['start'] or '?'} to {span['end'] or '?'}")
@@ -582,8 +595,12 @@ def _print_import(result: dict) -> None:
                          f"opening {money.format_minor(rec['opening_minor'], currency)}")
         if rec["total_minor"] is not None:
             parts.append(f"period total {money.format_minor(rec['total_minor'], currency)}")
+        stored = ""
+        if rec.get("not_stored"):
+            stored = (f"; stored rows sum {money.format_minor(rec['stored_sum_minor'], currency)}"
+                      f" - {rec['not_stored']} row(s) not stored")
         print(f"  reconciled: rows sum {money.format_minor(rec['row_sum_minor'], currency)} = "
-              + " = ".join(parts))
+              + " = ".join(parts) + stored)
     elif rec:
         print("  NOT reconciled - no statement totals given")
     if result["binding"] == "unbound":
@@ -1659,6 +1676,10 @@ def build_parser() -> argparse.ArgumentParser:
                    "AGENTS.md, Extraction procedure)")
     p.add_argument("--dry-run", action="store_true",
                    help="check everything and report the counts, but write nothing")
+    p.add_argument("--add-missing", action="store_true",
+                   help="owner only: add to this document's already imported batch the rows of "
+                   "this submission it lacks (e.g. a charge billed again on a later statement); "
+                   "refused unless the submission reconciles and holds every stored row")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import_extraction)
 

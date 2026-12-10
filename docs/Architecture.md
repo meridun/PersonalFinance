@@ -749,7 +749,8 @@ Pipeline (`importer.import_ofx`; CSV differences below):
    fingerprint. The note is CLI-only, like the rebind.
 5. **Dedup and conflicts.** Each transaction is keyed by `(account_id, 'ofx:' + FITID)`. An
    absent key is inserted (`new`); a present key with the same date and amount is a
-   `duplicate` and skipped; a present key with a different date or amount is a `conflict`:
+   `duplicate` and skipped, and listed in the result's `duplicates` (ordinal, date, amount,
+   description and the matched `txn_id`; every format); a present key with a different date or amount is a `conflict`:
    skipped, never overwritten, and reported with the existing row's id and both versions for
    the owner to decide. A re-import never rewrites an existing row's payee or description:
    a row whose text differs only in the file (a changed name, or one imported with a U+FFFD
@@ -998,8 +999,12 @@ with these differences:
 - **Reconciliation.** The row sum in minor units must equal `closing - opening` and/or
   `period_total`, whichever are given; a mismatch is refused, with the expected and actual
   totals in the message, and there is no override. With no stated totals the import proceeds,
-  `reconciliation.status` is `not_reconciled`, and `warnings` says so (the CLI prints it). The
-  result's `date_range` is the stated period and `ledger_balance` the closing balance (or the
+  `reconciliation.status` is `not_reconciled`, and `warnings` says so (the CLI prints it).
+  Reconciliation checks the submitted rows, not the stored ones, so `reconciliation` also
+  carries `stored_sum_minor` (the rows counted `new`) and `not_stored` (`duplicate` +
+  `conflict`): a reconciled submission with rows not stored gets a not-stored warning (also
+  when the dropped rows net to zero), and a `not_reconciled` one with duplicates a warning that
+  they may be real repeated rows. The result's `date_range` is the stated period and `ledger_balance` the closing balance (or the
   `market_value`) as of the period end, with `balance_source` naming which.
 - **Investment statements.** A broker's download often reaches back only a limited time, so
   an `investment` or `retirement` account's older history is extracted too. Each row may carry
@@ -1016,14 +1021,30 @@ with these differences:
   recorded as the batch's first-wins `statement` snapshot; it never enters reconciliation, so
   these statements reconcile through `period_total`, the net cash movement. The result adds
   `internal_rows` and `balance_source` (both None for `already_imported`). The dedup key is
-  unchanged (the action is not in it). An OFX download later imported over the same dates is the owner's concern: `ext:`
+  unchanged (the action is not in it). Internal rows count in `stored_sum_minor` and are listed
+  in `duplicates` when dropped, and `--add-missing` gives an added row its `txn_investment`
+  row. An OFX download later imported over the same dates is the owner's concern: `ext:`
   and `ofx:` keys never match, so overlapping rows import twice.
 - **Dedup key.** `ext:<sha256 of "<ISO date>|<amount_minor>|<normalised description>">#<n>`,
   exactly the CSV no-id key under its own prefix, so it can only be `new` or `duplicate`, an
   overlapping statement re-imports without duplicates, and the CSV limits (a), (b) and (c)
   above apply (a changed description and a shifted occurrence count are pinned by
   `tests/test_import_extraction.py`). An `ext:` key never matches a
-  `csv:` or `ofx:` key: import an account from one source kind.
+  `csv:` or `ofx:` key: import an account from one source kind. Dedup spans the account's
+  batches, and the occurrence count only separates identical rows inside one submission, so a
+  row a later statement repeats is a `duplicate` even when it is a real new row (a disputed
+  charge billed again with its original date and text): the statement totals cannot tell it
+  from an overlapping period, so it is listed in `duplicates`, warned about, and left to the
+  owner.
+- **Adding missing rows.** `pf import-extraction <document> --account A --submission S
+  --add-missing` (CLI only, the owner's decision) adds to the document's existing batch for
+  the account exactly the submission's rows the batch lacks, matched by `extraction.key_hash`
+  (the key before `#<n>`) as a multiset. It is refused, writing nothing, when the document has
+  no extraction batch for this account, the submission states no totals (`market_value` alone
+  does not count) or does not reconcile, or it does not hold every row the batch stored. An
+  added row takes the account's next free occurrence for its hash and joins the batch; no
+  statement balance is recorded (`ledger_balance` / `balance_source` None), the result's
+  status is `missing_added` with the rows in `added`, and a second run adds nothing.
 - **Provenance** is batch-level: the batch's `format` is `extraction`, so every row of such a
   batch is agent-extracted, and `pf batch list` / `import_batch_list` tell it from `ofx` and
   `csv`. No migration was needed (`import_batch.format` has no CHECK).
@@ -1033,7 +1054,7 @@ with these differences:
   procedure).
 
 Not built yet: other formats (XLSX, QIF), an undo verb (recovery from a wrong import is
-`pf restore`), and PDFs, which are stored in FilingCabinet with the batch pointing at them
+`pf restore`; rows a reconciled extraction did not store are added with `--add-missing`), and PDFs, which are stored in FilingCabinet with the batch pointing at them
 through `external_ref` (by sha256) rather than copying bytes.
 
 ## Integrations

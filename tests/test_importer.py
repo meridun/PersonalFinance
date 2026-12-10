@@ -189,6 +189,20 @@ def test_overlapping_file_inserts_only_new_rows(books, fx):
     assert counts(books)["import_batch"] == 2
 
 
+def test_duplicate_rows_are_listed_with_the_matched_txn(books, fx):
+    """#93: every row counted ``duplicate`` is listed; ``counts`` keep their keys."""
+    imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
+    stored = {(r["posted_on"], r["amount_minor"]): r["txn_id"] for r in books.execute(
+        "SELECT txn_id, posted_on, amount_minor FROM txn")}
+    result = imp(books, fx("bank_v1_overlap.ofx"), account="Checking")
+    assert result["counts"] == {"new": 2, "duplicate": 2, "conflict": 0}
+    assert len(result["duplicates"]) == 2
+    for d in result["duplicates"]:
+        assert set(d) == {"ordinal", "posted_on", "amount_minor", "description", "txn_id"}
+        assert stored[(d["posted_on"], d["amount_minor"])] == d["txn_id"]
+    assert result["added"] == []
+
+
 def test_all_duplicate_file_still_records_its_batch(books, fx):
     imp(books, fx("bank_v1_cp1252.ofx"), account="Checking")
     result = imp(books, fx("bank_v2_utf8.ofx"), account="Checking")
