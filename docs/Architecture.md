@@ -1061,9 +1061,9 @@ MCP tool) removes one import batch and the rows it created, leaving the rest of 
 intact, so recovering from a wrong import no longer means restoring a whole snapshot.
 
 - **What goes.** The batch's `txn` rows and, for those rows, their `txn_tag`, `txn_investment`,
-  `transfer_link` and `transfer_dismissal` rows; the batch's statement `balance_snapshot` rows;
-  every `external_ref` row on a removed transaction, the batch (its FilingCabinet reference)
-  or a removed balance; and the `import_batch` row itself. Rows of other batches, and the
+  `transfer_link` and `transfer_dismissal` rows; the batch's `balance_snapshot` rows (a
+  statement balance, or an investment import's market value); every `external_ref` row on a
+  removed transaction, the batch (its FilingCabinet reference) or a removed balance; and the `import_batch` row itself. Rows of other batches, and the
   account (with its fingerprint binding), are never touched. Rule categories and rule tags are
   derived data and go with their rows.
 - **Refusals.** Without `--force` the revert is refused, naming each reason and its txn ids,
