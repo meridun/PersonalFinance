@@ -24,6 +24,11 @@ and ambiguous groups alike, and a group it shrinks to one pair is unambiguous. A
 of a dismissed pair still succeeds; the dismissal stays, inert while the pair is linked.
 Dismiss and undismiss are CLI-only owner verbs, like link and unlink, and never change a
 transaction row.
+
+**Parts (016_txn_part).** A transaction with parts is never linked: an explicit link of a pair
+with parts on either leg is refused (unsplit it first), and the bulk confirm skips such a pair
+and counts it as ``parts_skipped``. Candidates still list it, and a dismissal is unaffected. The
+other direction (a confirmed leg is never split) is :func:`ledger.split_txn`'s.
 """
 
 from __future__ import annotations
@@ -210,7 +215,8 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     """Link exactly two transactions (ids in any order) as the two legs of one transfer.
 
     Refused: a missing or already-linked transaction, both legs in the same account, differing
-    currencies, and amounts that are not opposite (or zero). The window does not apply. Returns
+    currencies, amounts that are not opposite (or zero), and a leg with parts (checked inside
+    the same write transaction as the link). The window does not apply. Returns
     the link: ``{"transfer_link_id", "created_at", "out": row, "in": row, "days_apart",
     "cross_owner"}``.
     """
@@ -219,6 +225,10 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     conn.execute("BEGIN IMMEDIATE")
     try:
         out_id, in_id = _check_pair(conn, ids)
+        split = sorted(ledger.txn_ids_with_parts(conn, [out_id, in_id]))
+        if split:
+            raise ValueError(f"transaction #{split[0]} has parts - `pf txn unsplit --txn "
+                             f"{split[0]}` first; nothing linked")
         link_id = _insert(conn, out_id, in_id)
         conn.commit()
     except BaseException:
@@ -230,19 +240,24 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
 
 def link_unambiguous(conn: sqlite3.Connection, *,
                      window_days: int = DEFAULT_WINDOW_DAYS) -> dict:
-    """Link every unambiguous candidate pair; ambiguous groups are never touched.
+    """Link every unambiguous candidate pair with no parts on either leg; ambiguous groups
+    are never touched.
 
     The candidates are recomputed inside the same write transaction, so a concurrent writer
-    cannot make a pair ambiguous between the check and the link. Returns ``{"linked": [link],
-    "ambiguous_skipped": <number of ambiguous groups>}``.
+    cannot make a pair ambiguous (or split a leg) between the check and the link. Returns
+    ``{"linked": [link], "ambiguous_skipped": <number of ambiguous groups>, "parts_skipped":
+    <unambiguous pairs left unlinked because a leg has parts>}``.
     """
     db.require_migrated(conn)
     window_days = _window(window_days)
     conn.execute("BEGIN IMMEDIATE")
     try:
         found = _candidates(conn, window_days)
-        link_ids = [_insert(conn, p["out"]["txn_id"], p["in"]["txn_id"])
-                    for p in found["unambiguous"]]
+        split = ledger.txn_ids_with_parts(conn, [
+            p[leg]["txn_id"] for p in found["unambiguous"] for leg in ("out", "in")])
+        clean = [p for p in found["unambiguous"]
+                 if p["out"]["txn_id"] not in split and p["in"]["txn_id"] not in split]
+        link_ids = [_insert(conn, p["out"]["txn_id"], p["in"]["txn_id"]) for p in clean]
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -251,7 +266,8 @@ def link_unambiguous(conn: sqlite3.Connection, *,
         conn.execute(_LINK_SELECT + " WHERE transfer_link_id = ?", (i,)).fetchone()
         for i in link_ids])}
     return {"linked": [links[i] for i in link_ids],
-            "ambiguous_skipped": len(found["ambiguous"])}
+            "ambiguous_skipped": len(found["ambiguous"]),
+            "parts_skipped": len(found["unambiguous"]) - len(clean)}
 
 
 def unlink(conn: sqlite3.Connection, *, txn_id: int) -> dict:

@@ -111,15 +111,16 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf tag list`, `pf txn list|count`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
+  `pf category list`, `pf tag list`, `pf txn list|count|show`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-  `txn_set_tags`, `txn_set_note`) run the same checks read-only first, then open read-write.
+  `txn_set_tags`, `txn_set_note`, `txn_split`) run the same checks read-only first, then open
+  read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
@@ -130,7 +131,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/006_account_rebind.sql`, `migrations/007_tag.sql`,
 `migrations/008_balance.sql`, `migrations/009_investment.sql`,
 `migrations/010_account_group.sql`, `migrations/011_balance_document.sql`,
-`migrations/012_import_batch_account.sql`, `migrations/013_transfer_dismissal.sql`:
+`migrations/012_import_batch_account.sql`, `migrations/013_transfer_dismissal.sql`,
+`migrations/016_txn_part.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -147,6 +149,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `account_rebind` | the owner's optional note on a rebind (see "Ingest", account binding): `account_id`, `external_ref_id` (the fingerprint the rebind added; unique), `label` (non-blank) and/or `effective_from` (ISO date), `created_at`; at least one of the two is set; not counted by `status` |
 | `tag` | a flat label (see "Categories and rules"): `name` (non-blank; `:` is an ordinary character), `name_key` (its casefold, unique, so names never differ by case alone), `created_at`; not counted by `status` |
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
+| `txn_part` | one part of an itemized transaction (016; see "Categories and rules", transaction parts): `txn_id`, `position` (1..500, `UNIQUE(txn_id, position)`), `amount_minor` (INTEGER, non-zero, either sign), `category_id` (required), `label` (optional, 1..200 characters), `created_at`; the parts of a transaction sum exactly to its `amount_minor` (enforced by the engine); `txn` itself is never changed; not counted by `status` |
+| `txn_part_tag` | one existing tag on one part, `PRIMARY KEY (txn_part_id, tag_id)`, `created_at`; no `source` / `rule` (parts are manual only); separate from `txn_tag`; not counted by `status` |
 | `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status`. A `manual` or `backfill` row's FilingCabinet documents are `external_ref` rows (`entity_type='balance_snapshot'`, see "Balance snapshots") |
 | `balance_document_note` | the optional note on one balance document reference (011): `external_ref_id` (unique; a `balance_snapshot` reference), `note` (non-blank), `created_at`; never updated; deleted with its reference or its balance; not counted by `status` |
 | `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's or the extraction submission's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
@@ -154,7 +158,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
-Deliberately absent for now: securities, positions, holdings/lots, budgets, splits. Each arrives as a new migration when a need is discovered. Categorization rules are
+Deliberately absent for now: securities, positions, holdings/lots, budgets. Each arrives as a new migration when a need is discovered. Categorization rules are
 not in the database at all: they live in the owner's private rules file.
 
 ## Balance snapshots
@@ -335,6 +339,12 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
 - **Explicit confirm ignores the window**, which only filters suggestions; it refuses a missing
   or already-linked transaction, the same account on both legs, differing currencies, and
   amounts that are not opposite.
+- **Parts and links exclude each other.** A transaction with parts is never linked: an explicit
+  `pf transfer confirm --txn A --txn B` refuses it (unsplit it first: `pf txn unsplit --txn N`)
+  and links nothing, and `--all-unambiguous` skips such a pair and reports the count as
+  `parts_skipped`, apart from `ambiguous_skipped`. Both checks run inside the link's write
+  transaction. A confirmed leg is never split. Candidates still list a pair with parts, and a
+  dismissal is unaffected.
 - **One-sided transfers stay visible.** When the other account is not tracked there is no
   candidate and no link; the transaction is an ordinary row in `pf txn list`.
 - **Reversible; transactions are never changed.** A link is one `transfer_link` row;
@@ -574,6 +584,25 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   (any script), so an account or card number cannot be stored; refusals never echo the text.
   Each `txn list` row carries `note`, and `pf txn list|count --has-note` (MCP `has_note`)
   keeps only rows with one. Reports do not show notes.
+- **Transaction parts.** A transaction may be itemized into parts (migration 016: `txn_part`,
+  `txn_part_tag`), stored beside it; its own amount, date, description, owner, category, tags
+  and note never change, and its category stays the fallback. `pf txn split --txn ID
+  --submission FILE [--dry-run] [--json]` (MCP `txn_split`, `dry_run` a parameter, only for
+  parts the owner approved) sets or replaces every part at once, all or nothing, from a JSON
+  file `{"parts": [{"amount", "category", "label"?, "tags"?}]}` (read with the 1 MB
+  submission loader, never echoed). Amounts are decimal text in the transaction's currency,
+  non-zero, either sign (a refund line, a net salary's tax), and must sum exactly to the
+  transaction's amount; the engine never invents a remainder. Categories of different kinds may
+  mix. 1..500 parts; a label follows the note rules; part tags are existing tags only and are
+  separate from the transaction's tags. Refused, with nothing stored: a sum mismatch, an
+  unknown category or tag, a bad label, 0 or more than 500 parts, an identical replacement, a
+  confirmed transfer leg and an investment-statement row. `pf txn unsplit --txn ID` removes
+  them (CLI-only; there is no MCP unsplit). Split and unsplit check and write inside one
+  `BEGIN IMMEDIATE`; no snapshot is taken, as for a note. Rules, imports and `pf categorize`
+  never write parts, so they survive a re-import and every categorize run. A `txn list` row
+  (CLI `--json`, MCP `txn_list`) carries `parts` only when the transaction has some, and the
+  text line ends `(k parts)`; `pf txn show --txn ID` lists them. Reports do not read parts yet
+  (#104), so a ledger without parts gives byte-identical list and report output.
 
 ## Conventions (enforced in the schema where SQLite can)
 
@@ -1060,7 +1089,8 @@ with these differences:
 MCP tool) removes one import batch and the rows it created, leaving the rest of the database
 intact, so recovering from a wrong import no longer means restoring a whole snapshot.
 
-- **What goes.** The batch's `txn` rows and, for those rows, their `txn_tag`, `txn_investment`,
+- **What goes.** The batch's `txn` rows and, for those rows, their `txn_tag`, `txn_part`,
+  `txn_part_tag`, `txn_investment`,
   `transfer_link` and `transfer_dismissal` rows; the batch's `balance_snapshot` rows (a
   statement balance, or an investment import's market value); every `external_ref` row on a
   removed transaction, the batch (its FilingCabinet reference) or a removed balance; and the `import_batch` row itself. Rows of other batches, and the
@@ -1068,7 +1098,7 @@ intact, so recovering from a wrong import no longer means restoring a whole snap
   derived data and go with their rows.
 - **Refusals.** Without `--force` the revert is refused, naming each reason and its txn ids,
   when a batch transaction carries an owner edit (a manual category, a note, an owner
-  override, a manual tag) or is in a transfer link or dismissal. `--force` removes them with
+  override, a manual tag, parts) or is in a transfer link or dismissal. `--force` removes them with
   the batch; the other leg of a transfer, in another batch, stays and is simply unlinked.
 - **Dry run.** `--dry-run` lists, per table, the count and ids that would go, plus the
   refusals, and writes nothing (no snapshot either). It is what a real revert then removes.

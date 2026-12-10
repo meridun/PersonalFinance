@@ -330,7 +330,7 @@ def test_link_unambiguous_skips_ambiguous_groups(books):
     assert not linked & {amb_o, amb_i1, amb_i2, lone}
     assert _txn_state(books) == before
     again = transfers.link_unambiguous(books)
-    assert again == {"linked": [], "ambiguous_skipped": 1}
+    assert again == {"linked": [], "ambiguous_skipped": 1, "parts_skipped": 0}
     assert not books.in_transaction
 
 
@@ -728,7 +728,8 @@ def test_confirm_links_a_dismissed_pair(books):
     o = _txn(books, 1, "2026-01-10", "o", -1000)
     i = _txn(books, 2, "2026-01-10", "i", 1000)
     transfers.dismiss_pair(books, txn_ids=[o, i])
-    assert transfers.link_unambiguous(books) == {"linked": [], "ambiguous_skipped": 0}
+    assert transfers.link_unambiguous(books) == {"linked": [], "ambiguous_skipped": 0,
+                                                 "parts_skipped": 0}
     link = transfers.link_pair(books, txn_ids=[o, i])
     assert (link["out"]["txn_id"], link["in"]["txn_id"]) == (o, i)
     assert transfers.list_links(books) == [link]

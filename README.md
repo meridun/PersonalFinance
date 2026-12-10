@@ -53,12 +53,12 @@ app follow [AGENTS.md](AGENTS.md).
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
 `004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`,
 `009_investment`, `010_account_group`, `011_balance_document`, `012_import_batch_account`,
-`013_transfer_dismissal`, `014_txn_note`, `015_batch_revert`), config
+`013_transfer_dismissal`, `014_txn_note`, `015_batch_revert`, `016_txn_part`), config
 resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|set-owner|set-category|set-tags|set-note`, `pf batch list|revert`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit`, `pf batch list|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
@@ -66,7 +66,7 @@ read tools
 `report_spending`, `report_cashflow`, `report_owner_ledger`, `paths`, `tag_list`,
 `report_net_worth`, `balance_lookup` and write tools `import_file` (inbox-confined),
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-`txn_set_tags`, `balance_record_filed` and `txn_set_note`; the
+`txn_set_tags`, `balance_record_filed`, `txn_set_note` and `txn_split`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting and all
 sibling-app integration code.
@@ -119,6 +119,9 @@ pf txn set-category --txn 12 --txn 15 --category "Food:Coffee"
 pf tag add --name "reimbursable"
 pf txn set-tags --txn 12 --add "reimbursable"
 pf report spending --by tag
+# itemize one transaction into parts (a receipt's lines); amounts sum to the transaction's
+pf txn split --txn 12 --submission parts.json --dry-run
+pf txn show --txn 12
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list

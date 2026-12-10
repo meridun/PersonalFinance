@@ -27,7 +27,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
-| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), `tags` (`name`, `source`, `rule`) and the owner-written `note` (or null), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`), `tag` or `has_note`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), `tags` (`name`, `source`, `rule`), the owner-written `note` (or null) and, only when the transaction is itemized, `parts` (`position`, `amount_minor`, `category`, `label`, `tags`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`), `tag` or `has_note`; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
 | `txn_count` | read | `{"total": N}`: the exact number of transactions matching the same filters as `txn_list` (account, owner, dates, `uncategorized`, `category` plus `include_children`, `tag`, `has_note`), ignoring paging (`pf txn count`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference; when one document is linked to several batches (one per account), pass `account` to choose one, or the lookup refuses and names each (`pf batch lookup`) |
@@ -46,6 +46,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
 | `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
 | `txn_set_note` | write | set, replace or clear (`note` null) one transaction's owner-written note; at most 200 characters; refused with control or format characters or a run of 9 or more digits; never changes the category, tags, owner or amount (`pf txn set-note`) |
+| `txn_split` | write | itemize one transaction: set or replace all of its `parts` at once (each an `amount` as decimal text, a `category` path, an optional `label` and optional existing `tags`), all or nothing; the amounts sum exactly to the transaction's amount; `dry_run` writes nothing and returns the parts and their sum; the transaction's own amount, category, tags and note never change; refused for a confirmed transfer leg and an investment-statement row; removal is CLI-only (`pf txn split`) |
 | `balance_record_filed` | write | attach a FilingCabinet document (by `sha256`, with an optional `note` of at most 200 characters) to a stored `manual` (default) or `backfill` balance of an account on `as_of`; the amount never changes; idempotent, and a different note than the stored one is refused; never reads, moves or deletes a file (`pf balance record-filed`) |
 
 An agent sets a note only for text the owner approved (`txn_set_note`), never one it composed
@@ -54,7 +55,7 @@ or copied from statement text on its own initiative.
 CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
 `pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
 `pf account rename`, `pf account set-dates`, `pf account unset-owner-change`,
-`pf txn set-owner`, `pf owner add`, `pf owner rename`,
+`pf txn set-owner`, `pf txn unsplit`, `pf owner add`, `pf owner rename`,
 `pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`,
 `pf transfer dismiss`, `pf transfer undismiss`,
 `pf balance detach`, and
@@ -258,6 +259,30 @@ changed by rules.
    for changes the owner approved) makes a tag manual, which rules never remove.
 6. Never put the owner's real rules or categories in this repository, an issue, a pull request
    or a commit message.
+
+## Itemizing a transaction
+
+A transaction can be itemized into parts (the lines of a receipt, or a net salary's gross pay,
+taxes and deductions), each with its own category, label and tags. Itemizing is always optional
+and always the owner's: never itemize on your own initiative.
+
+1. Find the transaction with `txn_list` (or `txn_count`) and confirm its `txn_id` and amount
+   with the owner.
+2. Build the parts only from what the owner gives you (a receipt, an order, a pay slip). Each
+   part: `amount` as decimal text in the transaction's currency with the transaction's sign
+   convention (a refund line or a tax inside a deposit has the opposite sign), a `category`
+   path from `category_list`, an optional `label` and optional `tags`. The amounts must sum
+   exactly to the transaction's amount: the engine never invents a remainder, so allocate tax,
+   shipping and discounts the way the owner says (their own parts, or spread over the items).
+3. Run `txn_split(txn_id, parts, dry_run=true)` and show the owner every part and the sum.
+4. Call `txn_split(txn_id, parts)` only for the parts the owner approved. A second call
+   replaces all parts at once; to correct a part, resubmit the full corrected list.
+5. Labels follow the note rules: at most 200 characters, no control characters, and no run of
+   9 or more digits (never an account, card or order number of that length). Tags must
+   already exist (`tag_list`); only the owner creates them (`pf tag add`).
+6. Removing parts is the owner's, with `pf txn unsplit --txn N`. A confirmed transfer leg cannot
+   be itemized, and an itemized transaction cannot be confirmed as a transfer until the owner
+   unsplits it.
 
 ## Money and signs
 

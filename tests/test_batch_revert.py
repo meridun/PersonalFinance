@@ -30,10 +30,11 @@ SAVINGS_ACCTID = "00005555666677"
 TABLES = ("import_batch", "txn", "txn_tag", "txn_investment", "transfer_link",
           "transfer_dismissal", "balance_snapshot", "external_ref", "balance_document_note",
           "account", "tag", "category", "owner")
-REMOVED_TABLES = ("txn", "txn_tag", "txn_investment", "transfer_link", "transfer_dismissal",
-                  "balance_snapshot", "external_ref", "import_batch")
+REMOVED_TABLES = ("txn", "txn_tag", "txn_part", "txn_part_tag", "txn_investment",
+                  "transfer_link", "transfer_dismissal", "balance_snapshot", "external_ref",
+                  "import_batch")
 BLOCKERS = ("manual_category", "note", "owner_override", "manual_tag", "transfer_link",
-            "transfer_dismissal")
+            "transfer_dismissal", "parts")
 UNKNOWN = "unknown, or already reverted"
 
 
@@ -135,15 +136,20 @@ def _apply_blocker(conn, kind, a1, b1):
         transfers.link_pair(conn, txn_ids=[a1, b1])
     elif kind == "transfer_dismissal":
         transfers.dismiss_pair(conn, txn_ids=[a1, b1])
+    elif kind == "parts":
+        categories.add_category(conn, name="Household", kind="expense")
+        ledger.split_txn(conn, txn_id=a1, submission={"parts": [
+            {"amount": "-0.60", "category": "Household"},
+            {"amount": "-0.40", "category": "Household"}]})
     else:  # pragma: no cover
         raise AssertionError(kind)
 
 
 # --- migration 015 --------------------------------------------------------------------------
 
-def test_migration_015_is_applied_and_newest(conn):
-    assert all_migrations()[-1] == "015_batch_revert.sql"
-    assert db.applied_versions(conn)[-1] == "015_batch_revert.sql"
+def test_migration_015_is_applied(conn):
+    assert "015_batch_revert.sql" in all_migrations()
+    assert "015_batch_revert.sql" in db.applied_versions(conn)
 
 
 def test_statement_balance_still_refused_while_its_batch_exists(two):
