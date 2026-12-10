@@ -1,13 +1,13 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
 per-transaction owner override, manual transaction categories, transaction tags,
-owner-written transaction notes and the CLI-only import batch revert."""
+owner-written transaction notes, transaction parts and the CLI-only import batch revert."""
 
 from __future__ import annotations
 
 import re
 import sqlite3
 
-from . import accounts, categories, db, tags
+from . import accounts, categories, db, money, tags
 from .extraction import ACCOUNT_DIGITS
 
 MAX_LIMIT = 1000
@@ -19,6 +19,11 @@ TXN_NOTE_MAX_CHARS = 200
 # A run of ACCOUNT_DIGITS or more decimal digits (any script, so full-width digits count too)
 # looks like an account or card number and is never stored in a note.
 _NOTE_DIGIT_RUN = re.compile(rf"\d{{{ACCOUNT_DIGITS},}}")
+# Transaction parts (016_txn_part; docs/Architecture.md, "Transaction parts").
+MAX_TXN_PARTS = 500
+PART_LABEL_MAX_CHARS = TXN_NOTE_MAX_CHARS
+SPLIT_KEYS = frozenset({"parts"})
+PART_KEYS = frozenset({"amount", "category", "label", "tags"})
 
 
 def _bounded_int(value: int, what: str, low: int, high: int | None = None) -> int:
@@ -60,6 +65,8 @@ def list_transactions(
     ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
     every other filter. ``has_note`` keeps only rows with a note. Each row also has ``note``
     (the owner-written note, or None) and ``tags``: ``[{"name", "source", "rule"}]`` by name.
+    A row whose transaction has parts also has ``parts`` (see :func:`get_transaction`); a row
+    without parts has no ``parts`` key at all.
     """
     db.require_migrated(conn)
     limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
@@ -70,7 +77,7 @@ def list_transactions(
                                has_note=has_note)
     sql = _TXN_SELECT + where + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
     rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
-    return _attach_tags(conn, rows)
+    return _attach_parts(conn, _attach_tags(conn, rows))
 
 
 def count_transactions(
@@ -202,9 +209,43 @@ def _attach_tags(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
     return rows
 
 
+def _attach_parts(conn: sqlite3.Connection, rows: list[dict], *,
+                  always: bool = False) -> list[dict]:
+    """Set ``parts`` in place on each row whose transaction has parts (on every row with
+    ``always``, ``[]`` when none); returns ``rows``. Each part is ``{"position",
+    "amount_minor", "category", "label", "tags"}`` (tag names by name), parts by position.
+    One query per 500 ids."""
+    found: dict[int, list[dict]] = {}
+    ids = list(dict.fromkeys(r["txn_id"] for r in rows))
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        by_part: dict[int, dict] = {}
+        for row in conn.execute(
+            "SELECT p.txn_part_id, p.txn_id, p.position, p.amount_minor, c.path AS category, "
+            "p.label FROM txn_part p JOIN category_path c ON c.category_id = p.category_id "
+            f"WHERE p.txn_id IN ({marks}) ORDER BY p.txn_id, p.position", chunk,
+        ):
+            part = {"position": row["position"], "amount_minor": row["amount_minor"],
+                    "category": row["category"], "label": row["label"], "tags": []}
+            by_part[row["txn_part_id"]] = part
+            found.setdefault(row["txn_id"], []).append(part)
+        for row in conn.execute(
+            "SELECT x.txn_part_id, g.name FROM txn_part_tag x "
+            "JOIN txn_part p ON p.txn_part_id = x.txn_part_id "
+            f"JOIN tag g ON g.tag_id = x.tag_id WHERE p.txn_id IN ({marks}) "
+            "ORDER BY g.name_key, g.tag_id", chunk,
+        ):
+            by_part[row["txn_part_id"]]["tags"].append(row["name"])
+    for r in rows:
+        if r["txn_id"] in found or always:
+            r["parts"] = found.get(r["txn_id"], [])
+    return rows
+
+
 def _row(conn: sqlite3.Connection, txn_id: int) -> dict:
-    return _attach_tags(conn, [_txn_row(conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?",
-                                                     (txn_id,)).fetchone())])[0]
+    return _attach_parts(conn, _attach_tags(conn, [_txn_row(conn.execute(
+        _TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())]))[0]
 
 
 def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, dict]:
@@ -244,19 +285,29 @@ def set_txn_owner(conn: sqlite3.Connection, *, txn_id: int, owner: str | None) -
     return _row(conn, txn_id)
 
 
+def _clean_owner_text(value: object, what: str) -> str:
+    """Owner-written text under the note rules, trimmed: a string, not blank, free of control
+    and format characters, at most :data:`TXN_NOTE_MAX_CHARS` characters and holding no run of
+    9 or more digits; ``ValueError`` otherwise. Messages name ``what`` and never echo the
+    text."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be a string")
+    cleaned = accounts.clean_name(value, what)
+    if len(cleaned) > TXN_NOTE_MAX_CHARS:
+        raise ValueError(f"{what} is longer than {TXN_NOTE_MAX_CHARS} characters")
+    if _NOTE_DIGIT_RUN.search(cleaned):
+        raise ValueError(f"{what} holds a run of {ACCOUNT_DIGITS} or more digits, which looks "
+                         "like an account or card number")
+    return cleaned
+
+
 def _clean_note(note: object) -> str:
     """A transaction note, trimmed; ``ValueError`` otherwise. Messages never echo the text."""
     if not isinstance(note, str):
         raise ValueError("txn note must be a string")
     if not note.strip():
         raise ValueError("txn note must not be blank (use clear to remove a note)")
-    cleaned = accounts.clean_name(note, "txn note")
-    if len(cleaned) > TXN_NOTE_MAX_CHARS:
-        raise ValueError(f"txn note is longer than {TXN_NOTE_MAX_CHARS} characters")
-    if _NOTE_DIGIT_RUN.search(cleaned):
-        raise ValueError(f"txn note holds a run of {ACCOUNT_DIGITS} or more digits, which looks "
-                         "like an account or card number")
-    return cleaned
+    return _clean_owner_text(note, "txn note")
 
 
 def set_txn_note(conn: sqlite3.Connection, *, txn_id: int, note: str | None) -> dict:
@@ -366,6 +417,232 @@ def set_txn_tags(conn: sqlite3.Connection, *, txn_ids: list[int], add: list[str]
         conn.executemany("DELETE FROM txn_tag WHERE txn_id = ? AND tag_id = ?",
                          [(txn_id, t) for txn_id in ids for t in remove_ids])
     return [_row(conn, txn_id) for txn_id in ids]
+
+
+# --- transaction parts (016_txn_part) ------------------------------------------------------
+
+def get_transaction(conn: sqlite3.Connection, *, txn_id: int) -> dict:
+    """One transaction in the :func:`list_transactions` row shape, with ``parts`` always set
+    (``[]`` when it has none). An unknown id raises ``ValueError``."""
+    db.require_migrated(conn)
+    txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    row = conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+    return _attach_parts(conn, _attach_tags(conn, [_txn_row(row)]), always=True)[0]
+
+
+def txn_ids_with_parts(conn: sqlite3.Connection, txn_ids: list[int]) -> set[int]:
+    """The ids among ``txn_ids`` whose transaction has parts. One query per 500 ids."""
+    ids = list(dict.fromkeys(txn_ids))
+    found: set[int] = set()
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        found.update(r[0] for r in conn.execute(
+            f"SELECT DISTINCT txn_id FROM txn_part WHERE txn_id IN ({marks})", chunk))
+    return found
+
+
+def _split_target(conn: sqlite3.Connection, txn_id: int) -> sqlite3.Row:
+    """The transaction to split (``txn_id``, ``amount_minor``, ``currency``); refuses an
+    unknown id, a confirmed transfer leg and an investment-statement row."""
+    row = conn.execute("SELECT txn_id, amount_minor, currency FROM txn WHERE txn_id = ?",
+                       (txn_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+    if conn.execute("SELECT 1 FROM transfer_link WHERE out_txn_id = ? OR in_txn_id = ?",
+                    (txn_id, txn_id)).fetchone() is not None:
+        raise ValueError(f"transaction #{txn_id} is a confirmed transfer leg - unlink it first "
+                         f"(`pf transfer unlink --txn {txn_id}`); nothing stored")
+    if conn.execute("SELECT 1 FROM txn_investment WHERE txn_id = ?",
+                    (txn_id,)).fetchone() is not None:
+        raise ValueError(f"transaction #{txn_id} is an investment-statement transaction; parts "
+                         "are not supported; nothing stored")
+    return row
+
+
+def _unknown_keys(data: dict, allowed: frozenset, where: str) -> None:
+    unknown = [k for k in data if k not in allowed]
+    if unknown:  # the keys themselves are never echoed
+        raise ValueError(f"{where} has unknown key(s) ({len(unknown)}) - allowed: "
+                         f"{', '.join(sorted(allowed))}")
+
+
+def _validate_parts(conn: sqlite3.Connection, submission: object, currency: str) -> list[dict]:
+    """The parts of a split submission, validated (see :func:`split_txn`); one dict per part
+    in submission order: ``position``, ``amount_minor``, ``category`` (canonical path),
+    ``category_id``, ``label``, ``tags`` (canonical names, by name) and ``tag_ids``."""
+    if not isinstance(submission, dict):
+        raise ValueError("a split submission must be a JSON object with a parts list")
+    _unknown_keys(submission, SPLIT_KEYS, "the split submission")
+    parts = submission.get("parts")
+    if isinstance(parts, (str, bytes)) or not isinstance(parts, (list, tuple)):
+        raise ValueError("a split submission needs parts: a list of part objects")
+    if not parts:
+        raise ValueError("parts must hold at least one part (use `pf txn unsplit` to remove "
+                         "parts)")
+    if len(parts) > MAX_TXN_PARTS:
+        raise ValueError(f"at most {MAX_TXN_PARTS} parts per transaction, got {len(parts)}")
+    paths = {r["category_id"]: r["path"]
+             for r in conn.execute("SELECT category_id, path FROM category_path")}
+    out = []
+    for position, part in enumerate(parts, start=1):
+        where = f"part {position}"
+        if not isinstance(part, dict):
+            raise ValueError(f"{where} must be an object")
+        _unknown_keys(part, PART_KEYS, where)
+        amount = part.get("amount")
+        if amount is None:
+            raise ValueError(f"{where} needs an amount")
+        if not isinstance(amount, str):
+            raise ValueError(f"{where} amount must be decimal text (a JSON string such as "
+                             "\"-12.34\"), not a number")
+        try:
+            amount_minor = money.parse_amount(amount, currency)
+        except ValueError as exc:
+            raise ValueError(f"{where} amount: {exc}") from None
+        if amount_minor == 0:
+            raise ValueError(f"{where} amount must be non-zero")
+        category = part.get("category")
+        if category is None:
+            raise ValueError(f"{where} needs a category")
+        if not isinstance(category, str):
+            raise ValueError(f"{where} category must be a category path (a string)")
+        cid = categories.category_id(conn, category)
+        label = part.get("label")
+        if label is not None:
+            label = _clean_owner_text(label, f"{where} label")
+        names = part.get("tags")
+        tag_ids = (tags.tag_ids(conn, names, f"{where} tags")
+                   if names is not None and names != [] else [])
+        tag_names = sorted(
+            ((r["name_key"], r["tag_id"], r["name"]) for r in conn.execute(
+                f"SELECT tag_id, name, name_key FROM tag WHERE tag_id IN "
+                f"({', '.join('?' * len(tag_ids))})", tag_ids)) if tag_ids else [])
+        out.append({"position": position, "amount_minor": amount_minor,
+                    "category": paths[cid], "category_id": cid, "label": label,
+                    "tags": [n for _, _, n in tag_names], "tag_ids": tag_ids})
+    return out
+
+
+def _part_keys(parts: list[dict]) -> list[tuple]:
+    return [(p["position"], p["amount_minor"], p["category_id"], p["label"],
+             frozenset(p["tag_ids"])) for p in parts]
+
+
+def _stored_part_keys(conn: sqlite3.Connection, txn_id: int) -> list[tuple]:
+    tag_sets: dict[int, set[int]] = {}
+    for r in conn.execute("SELECT x.txn_part_id, x.tag_id FROM txn_part_tag x JOIN txn_part p "
+                          "ON p.txn_part_id = x.txn_part_id WHERE p.txn_id = ?", (txn_id,)):
+        tag_sets.setdefault(r["txn_part_id"], set()).add(r["tag_id"])
+    return [(r["position"], r["amount_minor"], r["category_id"], r["label"],
+             frozenset(tag_sets.get(r["txn_part_id"], ())))
+            for r in conn.execute("SELECT txn_part_id, position, amount_minor, category_id, "
+                                  "label FROM txn_part WHERE txn_id = ? ORDER BY position",
+                                  (txn_id,))]
+
+
+def _split_plan(conn: sqlite3.Connection, txn_id: int, submission: object) -> dict:
+    target = _split_target(conn, txn_id)
+    currency = target["currency"]
+    parts = _validate_parts(conn, submission, currency)
+    total = sum(p["amount_minor"] for p in parts)
+    if total != target["amount_minor"]:
+        fmt = money.format_minor
+        raise ValueError(
+            f"the parts of transaction #{txn_id} do not sum to its amount: parts "
+            f"{fmt(total, currency)} {currency}, transaction "
+            f"{fmt(target['amount_minor'], currency)} {currency}, difference "
+            f"{fmt(target['amount_minor'] - total, currency)} {currency} - nothing stored")
+    replaced = conn.execute("SELECT COUNT(*) FROM txn_part WHERE txn_id = ?",
+                            (txn_id,)).fetchone()[0]
+    return {"txn_id": txn_id, "currency": currency, "amount_minor": target["amount_minor"],
+            "parts_sum_minor": total, "replaced": replaced, "_parts": parts,
+            "parts": [{k: p[k] for k in ("position", "amount_minor", "category", "label",
+                                         "tags")} for p in parts]}
+
+
+def _insert_parts(conn: sqlite3.Connection, txn_id: int, parts: list[dict]) -> None:
+    now = db.utc_now()
+    for p in parts:
+        cur = conn.execute(
+            "INSERT INTO txn_part (txn_id, position, amount_minor, category_id, label, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (txn_id, p["position"], p["amount_minor"], p["category_id"], p["label"], now))
+        conn.executemany("INSERT INTO txn_part_tag (txn_part_id, tag_id, created_at) "
+                         "VALUES (?, ?, ?)", [(cur.lastrowid, t, now) for t in p["tag_ids"]])
+
+
+def _delete_parts(conn: sqlite3.Connection, txn_id: int) -> None:
+    conn.execute("DELETE FROM txn_part_tag WHERE txn_part_id IN "
+                 "(SELECT txn_part_id FROM txn_part WHERE txn_id = ?)", (txn_id,))
+    conn.execute("DELETE FROM txn_part WHERE txn_id = ?", (txn_id,))
+
+
+def split_txn(conn: sqlite3.Connection, *, txn_id: int, submission: object,
+              dry_run: bool = False) -> dict:
+    """Set or replace every part of transaction ``txn_id``, all or nothing; the transaction
+    row itself (amount, date, description, owner, category, tags, note) never changes.
+
+    ``submission`` is ``{"parts": [part, ...]}`` with 1..:data:`MAX_TXN_PARTS` parts, each
+    ``{"amount": "<decimal text>", "category": "<existing path>", "label"?: text or null,
+    "tags"?: [existing tag names]}`` and no other key. Amounts parse in the transaction's
+    currency, are non-zero, may have either sign and must sum exactly to its
+    ``amount_minor``; a label follows the note rules. Refused: an unknown transaction, a
+    confirmed transfer leg, an investment-statement row, and an identical replacement.
+
+    Returns ``txn_id``, ``currency``, ``amount_minor``, ``parts_sum_minor``, ``replaced`` (the
+    number of parts it had), ``parts`` (``position``, ``amount_minor``, ``category``,
+    ``label``, ``tags``) and ``status`` (``dry_run`` | ``split``). A dry run writes nothing
+    and works on a read-only connection; a real split checks and writes inside one
+    ``BEGIN IMMEDIATE`` and rolls everything back on any failure.
+    """
+    db.require_migrated(conn)
+    txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    if dry_run:
+        plan = _split_plan(conn, txn_id, submission)
+        plan.pop("_parts")
+        return {**plan, "status": "dry_run"}
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        plan = _split_plan(conn, txn_id, submission)
+        parts = plan.pop("_parts")
+        if _stored_part_keys(conn, txn_id) == _part_keys(parts):
+            raise ValueError(f"transaction #{txn_id} already has these parts")
+        _delete_parts(conn, txn_id)
+        _insert_parts(conn, txn_id, parts)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**plan, "status": "split"}
+
+
+def unsplit_txn(conn: sqlite3.Connection, *, txn_id: int) -> dict:
+    """Remove every part (and part tag) of transaction ``txn_id``; its own category applies
+    again. Refused when it has no parts. Returns ``{"txn_id", "removed", "status": "unsplit",
+    "category"}`` (the transaction's own category path, or None)."""
+    db.require_migrated(conn)
+    txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+        removed = conn.execute("SELECT COUNT(*) FROM txn_part WHERE txn_id = ?",
+                               (txn_id,)).fetchone()[0]
+        if not removed:
+            raise ValueError(f"transaction #{txn_id} has no parts to remove")
+        _delete_parts(conn, txn_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {"txn_id": txn_id, "removed": removed, "status": "unsplit",
+            "category": row["category"]}
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
@@ -527,8 +804,9 @@ def _batch_list(rows: list[dict]) -> str:
 # Reverting one import batch (`pf batch revert`; docs/Architecture.md, "Reverting a batch").
 # The blockers are owner edits and transfer pairing on the batch's transactions: a revert
 # refuses them unless forced. Rule categories and rule tags are derived data and go silently.
-REVERT_TABLES = ("txn", "txn_tag", "txn_investment", "transfer_link", "transfer_dismissal",
-                 "balance_snapshot", "external_ref", "import_batch")
+REVERT_TABLES = ("txn", "txn_tag", "txn_part", "txn_part_tag", "txn_investment",
+                 "transfer_link", "transfer_dismissal", "balance_snapshot", "external_ref",
+                 "import_batch")
 REVERT_BLOCKERS = {
     "manual_category": "manual category",
     "note": "note",
@@ -536,6 +814,7 @@ REVERT_BLOCKERS = {
     "manual_tag": "manual tag",
     "transfer_link": "transfer link",
     "transfer_dismissal": "transfer dismissal",
+    "parts": "parts",
 }
 _BATCH_TXNS = "SELECT txn_id FROM txn WHERE import_batch_id = :b"
 _BLOCKER_SQL = {
@@ -552,7 +831,9 @@ _BLOCKER_SQL = {
     "transfer_dismissal": f"SELECT txn_id FROM ({_BATCH_TXNS}) WHERE txn_id IN "
                           f"(SELECT low_txn_id FROM transfer_dismissal UNION "
                           f"SELECT high_txn_id FROM transfer_dismissal)",
+    "parts": f"SELECT DISTINCT txn_id FROM txn_part WHERE txn_id IN ({_BATCH_TXNS})",
 }
+_BATCH_PARTS = f"SELECT txn_part_id FROM txn_part WHERE txn_id IN ({_BATCH_TXNS})"
 _SNAPSHOTS = "SELECT balance_snapshot_id FROM balance_snapshot WHERE import_batch_id = :b"
 _EXTERNAL_REFS = (
     f"SELECT external_ref_id FROM external_ref WHERE "
@@ -579,6 +860,10 @@ def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
         "txn_tag": sorted([r[0], r[1]] for r in conn.execute(
             f"SELECT txn_id, tag_id FROM txn_tag WHERE txn_id IN ({_BATCH_TXNS})",
             {"b": batch_id})),
+        "txn_part": _ids(conn, _BATCH_PARTS, batch_id),
+        "txn_part_tag": sorted([r[0], r[1]] for r in conn.execute(
+            f"SELECT txn_part_id, tag_id FROM txn_part_tag WHERE txn_part_id IN "
+            f"({_BATCH_PARTS})", {"b": batch_id})),
         "txn_investment": _ids(
             conn, f"SELECT txn_id FROM txn_investment WHERE txn_id IN ({_BATCH_TXNS})",
             batch_id),
@@ -612,7 +897,8 @@ def plan_batch_revert(conn: sqlite3.Connection, *, batch_id: int) -> dict:
 
     Returns ``import_batch_id``, ``format``, ``original_filename``, ``imported_at``,
     ``account`` (name or None), ``removed`` (every table in :data:`REVERT_TABLES` mapped to the
-    sorted ids it would lose; ``txn_tag`` as ``[txn_id, tag_id]`` pairs) and ``blockers``
+    sorted ids it would lose; ``txn_tag`` as ``[txn_id, tag_id]`` pairs and ``txn_part_tag`` as
+    ``[txn_part_id, tag_id]`` pairs) and ``blockers``
     (every key of :data:`REVERT_BLOCKERS` mapped to the sorted batch txn ids it applies to).
     An unknown batch id, which includes one already reverted, raises ``ValueError``.
     """
@@ -625,12 +911,12 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
     """Remove import batch ``batch_id``, its transactions and every row hanging off them, in
     one transaction; returns :func:`plan_batch_revert`'s plan with ``status`` ``reverted``.
 
-    Without ``force``, any blocker (an owner edit or a transfer link or dismissal on one of the
-    batch's transactions) refuses with nothing written. The plan is recomputed inside
-    ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal. The batch row is
-    deleted, so its source file can be imported again and a second revert is unknown. Foreign
-    keys are deferred to the COMMIT (migration 015 lets a statement balance go once its batch
-    row is gone); any failure, including a failed COMMIT, rolls everything back.
+    Without ``force``, any blocker (an owner edit, parts included, or a transfer link or
+    dismissal on one of the batch's transactions) refuses with nothing written. The plan is
+    recomputed inside ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal.
+    The batch row is deleted, so its source file can be imported again and a second revert is
+    unknown. Foreign keys are deferred to the COMMIT (migration 015 lets a statement balance go
+    once its batch row is gone); any failure, including a failed COMMIT, rolls everything back.
     """
     db.require_migrated(conn)
     batch_id = _batch_id(batch_id, " - nothing changed")
@@ -649,6 +935,8 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
         conn.execute(f"DELETE FROM transfer_dismissal WHERE low_txn_id IN ({_BATCH_TXNS}) "
                      f"OR high_txn_id IN ({_BATCH_TXNS})", params)
         conn.execute(f"DELETE FROM txn_tag WHERE txn_id IN ({_BATCH_TXNS})", params)
+        conn.execute(f"DELETE FROM txn_part_tag WHERE txn_part_id IN ({_BATCH_PARTS})", params)
+        conn.execute(f"DELETE FROM txn_part WHERE txn_id IN ({_BATCH_TXNS})", params)
         conn.execute(f"DELETE FROM txn_investment WHERE txn_id IN ({_BATCH_TXNS})", params)
         # A note hangs off a balance document reference (011); none should exist for a
         # statement balance, but a note never outlives its reference.

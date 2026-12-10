@@ -3,7 +3,7 @@
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
-list|set-owner|set-category|set-tags|set-note, transfer
+list|show|set-owner|set-category|set-tags|set-note|split|unsplit, transfer
 candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed|revert, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
@@ -652,11 +652,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
             print("no transactions")
         return 0
     for t in rows:
-        amount = money.format_minor(t["amount_minor"], t["currency"])
-        text = " - ".join(x for x in (t["payee"], t["description"]) if x)
-        category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
-        print(f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
-              f"{t['account']}  {text}{category}{_tags_text(t)}{_note_text(t)}")
+        print(_txn_line(t))
     if total is not None and args.offset + len(rows) < total:
         print(f"showing {args.offset + 1}-{args.offset + len(rows)} of {total} "
               "(truncated; use --limit/--offset)")
@@ -705,6 +701,85 @@ def _tags_text(t: dict) -> str:
 
 def _note_text(t: dict) -> str:
     return f"  note: {sanitize_text(t['note'])}" if t.get("note") else ""
+
+
+def _parts_text(t: dict) -> str:
+    return f"  ({len(t['parts'])} parts)" if t.get("parts") else ""
+
+
+def _txn_line(t: dict) -> str:
+    """One `pf txn list` line."""
+    amount = money.format_minor(t["amount_minor"], t["currency"])
+    text = " - ".join(x for x in (t["payee"], t["description"]) if x)
+    category = f"  [{sanitize_text(t['category'])}]" if t["category"] else ""
+    return (f"#{t['txn_id']}  {t['posted_on']}  {amount:>12} {t['currency']}  "
+            f"{t['account']}  {text}{category}{_tags_text(t)}{_parts_text(t)}{_note_text(t)}")
+
+
+def _part_line(p: dict, currency: str) -> str:
+    """``  part <pos>  <amount> <CUR>  [<category>]  {tags}  <label>``."""
+    names = ", ".join(p["tags"])
+    return sanitize_text(
+        f"  part {p['position']}  {money.format_minor(p['amount_minor'], currency)} {currency}"
+        f"  [{p['category']}]" + (f"  {{{names}}}" if names else "")
+        + (f"  {p['label']}" if p["label"] else ""))
+
+
+def _cmd_txn_show(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        t = ledger.get_transaction(conn, txn_id=args.txn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(t, indent=2))
+        return 0
+    print(_txn_line(t))
+    for p in t["parts"]:
+        print(_part_line(p, t["currency"]))
+    if not t["parts"]:
+        print("  no parts")
+    return 0
+
+
+def _cmd_txn_split(args: argparse.Namespace) -> int:
+    submission = extraction.load_submission_file(args.submission)
+    conn = db.open_existing(_db_path(args), readonly=args.dry_run)
+    try:
+        result = ledger.split_txn(conn, txn_id=args.txn, submission=submission,
+                                  dry_run=args.dry_run)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    cur = result["currency"]
+    k = len(result["parts"])
+    if result["status"] == "dry_run":
+        print(f"dry run: txn #{result['txn_id']} "
+              f"{money.format_minor(result['amount_minor'], cur)} {cur}: {k} part(s) sum "
+              f"{money.format_minor(result['parts_sum_minor'], cur)} {cur} - nothing written")
+    else:
+        replaced = f", replaced {result['replaced']}" if result["replaced"] else ""
+        print(f"txn #{result['txn_id']}: {k} part(s) set{replaced}")
+    for p in result["parts"]:
+        print(_part_line(p, cur))
+    return 0
+
+
+def _cmd_txn_unsplit(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.unsplit_txn(conn, txn_id=args.txn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    own = (f"its own category [{sanitize_text(result['category'])}] applies"
+           if result["category"] else "it is uncategorized")
+    print(f"txn #{result['txn_id']}: {result['removed']} part(s) removed; {own}")
+    return 0
 
 
 def _cmd_txn_set_note(args: argparse.Namespace) -> int:
@@ -976,6 +1051,9 @@ def _cmd_transfer_confirm(args: argparse.Namespace) -> int:
         _print_pair(link, "linked ")
     print(f"linked {len(result['linked'])}, ambiguous groups left for you "
           f"{result['ambiguous_skipped']} (see `pf transfer candidates`)")
+    if result["parts_skipped"]:
+        print(f"skipped {result['parts_skipped']} pair(s) with parts on a leg "
+              "(`pf txn unsplit --txn N` first, then confirm)")
     return 0
 
 
@@ -1274,7 +1352,8 @@ def _print_revert(result: dict, verb: str) -> None:
     for table, ids in result["removed"].items():
         if not ids:
             continue
-        shown = (", ".join(f"#{t}/#{g}" for t, g in ids) if table == "txn_tag"
+        shown = (", ".join(f"#{t}/#{g}" for t, g in ids)
+                 if table in ("txn_tag", "txn_part_tag")
                  else ", ".join(f"#{i}" for i in ids))
         print(f"  {table} {len(ids)}: {shown}")
 
@@ -1810,6 +1889,28 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--clear", action="store_true", help="remove the note")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_set_note)
+    p = txn_sub.add_parser("show", help="one transaction and its parts")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_show)
+    p = txn_sub.add_parser("split",
+                           help="set or replace every part of one transaction (owner-approved "
+                           "itemizing), all or nothing; the transaction itself never changes")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--submission", required=True, metavar="PATH",
+                   help='JSON file: {"parts": [{"amount": "-12.34", "category": "Food", '
+                   '"label": "...", "tags": ["..."]}]}; amounts sum exactly to the '
+                   "transaction's amount")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show the parts and their sum; write nothing")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_split)
+    p = txn_sub.add_parser("unsplit",
+                           help="remove every part of one transaction; its own category "
+                           "applies again")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_unsplit)
 
     p_transfer = sub.add_parser("transfer",
                                 help="link the two legs of a transfer between your accounts")

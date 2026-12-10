@@ -322,7 +322,7 @@ def test_tool_registry_canonical_pin():
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
                                       "txn_set_tags", "balance_record_filed",
-                                      "txn_set_note")
+                                      "txn_set_note", "txn_split")
     assert mcp_server.TOOL_NAMES == mcp_server.READ_ONLY_TOOLS + mcp_server.WRITE_TOOLS
     assert len(set(mcp_server.TOOL_NAMES)) == len(mcp_server.TOOL_NAMES)
 

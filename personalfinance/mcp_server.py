@@ -6,11 +6,11 @@ Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_histor
 ``report_owner_ledger``, ``report_net_worth``, ``balance_lookup``, ``paths`` (no database
 needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
 ``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags``,
-``balance_record_filed`` and ``txn_set_note``. Migrate, backup, restore, account add /
-set-owner / set-group / rename / set-dates / unset-owner-change (and the valuation-only
-flag), txn set-owner, owner add / rename, category add / rename, transfer confirm / unlink /
-dismiss / undismiss, balance add / remove / backfill / detach and ``--rebind-account`` stay
-CLI-only, and nothing here edits the rules file.
+``balance_record_filed``, ``txn_set_note`` and ``txn_split``. Migrate, backup, restore,
+account add / set-owner / set-group / rename / set-dates / unset-owner-change (and the
+valuation-only flag), txn set-owner, txn unsplit, owner add / rename, category add /
+rename, transfer confirm / unlink / dismiss / undismiss, balance add / remove / backfill /
+detach and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.
@@ -62,7 +62,7 @@ READ_ONLY_TOOLS = (
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
                "import_batch_record_filed", "txn_set_tags", "balance_record_filed",
-               "txn_set_note")
+               "txn_set_note", "txn_split")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -514,6 +514,21 @@ def txn_set_note(txn_id: int, note: str | None = None) -> dict[str, Any]:
         conn.close()
 
 
+def txn_split(txn_id: int, parts: list, dry_run: bool = False) -> dict[str, Any]:
+    """[write] Set or replace every part of one transaction (owner-approved itemizing), all
+    or nothing; the transaction itself never changes. Mirrors ``pf txn split --json``; removing
+    parts (``pf txn unsplit``) stays CLI-only."""
+    dry_run = _flag(dry_run, "dry_run")
+    conn = _connect(readonly=dry_run)
+    try:
+        return _ledger.split_txn(conn, txn_id=txn_id, submission={"parts": parts},
+                                 dry_run=dry_run)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def txn_set_tags(txn_ids: list[int], add: list[str] | None = None,
                  remove: list[str] | None = None) -> list[dict[str, Any]]:
     """[write] Add (manual) and/or remove existing tags on up to 500 transactions, all or
@@ -895,6 +910,23 @@ def build_server():
         never changes the category, tags, owner or amount. Only for text the owner
         approved."""
         return txn_set_note(txn_id, note)
+
+    @server.tool(name="txn_split", annotations={"readOnlyHint": False,
+                                                "destructiveHint": True,
+                                                "idempotentHint": False})
+    def txn_split_tool(txn_id: StrictInt, parts: list[dict],
+                       dry_run: StrictBool = False) -> dict:
+        """Itemize one transaction into parts (for example the lines of a receipt), setting
+        or replacing all of its parts at once; the transaction's own amount, category, tags
+        and note never change. Each part: amount (decimal text in the transaction's currency,
+        non-zero, either sign), category (an existing path), optional label (at most 200
+        characters, no control characters, no run of 9 or more digits) and optional tags
+        (existing tag names; never created here). The amounts must sum exactly to the
+        transaction's amount; 1..500 parts. A confirmed transfer leg and an investment-statement
+        row cannot be itemized. Run with dry_run=true first, show the owner the parts and their
+        sum, and write only parts the owner approved. Removing parts is the owner's, with the
+        CLI (`pf txn unsplit`)."""
+        return txn_split(txn_id, parts, dry_run)
 
     return server
 
