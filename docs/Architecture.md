@@ -117,7 +117,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
   `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note`,
-  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed`) and the MCP write tools
+  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
   `txn_set_tags`, `txn_set_note`) run the same checks read-only first, then open read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
@@ -227,9 +227,10 @@ from transactions, and it never creates or changes one.
   flag.
 - **Removal.** `pf balance remove --account --date [--source manual|backfill]` removes a
   hand-entered or backfilled row (and its documents) so it can be entered again. A `statement`
-  row can never be removed or changed (a trigger enforces it), so a wrong balance from an
-  agent extraction can only be corrected by restoring a backup. Removal is CLI-only: there is
-  no MCP tool for it.
+  row can never be removed or changed (a trigger enforces it) while its import batch exists;
+  it goes only with its batch, through `pf batch revert` (see "Reverting a batch" under
+  "Ingest"), so a wrong balance from a statement import is corrected by reverting the batch or
+  restoring a backup. Removal is CLI-only: there is no MCP tool for it.
 - **Reading.** `pf balance list [--account]` (read-only connection): each row's `documents`
   (`[{"sha256", "note"}]`), and an `undocumented` marker on a manual or backfill balance with
   none; `report_net_worth` carries the chosen balance's `documents` per account the same way.
@@ -1053,9 +1054,44 @@ with these differences:
   lists in `warnings`. The owner reviews a dry run before any commit (`AGENTS.md`, Extraction
   procedure).
 
-Not built yet: other formats (XLSX, QIF), an undo verb (recovery from a wrong import is
-`pf restore`; rows a reconciled extraction did not store are added with `--add-missing`), and PDFs, which are stored in FilingCabinet with the batch pointing at them
-through `external_ref` (by sha256) rather than copying bytes.
+### Reverting a batch
+
+`pf batch revert <id> [--dry-run] [--force] [--json]` (CLI-only, like `pf restore`; there is no
+MCP tool) removes one import batch and the rows it created, leaving the rest of the database
+intact, so recovering from a wrong import no longer means restoring a whole snapshot.
+
+- **What goes.** The batch's `txn` rows and, for those rows, their `txn_tag`, `txn_investment`,
+  `transfer_link` and `transfer_dismissal` rows; the batch's statement `balance_snapshot` rows;
+  every `external_ref` row on a removed transaction, the batch (its FilingCabinet reference)
+  or a removed balance; and the `import_batch` row itself. Rows of other batches, and the
+  account (with its fingerprint binding), are never touched. Rule categories and rule tags are
+  derived data and go with their rows.
+- **Refusals.** Without `--force` the revert is refused, naming each reason and its txn ids,
+  when a batch transaction carries an owner edit (a manual category, a note, an owner
+  override, a manual tag) or is in a transfer link or dismissal. `--force` removes them with
+  the batch; the other leg of a transfer, in another batch, stays and is simply unlinked.
+- **Dry run.** `--dry-run` lists, per table, the count and ids that would go, plus the
+  refusals, and writes nothing (no snapshot either). It is what a real revert then removes.
+- **Snapshot first.** A real revert needs the backup directory: it snapshots the database
+  before any write (`backup.create_backup`, then pruning under the same retention rules as
+  `pf backup`), and a missing backup directory or a failed snapshot refuses with nothing
+  changed. There is no opt-out.
+- **Atomic.** The removal is one `BEGIN IMMEDIATE` transaction with foreign-key checks deferred
+  to its COMMIT; the plan and the refusals are recomputed inside it. Any failure rolls the
+  whole revert back. Migration `015_batch_revert` lets a statement balance be deleted only
+  once its batch row is gone, which only this transaction reaches.
+- **No marker.** The batch row is deleted, not marked, so the same source file imports again
+  (both batch identity indexes are freed), and a second revert of the id, like any unknown id,
+  exits 1 (`unknown, or already reverted`). The audit trail is the pre-revert snapshot and the
+  printed report.
+- **Overlapping batches.** Rows a later overlapping batch skipped as duplicates of the
+  reverted batch's rows are not re-created, and that later file still reads as
+  `already_imported`. Recover by reverting both batches and importing again, by `pf
+  import-extraction --add-missing` for an extraction batch (it re-adds the rows the batch
+  lacks), or by `pf restore`.
+
+Not built yet: other formats (XLSX, QIF), and PDFs, which are stored in FilingCabinet with the
+batch pointing at them through `external_ref` (by sha256) rather than copying bytes.
 
 ## Integrations
 
