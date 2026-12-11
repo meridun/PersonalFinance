@@ -669,19 +669,23 @@ def _add_txn_filter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--until", help="ISO date, inclusive")
     which = p.add_mutually_exclusive_group()
     which.add_argument("--uncategorized", action="store_true",
-                       help="only transactions without a category")
-    which.add_argument("--category", help="only transactions in this category (path)")
+                       help="only transactions without a category (one with parts is "
+                       "categorized)")
+    which.add_argument("--category", help="only transactions in this category (path), on "
+                       "the transaction or any of its parts")
     p.add_argument("--include-children", action="store_true",
                    help="with --category, also its subcategories")
-    p.add_argument("--tag", help="only transactions with this tag (name, any case)")
+    p.add_argument("--tag", help="only transactions with this tag (name, any case), on the "
+                   "transaction or any of its parts")
     p.add_argument("--has-note", action="store_true", help="only transactions with a note")
+    p.add_argument("--has-parts", action="store_true", help="only transactions with parts")
 
 
 def _txn_filters(args: argparse.Namespace) -> dict:
     return {"account": args.account, "owner": args.owner, "since": args.since,
             "until": args.until, "uncategorized": args.uncategorized,
             "category": args.category, "include_children": args.include_children,
-            "tag": args.tag, "has_note": args.has_note}
+            "tag": args.tag, "has_note": args.has_note, "has_parts": args.has_parts}
 
 
 def _cmd_txn_count(args: argparse.Namespace) -> int:
@@ -704,7 +708,12 @@ def _note_text(t: dict) -> str:
 
 
 def _parts_text(t: dict) -> str:
-    return f"  ({len(t['parts'])} parts)" if t.get("parts") else ""
+    if not t.get("parts"):
+        return ""
+    if "matched_parts" not in t:
+        return f"  ({len(t['parts'])} parts)"
+    matched = ", ".join(str(n) for n in t["matched_parts"]) or "none"
+    return f"  ({len(t['parts'])} parts; matched {matched})"
 
 
 def _txn_line(t: dict) -> str:
