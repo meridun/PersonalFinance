@@ -401,6 +401,16 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   sum to more than the total. The total (`total_minor`, `totals`) is always the de-duplicated
   total of the ungrouped report with the same filters, and a note says so. Without `--by tag`
   category totals are unchanged and still sum to 100%.
+- **Itemized transactions** (see "Transaction parts") are read by their parts in spending and
+  cash flow; one without parts is read as before. Each part is a line with its own amount and
+  category, and its tags are its own plus the transaction's. Spending applies the category-kind
+  rules above to each part (a refund part reduces its category; income-kind and transfer-kind
+  parts are excluded), cash flow classifies each part by its sign, `--tag` keeps the parts
+  carrying the tag, and `--by tag` counts a part's amount, never the whole transaction's,
+  under each of its tags (where the bullets above say transaction, read part). A row's `txn_count`
+  counts each transaction once. Period, owner and the linked-transfer and internal-movement
+  exclusions apply to the transaction, so its parts go with it. The notes mention parts only
+  when a part was read into the result.
 - **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
   dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
   owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
@@ -601,8 +611,14 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   `BEGIN IMMEDIATE`; no snapshot is taken, as for a note. Rules, imports and `pf categorize`
   never write parts, so they survive a re-import and every categorize run. A `txn list` row
   (CLI `--json`, MCP `txn_list`) carries `parts` only when the transaction has some, and the
-  text line ends `(k parts)`; `pf txn show --txn ID` lists them. Reports do not read parts yet
-  (#104), so a ledger without parts gives byte-identical list and report output.
+  text line ends `(k parts)`; `pf txn show --txn ID` lists them. Reports read parts as
+  "Reports" (**Itemized transactions**) states. `pf txn list|count` `--category` (with
+  `--include-children`) and `--tag` also match a part's category or tags, `--uncategorized`
+  treats an itemized transaction as categorized, and `--has-parts` (MCP `has_parts`) keeps only
+  itemized ones. Under a category or tag filter an itemized row also carries `matched_parts`
+  (the matching part positions, `[]` when only the transaction itself matched), and its text
+  line ends `(k parts; matched 1, 2)` or `(k parts; matched none)`. A ledger without parts gives
+  byte-identical list and report output.
 
 ## Conventions (enforced in the schema where SQLite can)
 
