@@ -369,10 +369,10 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "limit", "offset", "uncategorized", "category",
-        "include_children", "tag", "has_note"}
+        "include_children", "tag", "has_note", "has_parts"}
     assert set(tools["txn_count"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "uncategorized", "category", "include_children",
-        "tag", "has_note"}
+        "tag", "has_note", "has_parts"}
     assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
     assert not any("owner" in name and name not in (
         "owner_list", "account_owner_history", "report_owner_ledger") for name in tools)
