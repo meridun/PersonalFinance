@@ -7753,6 +7753,19 @@ describe('post-pass checks and held findings (#89)', () => {
         throwsSdlc(() => runSdlc(emitArgs(['--audited-sha', SHA2]), { gh, log: () => {} }),
           /remote head aaaaaaa differs from audited bbbbbbb/);
         assert.deepEqual(writes(gh), []);
+        // The next: hint carries lanes/audit.md's rule, not an unconditional re-review (#134).
+        let err = null;
+        try {
+          runSdlc(emitArgs(['--audited-sha', SHA2]), { gh: auditGh(), log: () => {} });
+        } catch (e) {
+          err = e;
+        }
+        assert.ok(err instanceof SdlcError, String(err));
+        assert.match(err.next, /doc-only/);
+        assert.match(err.next, /BOUNCE to build/);
+        assert.match(err.next, /unreviewed-commits/);
+        assert.match(err.next, /second mismatch is a PARK/);
+        assert.ok(!err.next.includes('\n'), 'next: stays one line');
       });
       it('refuses with nothing written when the remote head is unreadable', () => {
         for (const gh of [

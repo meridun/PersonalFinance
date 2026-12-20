@@ -160,15 +160,15 @@ been renamed from the template default to `pf-`.
 ## Shared config
 
 Adoption record for [meridun/model-repo](https://github.com/meridun/model-repo) components (see
-`.github/skills/pf-upstream-sync/SKILL.md`). Last pull: model-repo **67c49c6** (2026-12-08;
+`.github/skills/pf-upstream-sync/SKILL.md`). Last pull: model-repo **a91c811** (2026-12-10;
 unreleased `dev`, no release tag yet). Declined rows are deliberate and revisitable.
 
 | Component | Status | Pin | Notes |
 |---|---|---|---|
-| Doc-tier system (L1/L2/L3) | adopted | 67c49c6 | prefix `pf-`; doc-issue-refs guard in CI (active: the `superseded` label exists) |
-| Config sync + meta-drift guard | adopted | 67c49c6 | `pf-*` reference regex in `check-meta-drift.mjs`; CI runs the Node checks on ubuntu and windows behind one aggregate `checks` job |
-| Caveman mode hook | adopted | 67c49c6 | L1 canonical; hook drift-checked |
-| graphify nudge hook + vtk notes | adopted | 67c49c6 (vtk fc4b1a5) | vtk in transparent-wrapper mode |
-| Role-based model routing | adopted | pilotfish v1.7.1 via 67c49c6 | pin in `docs/Development_ModelRouting.md` |
-| Agentic SDLC pipeline | partial | 67c49c6 | core + `gh-issue` binding + CLI adopted (`sdlc.mjs` upstream-verbatim), including spaced retry for transient stalls; gardening generator **on** (`GARDEN_FINDINGS` = `.sdlc/garden-findings.json`, `sdlc:garden` label created) but no detector yet, so it files nothing; `sdlc/tools/` lint ratchet **declined** (ESLint-only; `LINT_CMD` is `ruff check .` instead); ADO bindings + ADO profile examples **declined** (no Azure DevOps); instance profile at `.sdlc/PROFILE.md` (deviations listed there) |
-| Upstream sync procedure | adopted | 67c49c6 | `pf-upstream-sync` |
+| Doc-tier system (L1/L2/L3) | adopted | a91c811 | prefix `pf-`; doc-issue-refs guard in CI (active: the `superseded` label exists) |
+| Config sync + meta-drift guard | adopted | a91c811 | `pf-*` reference regex in `check-meta-drift.mjs`; CI runs the Node checks on ubuntu and windows behind one aggregate `checks` job |
+| Caveman mode hook | adopted | a91c811 | L1 canonical; hook drift-checked |
+| graphify nudge hook + vtk notes | adopted | a91c811 (vtk fc4b1a5) | vtk in transparent-wrapper mode |
+| Role-based model routing | adopted | pilotfish v1.7.1 via a91c811 | pin in `docs/Development_ModelRouting.md` |
+| Agentic SDLC pipeline | partial | a91c811 | core + `gh-issue` binding + CLI adopted (`sdlc.mjs` upstream-verbatim), including spaced retry for transient stalls; gardening generator **on** (`GARDEN_FINDINGS` = `.sdlc/garden-findings.json`, `sdlc:garden` label created) but no detector yet, so it files nothing; `sdlc/tools/` lint ratchet **declined** (ESLint-only; `LINT_CMD` is `ruff check .` instead); ADO bindings + ADO profile examples **declined** (no Azure DevOps); work loop draft **adopted** (`docs/Development_WorkLoop.md`, `workloop/`; nothing in `sdlc/` reads it); instance profile at `.sdlc/PROFILE.md` (deviations listed there) |
+| Upstream sync procedure | adopted | a91c811 | `pf-upstream-sync` |

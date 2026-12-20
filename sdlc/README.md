@@ -438,7 +438,7 @@ literal prefix `[NEEDS CLARIFICATION:` **in plain prose**, not a judgment each l
 | File | Stage | Notes |
 |---|---|---|
 | [`PROFILE.md`](PROFILE.md) | — | the profile template — **the one file adoption fills**, in place or as `.sdlc/PROFILE.md` at the repository root (which then takes precedence): binding choice, every `<KEY>`, variation points, deviations |
-| [`bindings/`](bindings/README.md) | — | the operation contract + one directory per substrate (`gh-issue`, `ado-feature`, `ado-pbi`) |
+| [`bindings/`](bindings/README.md) | — | the operation contract + one directory per substrate (`gh-issue`, `ado-feature`, `ado-pbi`); each directory is optional, and a fork carries the one it binds |
 | [`dispatch.md`](dispatch.md) | *(dispatcher — runs every lane)* | scheduled task; git/worktree maintenance + per-lane fan-out |
 | [`focus.md`](focus.md) | *(dispatcher — one cycle filtered to one issue)* | manual, on request; a thin delta over `dispatch.md` |
 | [`attended.md`](attended.md) | *(dispatcher — human-present session, one request at a time)* | manual; runbook on top of `dispatch.md` and `focus.md`; pasteable prompt |
@@ -448,7 +448,13 @@ literal prefix `[NEEDS CLARIFICATION:` **in plain prose**, not a judgment each l
 | [`lanes/verify.md`](lanes/verify.md) | `stage:verify` → `stage:audit` | full suite + real-run smoke + red-green ledger check |
 | [`lanes/audit.md`](lanes/audit.md) | `stage:audit` → `stage:ship` | read-only security/invariant review of the diff |
 | [`lanes/ship.md`](lanes/ship.md) | `stage:ship` → `sdlc:shipped` *(closed on merge)* | evidence-at-HEAD gate + docs fan-out + open PR with proof of work |
-| [`tools/check-lint-baseline.mjs`](tools/check-lint-baseline.mjs) | — | tracker-neutral lint ratchet (optional `<LINT_CMD>` binding) |
+| [`tools/check-lint-baseline.mjs`](tools/check-lint-baseline.mjs) | — | tracker-neutral lint ratchet (optional `<LINT_CMD>` binding); optional: present only when the fork carries it |
+
+**Optional parts.** A binding directory the profile does not bind (but keep `ado-feature` for an
+`ado-pbi` fork), and `tools/` where the lint ratchet is not bound, are optional: a fork may omit them and still call its tree
+verbatim.
+A link in this tree to a part the fork omitted is expected to be dead; it needs no edit and is
+not drift. The full list is in `<SDLC_DOCS>/Development_SdlcAdoption.md` § 10.
 
 `intake` additionally runs a **close sweep** every pass (its step 0): post-close bookkeeping for
 the open issues a just-closed issue was blocking, since ship ends at "PR open" and the merge

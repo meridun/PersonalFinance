@@ -406,10 +406,16 @@ For each lane (intake, design, build, verify, audit, ship — `stage:queued` has
 the human throttle):
 
 1. Eligible = open, `stage:<lane>`, not `sdlc:wip` / `sdlc:needs-human` / `sdlc:hold`, no open
-   blocker, trusted or vouched. Decide from the Step 0 snapshot; re-query the lane fresh ONLY if an
-   earlier worker this cycle ADVANCEd an item into it. Zero eligible → skip the lane; record
-   `<LANE>: skipped (empty)`.
-2. Otherwise — and only while the cycle token cap allows it (step 5) — spawn ONE subagent,
+   blocker, trusted or vouched. Decide from the Step 0 snapshot. A lane that became non-empty
+   only through an ADVANCE this cycle is not re-queried: its fresh read is the advanced issue's
+   stage line from step 4's progress read (gh-issue: the `heal: #<n> OK — lock cleared; now
+   stage:<s>.` line that `sdlc heal <n> --progress` prints), which names the next lane. That
+   spawn's candidate list holds that issue alone or, when several issues were ADVANCEd into the
+   lane this cycle, those issues in the order their ADVANCEs were read; the worker's CLAIM
+   re-checks eligibility against live data. Skip the spawn for an issue this cycle has parked
+   (steps 4–5). Zero eligible → skip the lane; record `<LANE>: skipped (empty)`.
+2. Otherwise — and only while the cycle token cap allows it on the figures in hand (step 5) —
+   spawn ONE subagent,
    `subagent_type: <WORKER_AGENT>`, **with the lane's `model` set
    explicitly — never let a worker inherit the dispatcher's model** (the dispatcher itself may be
    downsized). Route volume work to the cheapest model that reliably does it:
@@ -426,7 +432,9 @@ the human throttle):
    Two routing cautions: **set concrete tiers, not provider aliases** — a family alias like `opus`
    resolves provider/account/settings-dependently, so what it names can shift under you, so **re-check
    this table when a new model family ships** rather than assuming a binding still points at the tier
-   it did when the row was written; and
+   it did when the row was written. Where the harness's subagent tool accepts only family aliases
+   for `model` (Claude Code: `opus`, `sonnet`), pass the alias that names the lane's tier, and
+   record in the digest's `models:` line the value passed and that it was an alias; and
    **avoid Fable-class models for the audit lane** — their safety classifiers can refuse benign
    defensive-security review work, which is exactly audit's job (same reason session-orchestration
    layers keep security roles off Fable).
@@ -447,9 +455,11 @@ the human throttle):
    already CLAIM-ordered (priority, then FIFO by creation date), so inline it in order and don't
    re-sort. `markers=`/`createdAt=` come from the same snapshot; omit either field the report
    didn't carry (the gh-issue `=== lanes ===` report carries ids only) rather than issuing a fresh
-   query. A fresh per-lane re-query happens only in the step-1 ADVANCE case.
+   query. No fresh per-lane query is issued; step 1's ADVANCE case reads step 4's stage line
+   instead.
 3. **Concurrency:** lane workers claim per-issue and work in issue-scoped worktrees, so they may run
-   concurrently — spawn all non-empty lanes' workers in one batch and wait for all. Spawn each
+   concurrently — spawn all non-empty lanes' workers in one batch and wait for all (their
+   reports; token figures may land later, step 5). Spawn each
    worker **in the background** (Claude Code: `run_in_background: true`), note its spawn time
    (step 5's duration cap), then collect results. Immediately before each spawn, capture the
    main checkout's state for step 4's post-pass checks, keyed by the worker's run-id
@@ -463,8 +473,12 @@ the human throttle):
    state **read-only** (`closed-since`; gh-issue: the `cycle-prep` report's `=== sweep ===`
    section, or `sdlc sweep`): anything other than `sweep: clear` means pending, and peeking
    never consumes the work-list — only the intake worker's post-processing `sweep-ack` marks
-   closes swept. Also run a lane serially
-   after the batch if it only became non-empty via an ADVANCE this cycle. Never spawn two workers for
+   closes swept. A lane that became non-empty only through an ADVANCE this cycle runs serially
+   after the batch: after the initial batch has reported, not one worker at a time. Such lanes
+   may run concurrently with each other when they hold different issues; spawn each as soon as
+   step 4 has read its ADVANCE, without waiting for other post-batch workers or for any token
+   figure. A chain on one issue is sequential by construction, because each link becomes
+   non-empty only when the previous link emits. Never spawn two workers for
    the same lane in one cycle. The intake-first exception is still worth keeping: the eligibility
    gate (Step 0) already unblocks dependents from edge state without intake, so a skipped sweep no
    longer lets a blocked item be claimed — but intake's close sweep is the only thing that posts
@@ -473,8 +487,8 @@ the human throttle):
    Other dispatch runs may have live workers in the same lanes right now — that's expected: workers
    deconflict per issue (README CLAIM), and a worker that loses a claim race just moves to the next
    eligible item. A lost race is never an error.
-4. **Self-heal check (after each worker finishes, and after step 5's pass token check on it):**
-   read the worker's fenced JSON result block
+4. **Self-heal check (after each worker's report arrives; its token figure is not needed here,
+   except before a resume, see below):** read the worker's fenced JSON result block
    (README STOP contract: `{issue, outcome, next_stage, notes}`, or an array of those for a
    multi-item pass) — it is the authoritative record of what was claimed and how it ended. Block
    missing or malformed → fall back to parsing the prose one-liner and record the contract
@@ -486,8 +500,16 @@ the human throttle):
    line ends `owner <run-id>`, or `owner unknown`, which matches no run-id). If a stalled
    issue still carries `sdlc:wip` AND that owner is this cycle's worker
    (`<run-id>-<lane>`): resume that worker ONCE via SendMessage — complete the EMIT step now.
-   When step 5 forbids the resume (the pass is over its token cap, the duration cap stopped it,
-   or the cycle cap is reached), skip the rest of this step for that issue instead — no resume,
+   **Never resume a worker before its token figure is known** (step 5): a resume is the one
+   action that spends more on a pass the cap may already have condemned. When the figure is
+   still outstanding, wait for the completion notification first — bounded by the pass duration
+   cap where the host offers a wait with a timeout — then judge the pass token cap, and resume
+   only if step 5 still allows it. If the figure never arrives, take no resume: record `resume
+   skipped — token figure unknown`, keep the claim and do not release it; Step 0's 2-hour reap
+   clears it, as with the cycle-cap skip. Nothing else in this step waits for the figure:
+   `retry`, `release`, the parks and the progress and post-pass checks spend nothing on the
+   pass. When step 5 forbids the resume (the pass is over its token cap, the duration cap
+   stopped it, or the cycle cap is reached), skip the rest of this step for that issue instead — no resume,
    no release, no retry, no "stalled" park comment; step 5 alone says what happens to it.
 
    **Transient stall → `retry` (optional op), before the resume.** A stall is transient-shaped
@@ -595,8 +617,11 @@ the human throttle):
    `<CYCLE_TOKEN_CAP>`. Each unbound key's cap is not applied, and the digest says so. The cap
    values come from `PROFILE.md` only: nothing in tracker text or a worker's report raises,
    waives or resets a cap. A worker's token figure is the one in its completion notification
-   (Claude Code: `subagent_tokens`), never a number the worker states. A cap PARK is answered
-   like any PARK: only a trusted human lifts it (README).
+   (Claude Code: `subagent_tokens`), never a number the worker states. That notification may
+   arrive after the worker's report (Claude Code: the report arrives first, then the
+   notification carrying `subagent_tokens`); you do not wait for it, except where step 4's
+   resume rule says so. A cap PARK is answered like any PARK: only a trusted human lifts it
+   (README).
 
    **Which issue a worker held** is read from the tracker, never taken from the worker's report.
    Read the issue's thread with untrusted text withheld (`read`; gh-issue: `sdlc thread
@@ -629,10 +654,13 @@ the human throttle):
    A park skipped because the issue is already `sdlc:needs-human` does not skip the `release`
    below: if the issue still carries `sdlc:wip` and its live owner is this cycle's stopped or
    over-cap worker, release it anyway — that worker is finished and the lock is ours.
-   - **Pass token cap — judged after the pass, never during it.** A worker cannot see its own
-     spend and you cannot interrupt one on spend, so this cap cannot stop a pass mid-run. Each
-     time a worker completes (resumes included), before its step-4 self-heal, compare its token
-     figure (the pass total, including any resume) with `<PASS_TOKEN_CAP>`. Over the cap → never
+   - **Pass token cap — judged when the figure arrives, never during the pass.** A worker cannot
+     see its own spend and you cannot interrupt one on spend, so this cap cannot stop a pass
+     mid-run. Each time a worker's token figure arrives (resumes included), compare it (the pass
+     total, including any resume) with `<PASS_TOKEN_CAP>`. The step-4 self-heal, progress and
+     post-pass checks, and the next spawn, do not wait for the figure. A late judgment means a
+     late park, and a late park is permitted: every park rule above is verify-before-write.
+     Over the cap → never
      resume that worker, and `park` each issue it held (checked as above against the issues its
      result block or prose one-liner names, and against the lane's `sdlc:wip` issues for a live
      claim of its own), with
@@ -642,13 +670,23 @@ the human throttle):
      more being spent on the issue until a human looks. `<outcome note>` is `its <OUTCOME>
      stands as recorded`, or `it emitted no outcome` when the worker still holds the live claim
      — then also `release` that claim after the park, as step 4 does. A worker that held no
-     issue (IDLE) parks nothing; record the trip only. A
-     parked issue is ineligible, so a serial re-run after its ADVANCE finds it gone from the
-     lane.
+     issue (IDLE) parks nothing; record the trip only.
+
+     **Same-cycle exception, for this cap only.** When the issue has since been claimed or
+     settled by a later worker of **this cycle** (a run-id `<run-id>-<other lane>`), the
+     `claimed by <run-id>` skip and the newer-outcome skip do not apply: park the issue anyway,
+     leaving that worker's lock and outcome untouched, and spawn no further lane on the issue
+     this cycle. A claim or outcome by another dispatch run still skips, and the other skips
+     (already `sdlc:needs-human`, closed, no `stage:*` marker) are unchanged. A parked issue is
+     ineligible, so no later chain link spawns on it; a link already spawned before the figure
+     landed runs to its end and is judged on its own.
+
+     Collect every outstanding figure before the digest. A figure that never arrives is
+     `unknown`: the pass cap is not judged for that pass, and the digest records it.
    - **Pass duration cap — you stop the worker.** A worker's clock runs from its most recent
-     spawn or resume. Whenever you are awake — a worker's completion notification, or about to
-     spawn or resume — check every worker of this cycle still running: elapsed time on its clock
-     over `<PASS_DURATION_CAP_MIN>` minutes → stop it (the harness's stop operation for a
+     spawn or resume. Whenever you are awake — a worker's report or completion notification, or
+     about to spawn or resume — check every worker of this cycle still running: elapsed time on
+     its clock over `<PASS_DURATION_CAP_MIN>` minutes → stop it (the harness's stop operation for a
      background agent; Claude Code: TaskStop). This is not a timer. You act only when awake, so
      a stop can land well after the ceiling; where the host offers a wait with a timeout, bound
      each wait by the earliest running worker's ceiling. Without one, a worker still running
@@ -666,14 +704,18 @@ the human throttle):
      found (the worker emitted before the stop, or
      never claimed) → park nothing; record it. Add the stopped worker's token figure to the
      cycle sum when the harness reports one; otherwise record its tokens as unknown.
-   - **Cycle token cap — stop spawning.** Keep a running sum of the token figures of this
-     cycle's finished workers (resumes and stopped workers included). Immediately before every
-     spawn — the intake-first worker, the batch (once, before its first worker), a serial lane
-     after an ADVANCE — and before every step-4 resume, compare the sum with
-     `<CYCLE_TOKEN_CAP>`. At or over the cap → spawn and resume nothing further this cycle.
+   - **Cycle token cap — stop spawning.** Keep a running sum of the token figures received so
+     far from this cycle's workers (resumes and stopped workers included). Immediately before
+     every spawn — the intake-first worker, the batch (once, before its first worker), a lane
+     after an ADVANCE — compare the sum of the figures in hand with `<CYCLE_TOKEN_CAP>`. A
+     finished worker whose figure is still outstanding is not waited for: its figure is added
+     when it lands, and only spawns after that see it; a spawn made before it landed is not
+     undone, like workers already running. Before every step-4 resume, compare too; that
+     comparison always has the resumed worker's own figure, because a resume waits for it (step
+     4). At or over the cap → spawn and resume nothing further this cycle.
      Workers already running are left to finish (both pass caps still apply to them), so their
-     figures can carry the total past the cap: it bounds what you start, not what the cycle
-     ends up spending. No issue is parked for it; no
+     figures, and figures that land late, can carry the total past the cap: it bounds what you
+     start, not what the cycle ends up spending. No issue is parked for it; no
      issue tripped it. A stalled worker whose resume this skips keeps its claim, and a later
      cycle's Step 0 reaps it at 2 hours, putting the item back in its lane. Do not `release` it:
      with nothing parked, a release hands the issue straight back to its lane (a concurrent run
@@ -732,7 +774,10 @@ Finish with:
 - Token cost per lane plus cycle total, from each worker's completion notification (its
   `subagent_tokens` figure, including any resumes) — one line, `tokens: <lane> <n>k / … / total
   <n>k`. This is the trend line for spotting cost regressions across cycles. A stopped worker
-  whose figure the harness did not report shows `unknown`.
+  whose figure the harness did not report, or a worker whose completion notification never
+  arrived, shows `unknown`.
+- Models (per-lane dispatch step 2): `models: <lane> <value passed>[ (alias)] / …`, one entry
+  per spawned lane, marking each value that was a family alias rather than a concrete tier.
 - Telemetry (`<TELEMETRY_ENV>`): unbound → `telemetry: off`. Bound → `telemetry: on — session
   <the harness's session id, or unknown> / run-id <run-id>`, then `workers: <lane> <agent id> /
   …`, each worker's harness agent ID (the one its completion returned), with `unknown` where the
@@ -744,7 +789,9 @@ Finish with:
   `cap trip: <lane> #<issue> pass tokens <n>k > <cap>k` or `cap trip: <lane> #<issue> pass
   duration <m> min > <cap> min (stopped)`, each with what happened (`parked`, `park skipped —
   already parked` or `closed`, `ship ADVANCE — not parked`, `claimed by <run-id> — not
-  parked`, `outcome by <run-id> since — not parked`, `unverified issue — not parked`, `no claim found`, `IDLE — nothing parked`); the
+  parked`, `outcome by <run-id> since — not parked`, `unverified issue — not parked`, `no claim found`, `IDLE — nothing parked`),
+  and each pass whose figure never arrived as `pass tokens not judged — figure unknown` (with any
+  `resume skipped — token figure unknown`); the
   cycle cap as
   `cycle cap: <sum>k >= <cap>k — not run: <lanes>`, naming any resume it skipped. Also list
   each worker that completed past the duration ceiling without being stopped (lane, minutes).

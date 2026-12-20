@@ -5,11 +5,15 @@ substrate. The core (`../README.md`, `../lanes/*.md`, `../dispatch.md`) names op
 backticks; the bound binding's `BINDING.md` says what each one is *here*. A project binds exactly
 one (`<BINDING>` in `PROFILE.md`) and declares any deviation from it in the profile.
 
+Each binding directory is optional: a fork carries the one its profile binds (a fork that binds
+`ado-pbi` also carries `ado-feature`, which it inherits from), so a link below to a binding the
+fork omitted is expected to be dead and needs no edit.
+
 | Binding | Tracker | Unit of work ("issue") | Topology | Lineage |
 |---|---|---|---|---|
 | [`gh-issue`](gh-issue/BINDING.md) | GitHub issues + PRs | the issue | single repo, flat | the template default; three production adoptions; ships the reference CLI |
-| [`ado-feature`](https://github.com/meridun/model-repo/blob/67c49c6/sdlc/bindings/ado-feature/BINDING.md) *(model-repo only — not carried here)* | Azure DevOps work items + ADO PRs | the **Feature** (child PBIs per repo, stage Tasks per stage) | multi-repo | one production adoption (read-only consumer) |
-| [`ado-pbi`](https://github.com/meridun/model-repo/blob/67c49c6/sdlc/bindings/ado-pbi/BINDING.md) *(model-repo only — not carried here)* | Azure DevOps work items + ADO PRs | the **PBI** (stage Tasks per stage) | single repo / mono-repo | **proposed** — the single-repo degenerate form of `ado-feature`; no production lineage yet |
+| [`ado-feature`](https://github.com/meridun/model-repo/blob/a91c811/sdlc/bindings/ado-feature/BINDING.md) *(model-repo only — not carried here)* | Azure DevOps work items + ADO PRs | the **Feature** (child PBIs per repo, stage Tasks per stage) | multi-repo | one production adoption (read-only consumer) |
+| [`ado-pbi`](https://github.com/meridun/model-repo/blob/a91c811/sdlc/bindings/ado-pbi/BINDING.md) *(model-repo only — not carried here)* | Azure DevOps work items + ADO PRs | the **PBI** (stage Tasks per stage) | single repo / mono-repo | **proposed** — the single-repo degenerate form of `ado-feature`; no production lineage yet |
 
 A new binding is a new directory with a `BINDING.md` that fills every row below. Nothing in the
 core changes.

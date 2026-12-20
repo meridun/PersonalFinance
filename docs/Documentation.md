@@ -46,4 +46,6 @@ process.
   `Development_SdlcAdoption.md` (copy the tree, pick the binding, fill the profile),
   `Development_SdlcComposability.md` (9-stage canonical spine), `Development_SdlcProfileExample.md`
   (worked `gh-issue` profile); the label taxonomy lives in `sdlc/bindings/gh-issue/labels.md`
+- `Development_WorkLoop.md` — draft: the minimal seven-step loop for agent-driven work that is
+  not software development; the rules and blank profile it explains are in `workloop/`
 - `Development_TokenTools.md` — vtk/graphify setup notes, if adopted

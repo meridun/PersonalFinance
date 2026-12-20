@@ -72,18 +72,28 @@ the default-branch update; commands run after it use the new code. Re-run `snaps
    lists it.
 3. **Lanes, strictly serial**, per `focus.md`: one `<WORKER_AGENT>` per lane, spawned in the
    background, with the lane's model tier from the `dispatch.md` table set explicitly and the
-   worker prompt from `dispatch.md` per-lane step 2. Note the spawn time.
-4. **After each worker, in this order:**
-   1. Wait for the completion notification and take the token figure from it, never from the
-      worker's report. Do not spawn the next lane before you have it. While waiting, apply the
-      pass duration cap (`dispatch.md` per-lane step 5): where the host offers a wait with a
-      timeout, bound the wait by the worker's ceiling, and stop the worker past it.
-   2. Apply the budget caps (`dispatch.md` per-lane step 5).
-   3. Self-heal, progress and post-pass checks, and any held finding, per `dispatch.md` per-lane
-      step 4 (gh-issue: `sdlc heal <lane>`, `sdlc heal <N> --progress`, `sdlc post-check …
-      --apply`; the capture before the spawn is per-lane step 3).
-   4. Re-query per `focus.md` delta 2 (gh-issue: `sdlc lanes --issue <N>`) and read the `focus`
-      line to decide the next lane.
+   worker prompt from `dispatch.md` per-lane step 2. Note the spawn time. This rule is
+   unchanged: still one worker at a time. The next lane spawns after the previous worker's
+   **report**, not after its token figure.
+4. **After each worker's report, in this order:**
+   1. Self-heal, progress and post-pass checks, and any held finding, per `dispatch.md` per-lane
+      step 4, without the token figure (gh-issue: `sdlc heal <lane>`, `sdlc heal <N> --progress`,
+      `sdlc post-check … --apply`; the capture before the spawn is per-lane step 3). Never
+      resume a worker before its token figure is known: if a resume is due, wait for the
+      completion notification first, then apply the budget caps; if the figure never arrives,
+      take no resume.
+   2. Re-query per `focus.md` delta 2 (gh-issue: `sdlc lanes --issue <N>`), read the `focus`
+      line to decide the next lane, and spawn it without waiting for the figure, under the
+      cycle token cap on the figures in hand (`dispatch.md` per-lane step 5).
+   3. When the completion notification arrives, take the token figure from it, never from the
+      worker's report, and apply the budget caps (`dispatch.md` per-lane step 5). An over-cap
+      park lands late: the running next lane finishes and is judged on its own, and the
+      following `focus` line then shows the issue ineligible, which stops the run.
+   4. Apply the pass duration cap (`dispatch.md` per-lane step 5) to whichever worker is
+      running: where the host offers a wait with a timeout, bound the wait by the worker's
+      ceiling, and stop the worker past it.
+
+   Before the step 5 report, collect every outstanding token figure.
 5. **Stop** at `stage:queued`, PR open, PARK, BOUNCE, CONTINUE, CLOSE, IDLE (a lost claim race), or
    a cap trip — the rows of the `focus.md` table — and report.
 
