@@ -21,7 +21,7 @@ Required:
 
 | Key | Value | Meaning |
 |---|---|---|
-| `BINDING` | | which `bindings/<name>/BINDING.md` is bound (`gh-issue`, `ado-feature` and `ado-pbi` ship with the tree) |
+| `BINDING` | | which `bindings/<name>/BINDING.md` is bound (upstream ships `gh-issue`, `ado-feature` and `ado-pbi`; a fork carries the one it binds, plus `ado-feature` when it binds `ado-pbi`, and may omit the others) |
 | `SDLC_CLI` | | the binding's deterministic core invocation, or `none` (`sdlc …` in any prompt means this). Pin it to the main checkout so a worker inside an issue worktree never runs its branch's unmerged copy of the CLI. Bind a literal path or a derivation rule (e.g. `node <REPO_PATH>/sdlc/bindings/gh-issue/sdlc.mjs` with `REPO_PATH` derived); the derivation is recommended, so no tracked file holds a machine-specific path |
 | `SPEC_VERSION` | | the upstream framework pin this profile tracks: `model-repo vX.Y.Z` for a tagged release, or `model-repo <sha7> (unreleased, <YYYY-MM-DD>)` for unreleased `dev` (see `<SDLC_DOCS>/Development_SdlcAdoption.md` §10) |
 | `PROJECT` | | project name (every worker's opening line) |

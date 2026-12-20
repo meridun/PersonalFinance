@@ -33,7 +33,9 @@ The framework is delivered in three layers of decreasing normativity. Every proj
      as a `<KEY>`; copied unedited;
    - **bindings** (`sdlc/bindings/<name>/BINDING.md`) — one per substrate, each filling the
      operation contract in [`sdlc/bindings/README.md`](../sdlc/bindings/README.md): `gh-issue`,
-     `ado-feature`, `ado-pbi`; picked, not edited;
+     `ado-feature`, `ado-pbi`; picked, not edited; a fork carries only the one it binds (plus
+     `ado-feature` for `ado-pbi`), and this doc and the other reference docs sit outside the
+     verbatim tree (Adoption guide § 10, *Partial adoption*);
    - **profile** (`.sdlc/PROFILE.md` when it exists, otherwise `sdlc/PROFILE.md`) — the fork's
      bindings and keys; the only file a fork writes.
    A fork with write access copies the tree (per [Development_SdlcAdoption.md](Development_SdlcAdoption.md)); a **read-only
@@ -254,8 +256,8 @@ Spec version: <framework tag>
 
 Worked examples: [Development_SdlcProfileExample.md](Development_SdlcProfileExample.md) (the minimal
 single-repo GitHub case with the reference CLI);
-[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/67c49c6/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
-Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/67c49c6/docs/Development_SdlcProfileExample_AdoPbi.md)
+[Development_SdlcProfileExample_AdoFeature.md](https://github.com/meridun/model-repo/blob/a91c811/docs/Development_SdlcProfileExample_AdoFeature.md) (multi-repo
+Azure DevOps Features, model-repo only); [Development_SdlcProfileExample_AdoPbi.md](https://github.com/meridun/model-repo/blob/a91c811/docs/Development_SdlcProfileExample_AdoPbi.md)
 (single-repo Azure DevOps PBIs).
 
 The "known deviations" line is load-bearing: fork-per-project means divergence is legitimate, but

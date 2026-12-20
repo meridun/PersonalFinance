@@ -3955,7 +3955,8 @@ function cmdEmit(args, { gh, log }) {
 
   // Audited head (#91): audit's ADVANCE records the SHA audit reviewed, and
   // only when the remote head still is that SHA; a push since, or an
-  // unreadable head, refuses before any write so audit re-reviews.
+  // unreadable head, refuses before any write so audit classifies the late
+  // commits (lanes/audit.md).
   let auditedHead = null;
   if (fromStage === 'audit') {
     if (auditedSha === null) {
@@ -3973,7 +3974,7 @@ function cmdEmit(args, { gh, log }) {
         {
           next: verdict.reason === 'unreadable'
             ? 'retry once; if the branch is missing or several issue branches exist, PARK for a human.'
-            : 'a push landed after the review: re-review at the new head once and emit with its SHA; a second mismatch is a PARK.',
+            : 'a push landed after the review: classify the commits after the audited head as in lanes/audit.md; doc-only, re-review at the new head once and emit with its SHA; any non-doc commit, BOUNCE to build naming them (class unreviewed-commits); a second mismatch is a PARK.',
         },
       );
     }
