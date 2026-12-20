@@ -28,10 +28,20 @@ and uncategorized inflows (they count as cash-flow income). Each row is its exac
 path, with no roll-up to parents; ``spend_minor`` is the negated sum, so it may be zero or
 negative when refunds exceed outflows.
 
+**Itemized transactions** (``txn_part``) are read by their parts. Spending and cash flow work
+on lines: a transaction without parts is one line (its own category, amount and tags); a
+transaction with parts is one line per part (the part's category and amount, and the part's
+tags plus the transaction's). Spending applies its category-kind rules to each line, cash flow
+classifies each line by sign, and the ``tag`` filter keeps the lines carrying the tag. Period,
+owner and the linked-transfer and internal-movement exclusions still apply to the transaction,
+so every part goes with it. A row's ``txn_count`` counts transactions, each once. The notes say
+so only when a part was read.
+
 **Grouping by tag** (spending and cash flow, ``by="tag"``) applies the same inclusion rules and
-gives one row per tag, plus ``(untagged)`` last. It is non-additive: a transaction with several
-tags is in each of their rows, so the rows may sum to more than the total, which is always the
-de-duplicated total of the ungrouped report with the same filters.
+gives one row per tag, plus ``(untagged)`` last. It is non-additive: a line (a part, or an
+unitemized transaction) with several tags is in each of their rows, so the rows may sum to more
+than the total, which is always the de-duplicated total of the ungrouped report with the same
+filters.
 
 **Cash flow** covers every unlinked transaction in the period, of every category kind: per
 currency and month, income (the positive amounts), expenses (the negative amounts, kept signed)
@@ -93,6 +103,8 @@ _NOTE_TAG_GROUPING = ("grouping by tag is non-additive: a transaction with sever
                       "counts every transaction once; (untagged) holds the rest")
 _NOTE_CARRIED_FLOWS = ("the carried balance at an owner change is a balance, not a flow, so it "
                        "is not a row here; the owner ledger reports it")
+_NOTE_PARTS = ("an itemized transaction is read by its parts: each part counts with its own "
+               "amount under its own category and its own tags plus the transaction's tags")
 
 
 def _filters(conn: sqlite3.Connection, *, month: str | None, from_date: str | None,
@@ -133,18 +145,28 @@ def _where(period: dict, oid: int | None, column: str = "t.posted_on",
 
 def _tag(conn: sqlite3.Connection, tag: str | None, where: list[str],
          params: list) -> str | None:
-    """Add the ``tag`` filter to ``where`` / ``params``; returns the tag's stored name."""
+    """Add the line-level ``tag`` filter to ``where`` / ``params`` (a line carries the tag
+    when its transaction or, for a part, the part does; ``p`` must be joined by
+    :data:`_PART_JOIN`); returns the tag's stored name."""
     if tag is None:
         return None
     tid = tags.tag_id(conn, tag)
-    where.append("EXISTS (SELECT 1 FROM txn_tag xf WHERE xf.txn_id = t.txn_id "
-                 "AND xf.tag_id = ?)")
-    params.append(tid)
+    where.append("(EXISTS (SELECT 1 FROM txn_tag xf WHERE xf.txn_id = t.txn_id "
+                 "AND xf.tag_id = ?) OR EXISTS (SELECT 1 FROM txn_part_tag pf "
+                 "WHERE pf.txn_part_id = p.txn_part_id AND pf.tag_id = ?))")
+    params += [tid, tid]
     return conn.execute("SELECT name FROM tag WHERE tag_id = ?", (tid,)).fetchone()["name"]
 
 
-_TAG_JOIN = ("LEFT JOIN txn_tag x ON x.txn_id = t.txn_id "
-             "LEFT JOIN tag g ON g.tag_id = x.tag_id ")
+# A line is an unitemized transaction, or one part of an itemized one (txn_part.category_id is
+# NOT NULL and amount_minor non-zero, so a NULL p column means the transaction has no parts).
+_PART_JOIN = "LEFT JOIN txn_part p ON p.txn_id = t.txn_id "
+_LINE_CATEGORY = "COALESCE(p.category_id, t.category_id)"
+_LINE_AMOUNT = "COALESCE(p.amount_minor, t.amount_minor)"
+# A line's effective tags: the transaction's plus, for a part, the part's (UNION: once each).
+_LINE_TAG_JOIN = ("LEFT JOIN tag g ON g.tag_id IN (SELECT tag_id FROM txn_tag "
+                  "WHERE txn_id = t.txn_id UNION SELECT tag_id FROM txn_part_tag "
+                  "WHERE txn_part_id = p.txn_part_id) ")
 
 
 def _tag_sort(name: str | None) -> tuple:
@@ -177,29 +199,35 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
     where, params = _where(period, oid)
     tag_name = _tag(conn, tag, where, params)
     where += [_NOT_LINKED, _NOT_INTERNAL,
-              "(c.kind = 'expense' OR (t.category_id IS NULL AND t.amount_minor < 0))"]
-    base = ("FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id "
-            "LEFT JOIN category_path c ON c.category_id = t.category_id ")
-    sql = ("SELECT t.currency, c.path AS label, -SUM(t.amount_minor) AS spend_minor, "
-           "COUNT(*) AS txn_count " + base +
-           "WHERE " + " AND ".join(where) + " GROUP BY t.currency, c.path")
+              f"(c.kind = 'expense' OR ({_LINE_CATEGORY} IS NULL AND {_LINE_AMOUNT} < 0))"]
+    base = ("FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _PART_JOIN +
+            f"LEFT JOIN category_path c ON c.category_id = {_LINE_CATEGORY} ")
+    sql = (f"SELECT t.currency, c.path AS label, -SUM({_LINE_AMOUNT}) AS spend_minor, "
+           "COUNT(DISTINCT t.txn_id) AS txn_count, COUNT(p.txn_part_id) AS part_lines " +
+           base + "WHERE " + " AND ".join(where) + " GROUP BY t.currency, c.path")
     if by == "tag":
-        sql = ("SELECT t.currency, g.name AS label, -SUM(t.amount_minor) AS spend_minor, "
-               "COUNT(*) AS txn_count " + base + _TAG_JOIN +
+        sql = (f"SELECT t.currency, g.name AS label, -SUM({_LINE_AMOUNT}) AS spend_minor, "
+               "COUNT(DISTINCT t.txn_id) AS txn_count " + base + _LINE_TAG_JOIN +
                "WHERE " + " AND ".join(where) + " GROUP BY t.currency, g.tag_id")
     key, empty = ("tag", UNTAGGED) if by == "tag" else ("category", UNCATEGORIZED)
     groups: dict[str, list[dict]] = {}
+    part_lines = 0
     for row in conn.execute(sql, params):
+        if by == "category":
+            part_lines += row["part_lines"]
         groups.setdefault(row["currency"], []).append({
             key: row["label"] if row["label"] is not None else empty,
             "spend_minor": row["spend_minor"],
             "txn_count": row["txn_count"],
         })
     totals = {}
-    if by == "tag":  # the de-duplicated total: every transaction once
-        totals = {row["currency"]: row["total"] for row in conn.execute(
-            "SELECT t.currency, -SUM(t.amount_minor) AS total " + base +
-            "WHERE " + " AND ".join(where) + " GROUP BY t.currency", params)}
+    if by == "tag":  # the de-duplicated total: every line once
+        for row in conn.execute(
+            f"SELECT t.currency, -SUM({_LINE_AMOUNT}) AS total, "
+            "COUNT(p.txn_part_id) AS part_lines " + base +
+            "WHERE " + " AND ".join(where) + " GROUP BY t.currency", params):
+            totals[row["currency"]] = row["total"]
+            part_lines += row["part_lines"]
     currencies = []
     for currency in sorted(groups):
         rows = groups[currency]
@@ -218,6 +246,8 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
         "refunds (positive amounts) in an expense category reduce that category's spend",
         _NOTE_CARRIED_FLOWS,
     ]
+    if part_lines:
+        notes.append(_NOTE_PARTS)
     if by == "tag":
         notes.append(_NOTE_TAG_GROUPING)
     return {
@@ -248,14 +278,19 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     where, params = _where(period, oid)
     tag_name = _tag(conn, tag, where, params)
     where += [_NOT_LINKED, _NOT_INTERNAL]
-    sums = ("SUM(CASE WHEN t.amount_minor > 0 THEN t.amount_minor ELSE 0 END) AS income_minor, "
-            "SUM(CASE WHEN t.amount_minor < 0 THEN t.amount_minor ELSE 0 END) AS expenses_minor ")
-    sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, " + sums +
-           "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id "
+    sums = (f"SUM(CASE WHEN {_LINE_AMOUNT} > 0 THEN {_LINE_AMOUNT} ELSE 0 END) "
+            "AS income_minor, "
+            f"SUM(CASE WHEN {_LINE_AMOUNT} < 0 THEN {_LINE_AMOUNT} ELSE 0 END) "
+            "AS expenses_minor ")
+    base = "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _PART_JOIN
+    sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, "
+           "COUNT(p.txn_part_id) AS part_lines, " + sums + base +
            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, month "
            "ORDER BY t.currency, month")
     groups: dict[str, list[dict]] = {}
+    part_lines = 0
     for row in conn.execute(sql, params):
+        part_lines += row["part_lines"]
         groups.setdefault(row["currency"], []).append({
             "month": row["month"], "income_minor": row["income_minor"],
             "expenses_minor": row["expenses_minor"],
@@ -264,9 +299,9 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     by_tag: dict[str, list[dict]] = {}
     if by == "tag":
         for row in conn.execute(
-            "SELECT t.currency, g.name, COUNT(*) AS txn_count, " + sums +
-            "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _TAG_JOIN +
-            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, g.tag_id", params,
+            "SELECT t.currency, g.name, COUNT(DISTINCT t.txn_id) AS txn_count, " + sums +
+            base + _LINE_TAG_JOIN + "WHERE " + " AND ".join(where) +
+            " GROUP BY t.currency, g.tag_id", params,
         ):
             by_tag.setdefault(row["currency"], []).append({
                 "tag": row["name"], "income_minor": row["income_minor"],
@@ -288,6 +323,8 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
             currencies.append({"currency": currency, "months": months, "totals": totals})
     notes = [_NOTE_LINKED, _NOTE_INTERNAL,
              "every category kind counts, and uncategorized rows too", _NOTE_CARRIED_FLOWS]
+    if part_lines:
+        notes.append(_NOTE_PARTS)
     if by == "tag":
         notes.append(_NOTE_TAG_GROUPING)
     return {

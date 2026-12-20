@@ -223,7 +223,8 @@ def test_unknown_txn_transfer_leg_and_investment_row_are_refused(books):
 def test_part_tags_are_separate_from_transaction_tags(books):
     ledger.split_txn(books, txn_id=2, submission=MARKET)
     assert _row(books, 2)["tags"] == []
-    assert ledger.list_transactions(books, tag="gift") == []
+    # `--tag` matches part tags too (#104): #2 is listed through its part's tag.
+    assert [r["txn_id"] for r in ledger.list_transactions(books, tag="gift")] == [2]
     ledger.set_txn_tags(books, txn_ids=[2], add=["HSA"])
     ledger.set_txn_tags(books, txn_ids=[2], remove=["HSA"])
     shown = ledger.get_transaction(books, txn_id=2)
@@ -411,8 +412,15 @@ def test_no_parts_gives_byte_identical_list_and_report_output(pf, tmp_path):
     path = _submission(tmp_path, MARKET)
     assert pf("txn", "split", "--txn", 2, "--submission", path)[0] == 0
     during = _capture(pf)
-    reports_only = {k: v for k, v in before.items() if k[0] == "report"}
-    assert {k: v for k, v in during.items() if k[0] == "report"} == reports_only
+    # Spending reads parts while itemized (#104); balances and tag lists do not. Cash flow's
+    # captures change by design too (the parts note, the --by tag rows), so they are not
+    # compared here.
+    for extra in ((), ("--json",)):
+        assert during[("report", "spending") + extra] != before[("report", "spending") + extra]
+    unchanged = [k for k in before if k[:2] in (("report", "owner-ledger"),
+                                                ("report", "net-worth"))
+                 or k[0] in ("status", "tag")]
+    assert {k: during[k] for k in unchanged} == {k: before[k] for k in unchanged}
     assert during[("txn", "list")] != before[("txn", "list")]
     assert pf("txn", "unsplit", "--txn", 2)[0] == 0
     assert _capture(pf) == before

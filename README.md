@@ -122,6 +122,9 @@ pf report spending --by tag
 # itemize one transaction into parts (a receipt's lines); amounts sum to the transaction's
 pf txn split --txn 12 --submission parts.json --dry-run
 pf txn show --txn 12
+# reports and category/tag filters read an itemized transaction by its parts
+pf txn list --category "Food:Coffee"
+pf txn list --has-parts
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list

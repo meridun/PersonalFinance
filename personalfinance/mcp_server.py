@@ -159,6 +159,7 @@ def txn_list(
     include_children: bool = False,
     tag: str | None = None,
     has_note: bool = False,
+    has_parts: bool = False,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
@@ -167,6 +168,7 @@ def txn_list(
             offset=offset, uncategorized=_flag(uncategorized, "uncategorized"),
             category=category, include_children=_flag(include_children, "include_children"),
             tag=tag, has_note=_flag(has_note, "has_note"),
+            has_parts=_flag(has_parts, "has_parts"),
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -183,6 +185,7 @@ def txn_count(
     include_children: bool = False,
     tag: str | None = None,
     has_note: bool = False,
+    has_parts: bool = False,
 ) -> dict[str, int]:
     """[read] Number of matching transactions. Mirrors ``pf txn count --json``."""
     try:
@@ -190,7 +193,7 @@ def txn_count(
             conn, account=account, owner=owner, since=since, until=until,
             uncategorized=_flag(uncategorized, "uncategorized"), category=category,
             include_children=_flag(include_children, "include_children"), tag=tag,
-            has_note=_flag(has_note, "has_note"),
+            has_note=_flag(has_note, "has_note"), has_parts=_flag(has_parts, "has_parts"),
         )}
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -638,18 +641,22 @@ def build_server():
         include_children: StrictBool = False,
         tag: str | None = None,
         has_note: StrictBool = False,
+        has_parts: StrictBool = False,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
         Each row names its account and its owner (the account's owner on the posting date,
         unless owner_overridden is true), its category path with category_source
         (manual, rule or null) and category_rule, its tags (name, source, rule) and its
-        owner-written note (or null). Filter by account, owner, dates, uncategorized, a
-        category path (include_children for its subcategories), a tag name or has_note.
-        Returns at most limit rows (default 100, max 1000; page with offset): use txn_count
-        for the exact total."""
+        owner-written note (or null), and parts only when itemized. Filter by account,
+        owner, dates, uncategorized, a category path (include_children for its
+        subcategories), a tag name, has_note or has_parts. The category and tag filters also
+        match a transaction's parts (a row with parts then has matched_parts, the positions
+        of the matching parts; [] when only the transaction itself matched), and
+        uncategorized treats an itemized transaction as categorized. Returns at most limit
+        rows (default 100, max 1000; page with offset): use txn_count for the exact total."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
                                           uncategorized, category, include_children, tag,
-                                          has_note))
+                                          has_note, has_parts))
 
     @server.tool(name="txn_count", annotations=ro)
     def txn_count_tool(
@@ -662,11 +669,14 @@ def build_server():
         include_children: StrictBool = False,
         tag: str | None = None,
         has_note: StrictBool = False,
+        has_parts: StrictBool = False,
     ) -> dict:
         """The exact number of ledger transactions matching any combination of the txn_list
-        filters, independent of paging (limit and offset): {"total": N}."""
+        filters (has_parts included), independent of paging (limit and offset):
+        {"total": N}."""
         return _run(lambda conn: txn_count(conn, account, since, until, owner, uncategorized,
-                                           category, include_children, tag, has_note))
+                                           category, include_children, tag, has_note,
+                                           has_parts))
 
     @server.tool(name="tag_list", annotations=ro)
     def tag_list_tool() -> list[dict]:
@@ -709,7 +719,9 @@ def build_server():
     period_doc = ("Period: month (YYYY-MM) or from_date/to_date (inclusive YYYY-MM-DD, either "
                   "may be omitted), never both; owner filters by each transaction's derived "
                   "owner. Amounts are integer minor units (cents), grouped by currency and "
-                  "never summed across currencies; notes state what is excluded.")
+                  "never summed across currencies; notes state what is excluded. An "
+                  "itemized transaction is read by its parts (each part's category, amount "
+                  "and tags plus the transaction's).")
     tag_doc = "tag keeps only the transactions with that tag (an existing name, any case). "
 
     @server.tool(name="report_spending", annotations=ro, description=(
