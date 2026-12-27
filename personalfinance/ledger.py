@@ -49,6 +49,7 @@ def list_transactions(
     include_children: bool = False,
     tag: str | None = None,
     has_note: bool = False,
+    has_parts: bool = False,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -63,21 +64,32 @@ def list_transactions(
     ``uncategorized`` keeps only rows without a category; ``category`` (an existing path) keeps
     only rows in exactly that category, or with ``include_children`` also in its descendants.
     ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
-    every other filter. ``has_note`` keeps only rows with a note. Each row also has ``note``
+    every other filter. ``has_note`` keeps only rows with a note; ``has_parts`` only rows with
+    parts. Each row also has ``note``
     (the owner-written note, or None) and ``tags``: ``[{"name", "source", "rule"}]`` by name.
     A row whose transaction has parts also has ``parts`` (see :func:`get_transaction`); a row
     without parts has no ``parts`` key at all.
+
+    The ``category`` (with ``include_children``) and ``tag`` filters also match through parts:
+    a transaction matches when its own category or tags match or any part's do (a part's tags
+    for this are its own plus the transaction's). ``uncategorized`` treats a transaction with
+    parts as categorized. Under a ``category`` or ``tag`` filter, a row with parts also has
+    ``matched_parts``: the positions of the parts that match every such filter, ``[]`` when
+    the transaction matched only through its own category or tags.
     """
     db.require_migrated(conn)
     limit = _bounded_int(limit, "limit", 1, MAX_LIMIT)
     offset = _bounded_int(offset, "offset", 0, MAX_SQLITE_INT)
-    where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
-                               uncategorized=uncategorized, category=category,
-                               include_children=include_children, tag=tag,
-                               has_note=has_note)
+    where, params, match = _txn_where(
+        conn, account=account, owner=owner, since=since, until=until,
+        uncategorized=uncategorized, category=category, include_children=include_children,
+        tag=tag, has_note=has_note, has_parts=has_parts)
     sql = _TXN_SELECT + where + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
     rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
-    return _attach_parts(conn, _attach_tags(conn, rows))
+    rows = _attach_parts(conn, _attach_tags(conn, rows))
+    if match["category_ids"] is not None or match["tag_id"] is not None:
+        _matched_parts(conn, rows, **match)
+    return rows
 
 
 def count_transactions(
@@ -92,15 +104,16 @@ def count_transactions(
     include_children: bool = False,
     tag: str | None = None,
     has_note: bool = False,
+    has_parts: bool = False,
 ) -> int:
     """The number of transactions matching the :func:`list_transactions` filters: always the
     number of rows it returns with the same filters and no limit. Invalid filters are refused
     with the same messages."""
     db.require_migrated(conn)
-    where, params = _txn_where(conn, account=account, owner=owner, since=since, until=until,
-                               uncategorized=uncategorized, category=category,
-                               include_children=include_children, tag=tag,
-                               has_note=has_note)
+    where, params, _ = _txn_where(
+        conn, account=account, owner=owner, since=since, until=until,
+        uncategorized=uncategorized, category=category, include_children=include_children,
+        tag=tag, has_note=has_note, has_parts=has_parts)
     return conn.execute("SELECT COUNT(*) " + _TXN_FROM + where, params).fetchone()[0]
 
 
@@ -116,9 +129,13 @@ def _txn_where(
     include_children: bool,
     tag: str | None,
     has_note: bool,
-) -> tuple[str, list]:
-    """Validate the transaction filters and build ``(" WHERE ..." or "", params)`` over
-    :data:`_TXN_FROM`; shared by the list and the count so they never disagree."""
+    has_parts: bool,
+) -> tuple[str, list, dict]:
+    """Validate the transaction filters and build ``(" WHERE ..." or "", params, match)``
+    over :data:`_TXN_FROM`; shared by the list and the count so they never disagree. The
+    category, uncategorized and tag filters read parts too: a transaction matches through its
+    own category or tags or through any part's. ``match`` is ``{"category_ids", "tag_id"}``
+    (each None when not filtered) for :func:`_matched_parts`."""
     since = accounts.clean_date(since, "since")
     until = accounts.clean_date(until, "until")
     if since and until and until < since:
@@ -144,26 +161,43 @@ def _txn_where(
     if until:
         where.append("t.posted_on <= ?")
         params.append(until)
+    match: dict = {"category_ids": None, "tag_id": None}
     if uncategorized:
-        where.append("t.category_id IS NULL")
+        where.append("t.category_id IS NULL AND NOT " + _HAS_PARTS)
     if category is not None:
-        where.append(_IN_SUBTREE if include_children else "t.category_id = ?")
-        params.append(categories.category_id(conn, category))
+        cid = categories.category_id(conn, category)
+        if include_children:
+            where.append(f"(t.category_id IN {_SUBTREE} OR EXISTS (SELECT 1 FROM txn_part p "
+                         f"WHERE p.txn_id = t.txn_id AND p.category_id IN {_SUBTREE}))")
+            match["category_ids"] = [r[0] for r in conn.execute(_SUBTREE[1:-1], (cid,))]
+        else:
+            where.append("(t.category_id = ? OR EXISTS (SELECT 1 FROM txn_part p "
+                         "WHERE p.txn_id = t.txn_id AND p.category_id = ?))")
+            match["category_ids"] = [cid]
+        params += [cid, cid]
     if tag is not None:
+        tid = tags.tag_id(conn, tag)
         where.append(_HAS_TAG)
-        params.append(tags.tag_id(conn, tag))
+        params += [tid, tid]
+        match["tag_id"] = tid
     if has_note:
         where.append("t.note IS NOT NULL")
-    return (" WHERE " + " AND ".join(where) if where else ""), params
+    if has_parts:
+        where.append(_HAS_PARTS)
+    return (" WHERE " + " AND ".join(where) if where else ""), params, match
 
 
-# The transaction carries the tag (one bound parameter: the tag id).
-_HAS_TAG = "EXISTS (SELECT 1 FROM txn_tag x WHERE x.txn_id = t.txn_id AND x.tag_id = ?)"
+# The transaction or one of its parts carries the tag (two bound parameters: the tag id twice).
+_HAS_TAG = ("(EXISTS (SELECT 1 FROM txn_tag x WHERE x.txn_id = t.txn_id AND x.tag_id = ?) "
+            "OR EXISTS (SELECT 1 FROM txn_part_tag pt JOIN txn_part p "
+            "ON p.txn_part_id = pt.txn_part_id WHERE p.txn_id = t.txn_id AND pt.tag_id = ?))")
 
+# The transaction has parts.
+_HAS_PARTS = "EXISTS (SELECT 1 FROM txn_part p WHERE p.txn_id = t.txn_id)"
 
-# The category and its descendants.
-_IN_SUBTREE = (
-    "t.category_id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION "
+# The ids of a category and its descendants (one bound parameter: the category id).
+_SUBTREE = (
+    "(WITH RECURSIVE sub(id) AS (SELECT ? UNION "
     "SELECT c.category_id FROM category c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub)"
 )
 
@@ -241,6 +275,34 @@ def _attach_parts(conn: sqlite3.Connection, rows: list[dict], *,
         if r["txn_id"] in found or always:
             r["parts"] = found.get(r["txn_id"], [])
     return rows
+
+
+def _matched_parts(conn: sqlite3.Connection, rows: list[dict], *,
+                   category_ids: list[int] | None, tag_id: int | None) -> None:
+    """Set ``matched_parts`` in place on each row that has ``parts``: the positions (sorted)
+    of the parts satisfying every given filter (category: the part's category is one of
+    ``category_ids``; tag: the part or its transaction carries ``tag_id``). ``[]`` means the
+    transaction matched through its own category or tags only. One query per 500 ids."""
+    ids = [r["txn_id"] for r in rows if "parts" in r]
+    found: dict[int, list[int]] = {}
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        sql = ("SELECT p.txn_id, p.position FROM txn_part p "
+               f"WHERE p.txn_id IN ({', '.join('?' * len(chunk))})")
+        params: list = list(chunk)
+        if category_ids is not None:
+            sql += f" AND p.category_id IN ({', '.join('?' * len(category_ids))})"
+            params += category_ids
+        if tag_id is not None:
+            sql += (" AND (EXISTS (SELECT 1 FROM txn_part_tag pt WHERE "
+                    "pt.txn_part_id = p.txn_part_id AND pt.tag_id = ?) OR EXISTS (SELECT 1 "
+                    "FROM txn_tag x WHERE x.txn_id = p.txn_id AND x.tag_id = ?))")
+            params += [tag_id, tag_id]
+        for row in conn.execute(sql + " ORDER BY p.txn_id, p.position", params):
+            found.setdefault(row["txn_id"], []).append(row["position"])
+    for r in rows:
+        if "parts" in r:
+            r["matched_parts"] = found.get(r["txn_id"], [])
 
 
 def _row(conn: sqlite3.Connection, txn_id: int) -> dict:
