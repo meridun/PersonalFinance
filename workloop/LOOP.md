@@ -13,12 +13,13 @@ Work one item per pass. The repository's work-loop profile gives the specifics.
    failure, stop; never adjust a result to make a check pass.
 6. **Record.** Put the evidence on the item. Update knowledge only for a lesson that will recur.
    File follow-up work as a new item.
-7. **Close.** Leave the item done, `needs-owner` or `blocked`, with nothing the next pass must
-   guess.
+7. **Close.** Leave the item done, `needs-owner`, `blocked`, or open with what is left stated:
+   nothing the next pass must guess.
 
 - Repeat steps 2 to 5 for each effect in the item. A change to a rule or mapping that steers later
   passes is an effect.
-- Keep all state on the item. A step that is itself a loop keeps this boundary, gate rule and item.
+- Keep all state on the item. On resuming one, confirm its notes against what actually exists. A
+  step that is itself a loop keeps this boundary, gate rule and item.
 - Hand the item to the owner (`needs-owner`, with the question) when nothing is left that you can
   do, and always for a judgment call. Record an answer that will apply again as a settled
   decision, and never ask it again.
