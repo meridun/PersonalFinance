@@ -2,8 +2,8 @@
 
 This is the *why* behind the prompts. Read it once; the prompts are self-contained after that.
 
-> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`a91c811`**
-> (2026-12-10; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
+> **Upstream pin:** [meridun/model-repo](https://github.com/meridun/model-repo) **`4a19351`**
+> (2026-12-20; unreleased `dev`, taken deliberately to dogfood it before a release tag). To
 > re-sync, read model-repo's `CHANGELOG.md` Porting notes since the pin, then diff its `sdlc/`,
 > `test/sdlc.test.mjs`, `test/fixtures/`, `.github/agents/sdlc-worker.agent.md`,
 > `docs/Development_AgenticSDLC.md` and `docs/Development_Sdlc*.md` against the same paths here
