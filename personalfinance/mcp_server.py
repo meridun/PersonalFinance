@@ -1,16 +1,8 @@
 """Thin MCP wrapper over the engine: a safe subset of the CLI verbs (see ``AGENTS.md``).
 
-Read tools: ``status``, ``owner_list``, ``account_list``, ``account_owner_history``,
-``category_list``, ``txn_list``, ``txn_count``, ``import_batch_list``, ``import_batch_lookup``,
-``transfer_candidates``, ``transfer_list``, ``report_spending``, ``report_cashflow``,
-``report_owner_ledger``, ``report_net_worth``, ``balance_lookup``, ``paths`` (no database
-needed). Write tools: ``import_file``, ``import_extraction``, ``categorize``,
-``txn_set_category``, ``import_batch_record_filed``, ``txn_set_tags``,
-``balance_record_filed``, ``txn_set_note`` and ``txn_split``. Migrate, backup, restore,
-account add / set-owner / set-group / rename / set-dates / unset-owner-change (and the
-valuation-only flag), txn set-owner, txn unsplit, owner add / rename, category add /
-rename, transfer confirm / unlink / dismiss / undismiss, balance add / remove / backfill /
-detach and ``--rebind-account`` stay CLI-only, and nothing here edits the rules file.
+The tools are ``READ_ONLY_TOOLS`` and ``WRITE_TOOLS`` below (``paths`` needs no database). Each
+verb's gate tier, and the verbs and flags that have no tool, are in ``AGENTS.md``, "Gate tiers".
+Nothing here edits the rules file.
 
 * **No business logic here.** Each tool resolves the database exactly as the CLI does with no
   flags (``PF_DB`` / ``PF_CONFIG`` / ``config.toml``) and calls the same engine function.

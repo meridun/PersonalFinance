@@ -1,15 +1,29 @@
 """Docs drift: the README status section names every shipped migration and MCP tool, and the
-AGENTS.md tool table agrees with the registry. Reads the registries; holds no literal list."""
+AGENTS.md tool table agrees with the registry, and AGENTS.md gives every CLI verb and MCP tool
+exactly one gate tier. Reads the registries; the only literal list is the owner-only flags, which
+no registry marks: whoever adds such a flag to a gated write adds it to ``OWNER_ONLY_FLAGS``."""
 
+import argparse
 import re
+from collections import Counter
 from pathlib import Path
 
+import pytest
 from conftest import all_migrations
 
-from personalfinance import mcp_server
+from personalfinance import cli, mcp_server
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL_ROW = re.compile(r"^\| `([a-z_]+)` \|")
+KIND_ROW = re.compile(r"^\| `([a-z_]+)` \| ([^|]*) \|")
+GATE_HEADER = ["| CLI verb | MCP tool | Tier |", "|---|---|---|"]
+GATE_ROW = re.compile(r"\| `pf ([a-z][a-z -]*)` \| (?:`([a-z_]+)`|none) \| ([^|`]+) \|")
+TIERS = ("read", "gated write", "owner-only")
+OWNER_ONLY_FLAGS = (
+    ("import", "--rebind-account"),
+    ("import", "--avail-cash"),
+    ("import-extraction", "--add-missing"),
+)
 
 
 def _section(text: str, heading: str) -> str:
@@ -55,3 +69,176 @@ def test_agents_md_tool_table_matches_tool_names():
         f"AGENTS.md tool table drift: missing {sorted(set(mcp_server.TOOL_NAMES) - rows)}, "
         f"stale {sorted(rows - set(mcp_server.TOOL_NAMES))}"
     )
+
+
+def test_tool_surface_kind_matches_registry():
+    section = _section((ROOT / "AGENTS.md").read_text(encoding="utf-8"), "## Tool surface")
+    kinds = dict(m.groups() for line in section.splitlines() if (m := KIND_ROW.match(line)))
+    assert kinds == {
+        **dict.fromkeys(mcp_server.READ_ONLY_TOOLS, "read"),
+        **dict.fromkeys(mcp_server.WRITE_TOOLS, "write"),
+    }
+
+
+def _gate_section() -> str:
+    section = _section((ROOT / "AGENTS.md").read_text(encoding="utf-8"), "## Gate tiers")
+    assert section, "AGENTS.md has no non-empty '## Gate tiers' section"
+    return section
+
+
+def _leaf_parsers(
+    parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()
+) -> dict[str, argparse.ArgumentParser]:
+    """Every runnable verb under `parser`, keyed like ``txn set-category``."""
+    groups = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if not groups:
+        return {" ".join(prefix): parser}
+    leaves: dict[str, argparse.ArgumentParser] = {}
+    for group in groups:
+        for name, child in group.choices.items():
+            leaves.update(_leaf_parsers(child, (*prefix, name)))
+    return leaves
+
+
+def _gate_rows(section: str) -> list[tuple[str, str | None, str]]:
+    """(verb without ``pf``, tool or None, tier) per table row; an unparseable row fails."""
+    table = [line.strip() for line in section.splitlines() if line.lstrip().startswith("|")]
+    assert table[:2] == GATE_HEADER, f"unexpected gate tier table header: {table[:2]}"
+    rows = []
+    for line in table[2:]:
+        match = GATE_ROW.fullmatch(line)
+        assert match, f"unparseable gate tier row: {line!r}"
+        verb, tool, tier = match.groups()
+        rows.append((verb, tool, tier))
+    return rows
+
+
+def _gate_problems(rows, verbs, read_tools, write_tools) -> list[str]:
+    """One message per way `rows` fails to give each verb and tool exactly one agreeing tier."""
+    problems = []
+    for kind, named, known in (
+        ("verb", [verb for verb, _, _ in rows], verbs),
+        ("tool", [tool for _, tool, _ in rows if tool], (*read_tools, *write_tools)),
+    ):
+        counts = Counter(named)
+        problems += [f"{kind} has no tier: {n}" for n in known if n not in counts]
+        problems += [f"{kind} listed more than once: {n}" for n, c in counts.items() if c > 1]
+        problems += [f"{kind} does not exist: {n}" for n in counts if n not in known]
+    for verb, tool, tier in rows:
+        if tier not in TIERS:
+            problems.append(f"unknown tier for {verb}: {tier}")
+        elif tool in read_tools and tier != "read":
+            problems.append(f"read tool {tool} is marked {tier}")
+        elif tool in write_tools and tier != "gated write":
+            problems.append(f"write tool {tool} is marked {tier}")
+        elif tool and tier == "owner-only":
+            problems.append(f"owner-only verb {verb} has a tool: {tool}")
+    return problems
+
+
+def _mirror_verb(tool: str) -> str:
+    """The CLI verb the tool's docstring says it mirrors, without flags."""
+    doc = " ".join((getattr(mcp_server, tool).__doc__ or "").split())
+    match = re.search(r"Mirrors ``pf ([^`]+)``", doc)
+    assert match, f"{tool}: docstring names no mirrored verb"
+    return match.group(1).split(" --")[0]
+
+
+def test_gate_tiers_cover_every_verb_and_tool():
+    problems = _gate_problems(
+        _gate_rows(_gate_section()),
+        _leaf_parsers(cli.build_parser()),
+        mcp_server.READ_ONLY_TOOLS,
+        mcp_server.WRITE_TOOLS,
+    )
+    assert not problems, "AGENTS.md '## Gate tiers' drift:\n" + "\n".join(problems)
+
+
+GOOD_ROWS = [
+    ("a list", "a_list", "read"),
+    ("a set", "a_set", "gated write"),
+    ("a drop", None, "owner-only"),
+]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(GOOD_ROWS, [], id="clean"),
+        pytest.param(GOOD_ROWS[:2], ["verb has no tier: a drop"], id="verb-missing"),
+        pytest.param(
+            [*GOOD_ROWS, ("a drop", None, "read")],
+            ["verb listed more than once: a drop"],
+            id="verb-twice",
+        ),
+        pytest.param(
+            [("a list", None, "read"), *GOOD_ROWS[1:]],
+            ["tool has no tier: a_list"],
+            id="tool-missing",
+        ),
+        pytest.param(
+            [*GOOD_ROWS[:2], ("a drop", "a_list", "read")],
+            ["tool listed more than once: a_list"],
+            id="tool-twice",
+        ),
+        pytest.param(
+            [*GOOD_ROWS, ("a gone", None, "read")], ["verb does not exist: a gone"], id="stale-verb"
+        ),
+        pytest.param(
+            [*GOOD_ROWS[:2], ("a drop", "a_gone", "read")],
+            ["tool does not exist: a_gone"],
+            id="stale-tool",
+        ),
+        pytest.param(
+            [*GOOD_ROWS[:2], ("a drop", None, "write")],
+            ["unknown tier for a drop: write"],
+            id="unknown-tier",
+        ),
+        pytest.param(
+            [("a list", "a_list", "gated write"), *GOOD_ROWS[1:]],
+            ["read tool a_list is marked gated write"],
+            id="read-tool-as-write",
+        ),
+        pytest.param(
+            [GOOD_ROWS[0], ("a set", "a_set", "read"), GOOD_ROWS[2]],
+            ["write tool a_set is marked read"],
+            id="write-tool-as-read",
+        ),
+        pytest.param(
+            [GOOD_ROWS[0], ("a set", "a_set", "owner-only"), GOOD_ROWS[2]],
+            ["write tool a_set is marked owner-only"],
+            id="tool-on-owner-only",
+        ),
+    ],
+)
+def test_gate_problems_detects(rows, expected):
+    assert _gate_problems(rows, ["a list", "a set", "a drop"], ["a_list"], ["a_set"]) == expected
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "| `pf a drop` | none |",
+        "| pf a drop | none | owner-only |",
+        "| `pf a drop` | none | `owner-only` |",
+        "| `pf a drop --flag X` | none | owner-only |",
+        "| `pf a drop` |  | owner-only |",
+    ],
+)
+def test_gate_rows_rejects_a_malformed_row(row):
+    good = "| `pf a list` | `a_list` | read |"
+    assert _gate_rows("\n".join([*GATE_HEADER, good])) == [("a list", "a_list", "read")]
+    with pytest.raises(AssertionError, match="unparseable gate tier row"):
+        _gate_rows("\n".join([*GATE_HEADER, good, row]))
+
+
+def test_gate_tiers_pair_each_tool_with_the_verb_it_mirrors():
+    paired = {tool: verb for verb, tool, _ in _gate_rows(_gate_section()) if tool}
+    assert paired == {tool: _mirror_verb(tool) for tool in mcp_server.TOOL_NAMES}
+
+
+@pytest.mark.parametrize(("verb", "flag"), OWNER_ONLY_FLAGS)
+def test_gate_tiers_name_the_owner_only_flags(verb, flag):
+    _, _, flags = _gate_section().partition("Owner-only flags on a gated write")
+    assert f"- `pf {verb} {flag}" in flags, f"AGENTS.md does not list pf {verb} {flag}"
+    assert flag in _leaf_parsers(cli.build_parser())[verb]._option_string_actions

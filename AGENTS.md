@@ -11,8 +11,9 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 - **The MCP server (`personalfinance-mcp`) is a thin mirror** of a safe subset of CLI verbs. It
   adds no logic of its own.
 - **The agent is a client.** It never opens, copies, edits or deletes the SQLite database file
-  directly and never writes SQL against it. It reads and writes only through the MCP tools (or
-  the CLI verbs below when the owner asks for them).
+  directly and never writes SQL against it. It reads and writes only through the MCP tools. It
+  may also run a read verb with the CLI, and any other CLI verb only when the owner asks for it,
+  always within the [gate tiers](#gate-tiers) below.
 - **The key file is off limits.** `personalfinance.key`, beside the database, keys the
   account fingerprints. Never read, copy, print, move or delete it, and never include it in
   anything you produce; if it seems missing or broken, tell the owner.
@@ -46,27 +47,101 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
 | `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
 | `txn_set_note` | write | set, replace or clear (`note` null) one transaction's owner-written note; at most 200 characters; refused with control or format characters or a run of 9 or more digits; never changes the category, tags, owner or amount (`pf txn set-note`) |
-| `txn_split` | write | itemize one transaction: set or replace all of its `parts` at once (each an `amount` as decimal text, a `category` path, an optional `label` and optional existing `tags`), all or nothing; the amounts sum exactly to the transaction's amount; `dry_run` writes nothing and returns the parts and their sum; the transaction's own amount, category, tags and note never change; refused for a confirmed transfer leg and an investment-statement row; removal is CLI-only (`pf txn unsplit`) |
+| `txn_split` | write | itemize one transaction: set or replace all of its `parts` at once (each an `amount` as decimal text, a `category` path, an optional `label` and optional existing `tags`), all or nothing; the amounts sum exactly to the transaction's amount; `dry_run` writes nothing and returns the parts and their sum; the transaction's own amount, category, tags and note never change; refused for a confirmed transfer leg and an investment-statement row; removal is CLI-only, with `pf txn unsplit` (`pf txn split`) |
 | `balance_record_filed` | write | attach a FilingCabinet document (by `sha256`, with an optional `note` of at most 200 characters) to a stored `manual` (default) or `backfill` balance of an account on `as_of`; the amount never changes; idempotent, and a different note than the stored one is refused; never reads, moves or deletes a file (`pf balance record-filed`) |
 
 An agent sets a note only for text the owner approved (`txn_set_note`), never one it composed
 or copied from statement text on its own initiative.
 
-CLI-only verbs, run by the owner and never by an agent on its own initiative: `pf migrate`,
-`pf backup`, `pf restore`, `pf account add`, `pf account set-owner`, `pf account set-group`,
-`pf account rename`, `pf account set-dates`, `pf account unset-owner-change`,
-`pf txn set-owner`, `pf txn unsplit`, `pf owner add`, `pf owner rename`,
-`pf category add`, `pf category rename`, `pf tag add`, `pf tag rename`, `pf transfer confirm`, `pf transfer unlink`,
-`pf transfer dismiss`, `pf transfer undismiss`,
-`pf balance detach`, and
-`pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note), and
-`pf import --avail-cash add|omit`. If a task needs one of them, stop and ask the owner to run
-it.
+What an agent may run without asking, what needs the owner's approval, and which verbs have no
+tool are in [Gate tiers](#gate-tiers).
 
 Totals are per owner: keep different owners' transactions apart unless the owner asks for a
 combined view, and never count money moved between two owners' accounts as income or spending
 for either. An account's owner can change on a date, so group by each transaction's `owner`,
 not by its account's current owner.
+
+## Gate tiers
+
+Every CLI verb and every MCP tool is in exactly one tier:
+
+- **read**: changes nothing. It needs no approval, through the MCP tool or the CLI.
+- **gated write**: show the owner the exact change (the dry run, where the verb has one) and run
+  it only after the owner approves. One approval covers exactly what was shown. There is one
+  exception, limited to `import_batch_record_filed` and `balance_record_filed`: the owner's
+  request to import or file that statement, or to document that balance, is the approval, so do
+  not ask again. It extends to no other write.
+- **owner-only**: has no MCP tool and is the owner's to run. If a task needs one, stop and ask the
+  owner to run it. An agent runs one only when the owner, in the current conversation, tells it to
+  run that verb. A standing instruction, a tracker item or an unattended loop is never that.
+
+A tool has the tier of the CLI verb it mirrors.
+
+| CLI verb | MCP tool | Tier |
+|---|---|---|
+| `pf migrate` | none | owner-only |
+| `pf status` | `status` | read |
+| `pf owner add` | none | owner-only |
+| `pf owner list` | `owner_list` | read |
+| `pf owner rename` | none | owner-only |
+| `pf account add` | none | owner-only |
+| `pf account list` | `account_list` | read |
+| `pf account set-owner` | none | owner-only |
+| `pf account owner-history` | `account_owner_history` | read |
+| `pf account set-group` | none | owner-only |
+| `pf account rename` | none | owner-only |
+| `pf account set-dates` | none | owner-only |
+| `pf account binding-history` | none | read |
+| `pf account unset-owner-change` | none | owner-only |
+| `pf category add` | none | owner-only |
+| `pf category list` | `category_list` | read |
+| `pf category rename` | none | owner-only |
+| `pf tag add` | none | owner-only |
+| `pf tag list` | `tag_list` | read |
+| `pf tag rename` | none | owner-only |
+| `pf categorize` | `categorize` | gated write |
+| `pf backup` | none | owner-only |
+| `pf restore` | none | owner-only |
+| `pf import` | `import_file` | gated write |
+| `pf import-extraction` | `import_extraction` | gated write |
+| `pf paths` | `paths` | read |
+| `pf txn list` | `txn_list` | read |
+| `pf txn count` | `txn_count` | read |
+| `pf txn set-owner` | none | owner-only |
+| `pf txn set-category` | `txn_set_category` | gated write |
+| `pf txn set-tags` | `txn_set_tags` | gated write |
+| `pf txn set-note` | `txn_set_note` | gated write |
+| `pf txn show` | none | read |
+| `pf txn split` | `txn_split` | gated write |
+| `pf txn unsplit` | none | owner-only |
+| `pf transfer candidates` | `transfer_candidates` | read |
+| `pf transfer confirm` | none | owner-only |
+| `pf transfer unlink` | none | owner-only |
+| `pf transfer dismiss` | none | owner-only |
+| `pf transfer undismiss` | none | owner-only |
+| `pf transfer list` | `transfer_list` | read |
+| `pf batch list` | `import_batch_list` | read |
+| `pf batch record-filed` | `import_batch_record_filed` | gated write |
+| `pf batch lookup` | `import_batch_lookup` | read |
+| `pf batch revert` | none | owner-only |
+| `pf balance add` | none | owner-only |
+| `pf balance remove` | none | owner-only |
+| `pf balance list` | none | read |
+| `pf balance backfill` | none | owner-only |
+| `pf balance record-filed` | `balance_record_filed` | gated write |
+| `pf balance detach` | none | owner-only |
+| `pf balance lookup` | `balance_lookup` | read |
+| `pf report spending` | `report_spending` | read |
+| `pf report cashflow` | `report_cashflow` | read |
+| `pf report owner-ledger` | `report_owner_ledger` | read |
+| `pf report net-worth` | `report_net_worth` | read |
+
+Owner-only flags on a gated write (no tool exposes them):
+
+- `pf import --rebind-account` (with its optional `--rebind-label` / `--rebind-from` note): under
+  the owner-only rule above.
+- `pf import --avail-cash add|omit`: under the owner-only rule above.
+- `pf import-extraction --add-missing`: never run by an agent, even when asked.
 
 ## Import procedure
 
@@ -229,8 +304,10 @@ The CLI equivalent, for the owner: `pf import-extraction <document> --account <n
 submission it lacks; it is refused unless the submission reconciles against stated totals and
 holds every row the batch stored, records no statement balance, and a second run adds nothing.
 
-There is no undo verb yet. Recovery from a wrong import is `pf restore` of a snapshot, done by
-the owner; rows a reconciled statement did not store are recovered with `--add-missing`
+Recovery from a wrong import is `pf batch revert <id>`, run by the owner, with `--dry-run` first.
+It removes that batch and the rows it created, takes a snapshot first, and refuses when those rows
+carry owner edits or transfer links unless `--force` is given. `pf restore` of a snapshot remains
+the fallback. Rows a reconciled statement did not store are recovered with `--add-missing`
 instead. An import that adds rows takes a snapshot automatically when a backup directory is
 configured; pass any `warnings` from the result on to the owner.
 
