@@ -59,7 +59,7 @@ resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|lookup`, `pf batch list|revert`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup`, `pf batch list|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
@@ -67,7 +67,8 @@ read tools
 `report_spending`, `report_cashflow`, `report_owner_ledger`, `paths`, `tag_list`,
 `report_net_worth`, `balance_lookup`, `txn_lookup` and write tools `import_file` (inbox-confined),
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-`txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split` and `txn_record_filed`; the
+`txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split`, `txn_record_filed` and
+`txn_record_order`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting and all
 sibling-app integration code.
@@ -130,6 +131,10 @@ pf txn list --has-parts
 pf txn record-filed --txn 12 --sha256 HEX
 pf txn lookup --sha256 HEX
 pf txn list --has-receipt
+# name the retailer order a transaction paid for: your own name for the shop, its order id
+pf txn record-order --txn 12 --source example-shop --order "EX-1001"
+pf txn lookup --source example-shop --order "EX-1001"
+pf txn list --has-order
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list
