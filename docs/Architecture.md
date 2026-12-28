@@ -51,7 +51,7 @@ personalfinance/        Python package (the engine)
                         | backup | restore | import | txn list|count|set-owner|set-category
                         | txn record-filed|detach-filed|record-order|detach-order|lookup
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
-                        | batch list|lookup|record-filed
+                        | batch list|lookup|record-filed|detach|revert
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -119,7 +119,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
   `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order`,
-  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|revert`) and the MCP write tools
+  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|detach|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
   `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`, `txn_record_order`) run the same checks read-only first, then open
   read-write.
@@ -219,9 +219,10 @@ from transactions, and it never creates or changes one.
   be attached again with another note, which is how a wrong reference or note is corrected.
   `pf balance lookup --sha256` (and the MCP read tool `balance_lookup`) lists the balances a
   document backs. A `statement` balance takes none (its document is its import batch's, `pf
-  batch record-filed`). Triggers (011) refuse a reference on a missing or `statement` balance,
-  a note on anything but a balance reference and every note update, and delete a balance's notes
-  and references with it (also covering a reused snapshot id).
+  batch record-filed`; `pf batch detach --batch N --sha256 HEX`, CLI-only, removes that
+  reference and keeps the batch and its rows). Triggers (011) refuse a reference on a missing or
+  `statement` balance, a note on anything but a balance reference and every note update, and
+  delete a balance's notes and references with it (also covering a reused snapshot id).
 - **Never overwritten.** At most one row per account, date and source, and the first one wins.
   A different balance for a taken key is refused (hand entry) or kept with a warning (import);
   the same value is a no-op. Triggers refuse every update and every replace.

@@ -82,7 +82,7 @@ What the agent cannot undo, per kind of effect. Every `pf` verb in the last colu
 | Import (file or extraction) | The batch, its rows and its statement balance. Also the account's binding to the statement's account number, set by its first OFX/QFX import, which a revert leaves in place | `pf batch revert <id> --dry-run`, then without it; `--force` if the rows carry owner edits or links. `pf restore` undoes the import only from a snapshot taken before it: the automatic one is taken after the rows are added |
 | Categorize run | The previous rule-assigned categories and tags; no snapshot is taken | Correct the rules file and categorize again. `pf restore` helps only if a snapshot from before the run exists, for example from `pf backup`, and it also drops every later write |
 | Category, tag, note or parts set on a transaction | The previous value, which is not kept: record it on the item before writing | Approve a write of the recorded value; `pf txn unsplit` to remove parts |
-| Filing reference on a batch | The reference, once recorded | None needed when the hash was confirmed (it must equal the batch's own); it goes only with the batch |
+| Filing reference on a batch | The reference, once recorded | A wrong hash cannot be recorded (it must equal the batch's own). If the document has left the store, `pf batch detach`, then record again once it is filed |
 | Filing reference on a balance | The reference and its note | `pf balance detach`, then attach again |
 | Filing reference on a transaction | The reference and its note | `pf txn detach-filed`, then record again |
 | Order reference on a transaction | The reference | `pf txn detach-order`, then record again |

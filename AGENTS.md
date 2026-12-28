@@ -130,6 +130,7 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf transfer list` | `transfer_list` | read |
 | `pf batch list` | `import_batch_list` | read |
 | `pf batch record-filed` | `import_batch_record_filed` | gated write |
+| `pf batch detach` | none | owner-only |
 | `pf batch lookup` | `import_batch_lookup` | read |
 | `pf batch revert` | none | owner-only |
 | `pf balance add` | none | owner-only |
@@ -224,7 +225,9 @@ If any step fails, stop and leave the file in the inbox. To find the batch for a
 document later, call `import_batch_lookup(sha256=...)`. A document imported for several
 accounts (see the Extraction procedure) has one batch per account, all with its sha256: call
 `import_batch_record_filed` once per batch, and `import_batch_lookup(sha256=..., account=...)`
-to find one of them.
+to find one of them. If the document later leaves the store, the owner removes the batch's
+reference with `pf batch detach --batch N --sha256 HEX` (CLI-only); it can be recorded again once
+the document is filed again.
 
 ## Documenting a hand-entered balance
 

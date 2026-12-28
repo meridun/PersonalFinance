@@ -1,4 +1,5 @@
-"""FilingCabinet references on import batches (#10): record, both lookups, refusals.
+"""FilingCabinet references on import batches (#10): record, both lookups, refusals; and the
+owner's detach (#121).
 
 Every batch here comes from fabricated OFX (``conftest.build_ofx``); every hash is computed
 from those bytes, never a real document's.
@@ -7,11 +8,15 @@ from those bytes, never a real document's.
 import hashlib
 import inspect
 import json
+from pathlib import Path
 
 import pytest
 from conftest import build_ofx, txn
+from test_docs_drift import _section
 
-from personalfinance import accounts, cli, importer, ledger, mcp_server
+from personalfinance import accounts, balances, cli, importer, ledger, mcp_server
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _imp(conn, path):
@@ -225,6 +230,72 @@ def test_no_file_or_path_parameters():
                           else {"batch_id", "sha256"})
 
 
+# --- detach (#121) -------------------------------------------------------------------------
+
+def test_detach_removes_the_reference_and_it_can_be_recorded_again(batch):
+    conn, bid, sha = batch
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    result = ledger.detach_filed(conn, batch_id=bid, sha256=sha.upper())
+    assert result == {**ledger.lookup_import_batch(conn, batch_id=bid), "sha256": sha}
+    assert result["import_batch_id"] == bid
+    assert result["filingcabinet_sha256"] is None
+    assert ref_count(conn) == 0
+    with pytest.raises(ValueError, match="no import batch is linked"):
+        ledger.lookup_import_batch(conn, sha256=sha)
+    again = ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    assert again["recorded"] is True and again["filingcabinet_sha256"] == sha
+
+
+@pytest.mark.parametrize("recorded, kwargs, match", [
+    (True, {"batch_id": 999}, "no import batch #999"),
+    (True, {"batch_id": 0}, "batch id must be between 1 and"),
+    (True, {"batch_id": 2**63}, "batch id must be between 1 and"),
+    (True, {"batch_id": True}, "batch id must be an integer"),
+    (True, {"sha256": "a" * 63}, "malformed sha256"),
+    (True, {"sha256": "b" * 64}, "document b{64} is not recorded against batch #1"),
+    (False, {}, "is not recorded against batch #1"),
+])
+def test_detach_refusals_change_nothing(batch, recorded, kwargs, match):
+    conn, bid, sha = batch
+    if recorded:
+        ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    before = list(conn.iterdump())
+    with pytest.raises(ValueError, match=f"{match}.* - nothing detached$"):
+        ledger.detach_filed(conn, **{"batch_id": bid, "sha256": sha, **kwargs})
+    assert not conn.in_transaction
+    assert list(conn.iterdump()) == before
+
+
+def test_second_detach_is_refused(batch):
+    conn, bid, sha = batch
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    ledger.detach_filed(conn, batch_id=bid, sha256=sha)
+    before = list(conn.iterdump())
+    with pytest.raises(ValueError, match="is not recorded against batch .* - nothing detached$"):
+        ledger.detach_filed(conn, batch_id=bid, sha256=sha)
+    assert list(conn.iterdump()) == before
+
+
+def test_detach_removes_only_that_batchs_reference(shared):
+    conn, a, b, sha = shared
+    for bid in (a, b):
+        ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    txn_id = conn.execute("SELECT MIN(txn_id) FROM txn").fetchone()[0]
+    ledger.record_txn_document(conn, txn_id=txn_id, sha256=sha)
+    balances.add_snapshot(conn, account="Checking", as_of="2026-01-31", amount="10.00",
+                          sha256=sha)
+    ref_id = conn.execute(
+        "SELECT external_ref_id FROM external_ref WHERE entity_type = 'import_batch' "
+        "AND entity_id = ?", (a,)).fetchone()[0]
+    before = list(conn.iterdump())
+    ledger.detach_filed(conn, batch_id=a, sha256=sha)
+    after = list(conn.iterdump())
+    gone = [line for line in before if line not in after]
+    assert len(gone) == 1 and gone[0].startswith(f'INSERT INTO "external_ref" VALUES({ref_id},')
+    assert after == [line for line in before if line != gone[0]]
+    assert ledger.lookup_import_batch(conn, sha256=sha)["import_batch_id"] == b
+
+
 # --- CLI ----------------------------------------------------------------------------------
 
 def run(capsys, *argv):
@@ -284,6 +355,28 @@ def test_cli_lookup_is_read_only(capsys, tmp_path):
     assert not missing.exists()
 
 
+def test_cli_detach(batch, db_path, capsys):
+    conn, bid, sha = batch
+    detach = ("--db", db_path, "batch", "detach", "--batch", bid, "--sha256", sha)
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    assert run(capsys, *detach) == (0, f"detached {sha} from batch #{bid}\n", "")
+    assert ref_count(conn) == 0
+    rc, out, err = run(capsys, *detach)
+    assert rc == 1 and not out and err.startswith("error: ") and "nothing detached" in err
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    rc, out, _ = run(capsys, *detach, "--json")
+    assert rc == 0
+    assert json.loads(out) == {**ledger.lookup_import_batch(conn, batch_id=bid), "sha256": sha}
+
+
+@pytest.mark.parametrize("args", [("--batch", "1"), ("--sha256", "a" * 64)])
+def test_cli_detach_needs_batch_and_sha256(db_path, args, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--db", str(db_path), "batch", "detach", *args])
+    assert exc.value.code == 2
+    assert "the following arguments are required" in capsys.readouterr().err
+
+
 # --- MCP ----------------------------------------------------------------------------------
 
 def test_mcp_lookup_mirrors_engine(batch):
@@ -324,3 +417,16 @@ def test_mcp_tool_schemas_and_annotations():
     assert record.annotations.idempotentHint is True
     assert "import_batch_lookup" in mcp_server.READ_ONLY_TOOLS
     assert "import_batch_record_filed" in mcp_server.WRITE_TOOLS
+
+
+def test_no_mcp_tool_detaches():
+    assert not [name for name in mcp_server.TOOL_NAMES if "detach" in name]
+
+
+# --- docs ---------------------------------------------------------------------------------
+
+def test_docs_name_the_detach_verb():
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "`pf batch detach" in _section(agents, "## Filing imported statement files")
+    for name in ("Architecture.md", "Architecture_Integrations.md"):
+        assert "`pf batch detach" in (ROOT / "docs" / name).read_text(encoding="utf-8"), name
