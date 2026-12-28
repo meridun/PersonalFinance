@@ -126,6 +126,10 @@ pf txn show --txn 12
 # reports and category/tag filters read an itemized transaction by its parts
 pf txn list --category "Food:Coffee"
 pf txn list --has-parts
+# name a receipt already filed in FilingCabinet, by its sha256; the file is never read
+pf txn record-filed --txn 12 --sha256 HEX
+pf txn lookup --sha256 HEX
+pf txn list --has-receipt
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list
