@@ -76,6 +76,7 @@ def test_category_kind_and_sibling_uniqueness(conn):
 
 
 def test_external_ref_unique(conn):
+    _txn(conn, _account(conn), -1250)  # txn 1: a filingcabinet reference needs it (017)
     sql = (
         "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
         "created_at) VALUES ('txn', 1, 'filingcabinet', 'sha256', 'abc', ?)"

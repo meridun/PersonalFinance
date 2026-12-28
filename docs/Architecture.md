@@ -41,13 +41,15 @@ personalfinance/        Python package (the engine)
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
   ledger.py             read queries: transactions (derived owner, category), import
-                        batches; the per-transaction owner override; manual categories
+                        batches; the per-transaction owner override; manual categories;
+                        transaction documents
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
                         | account add|list|set-owner|set-group|rename|set-dates
                         | owner-history
                         | unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|count|set-owner|set-category
+                        | txn record-filed|detach-filed|lookup
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
@@ -111,15 +113,15 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf tag list`, `pf txn list|count|show`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
+  `pf category list`, `pf tag list`, `pf txn list|count|show|lookup`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-  `txn_set_tags`, `txn_set_note`, `txn_split`) run the same checks read-only first, then open
+  `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`) run the same checks read-only first, then open
   read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
@@ -132,7 +134,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/008_balance.sql`, `migrations/009_investment.sql`,
 `migrations/010_account_group.sql`, `migrations/011_balance_document.sql`,
 `migrations/012_import_batch_account.sql`, `migrations/013_transfer_dismissal.sql`,
-`migrations/016_txn_part.sql`:
+`migrations/016_txn_part.sql`, `migrations/017_txn_document.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -151,6 +153,7 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `txn_tag` | one tag on one transaction, `PRIMARY KEY (txn_id, tag_id)`: `source` (`manual` or `rule`), `rule` (the supplying rule's label, set exactly when `rule`), `created_at`; not counted by `status` |
 | `txn_part` | one part of an itemized transaction (016; see "Categories and rules", transaction parts): `txn_id`, `position` (1..500, `UNIQUE(txn_id, position)`), `amount_minor` (INTEGER, non-zero, either sign), `category_id` (required), `label` (optional, 1..200 characters), `created_at`; the parts of a transaction sum exactly to its `amount_minor` (enforced by the engine); `txn` itself is never changed; not counted by `status` |
 | `txn_part_tag` | one existing tag on one part, `PRIMARY KEY (txn_part_id, tag_id)`, `created_at`; no `source` / `rule` (parts are manual only); separate from `txn_tag`; not counted by `status` |
+| `txn_document_note` | the optional note on one transaction document reference (017; see "Categories and rules", transaction documents): `external_ref_id` (unique; a `txn` reference with system `filingcabinet`), `note` (non-blank, at most 200 characters), `created_at`; never updated; deleted with its reference or its transaction; not counted by `status` |
 | `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status`. A `manual` or `backfill` row's FilingCabinet documents are `external_ref` rows (`entity_type='balance_snapshot'`, see "Balance snapshots") |
 | `balance_document_note` | the optional note on one balance document reference (011): `external_ref_id` (unique; a `balance_snapshot` reference), `note` (non-blank), `created_at`; never updated; deleted with its reference or its balance; not counted by `status` |
 | `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's or the extraction submission's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
@@ -619,6 +622,28 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   (the matching part positions, `[]` when only the transaction itself matched), and its text
   line ends `(k parts; matched 1, 2)` or `(k parts; matched none)`. A ledger without parts gives
   byte-identical list and report output.
+- **Transaction documents.** A transaction may name the FilingCabinet documents its detail came
+  from (a receipt), by sha256 only: one `external_ref` row each (`entity_type='txn'`,
+  `system='filingcabinet'`, `ref_kind='sha256'`, the lowercase hash) with an optional note in
+  `txn_document_note` (migration 017) under the transaction-note rules, including the refusal of
+  a run of 9 or more digits. Several documents may back one transaction and one document several
+  transactions; documents and parts are independent. The transaction itself never changes. The
+  app never reads, moves or deletes a file, never checks the hash against FilingCabinet, and
+  cannot tell whether a document belongs to a transaction, so the owner confirms each pairing
+  first (`AGENTS.md`, "Documenting a transaction"). `pf txn record-filed --txn ID --sha256 HEX
+  [--note TEXT]` (MCP `txn_record_filed`) records one: a stored reference again is a no-op
+  (`unchanged`), a note on one that has none is added (`note_added`), and a different note is
+  refused, never overwritten. `pf txn detach-filed --txn ID --sha256 HEX` (CLI-only) removes
+  exactly that reference and its note, so the document can be recorded again; an absent one is
+  refused. Both check and write inside one `BEGIN IMMEDIATE`; no snapshot is taken. `pf txn
+  lookup --sha256 HEX` (MCP `txn_lookup`) lists the transactions a document is recorded against,
+  newest first, and nothing (not an error) when there are none. A transaction row carries
+  `documents` (`sha256`, `note`) only when it has some, `pf txn list`, `show` and `lookup` print
+  each as a `filed <sha256>` line under the transaction, and `pf txn list|count --has-receipt`
+  (MCP `has_receipt`) keeps only transactions with one. Triggers (017) refuse a `filingcabinet`
+  reference on a missing transaction, a note on anything but such a reference and every note
+  update, and delete a transaction's notes and its references of every system with it (also
+  covering a reused transaction id). A ledger without references gives byte-identical output.
 
 ## Conventions (enforced in the schema where SQLite can)
 
@@ -1109,7 +1134,9 @@ intact, so recovering from a wrong import no longer means restoring a whole snap
   `txn_part_tag`, `txn_investment`,
   `transfer_link` and `transfer_dismissal` rows; the batch's `balance_snapshot` rows (a
   statement balance, or an investment import's market value); every `external_ref` row on a
-  removed transaction, the batch (its FilingCabinet reference) or a removed balance; and the `import_batch` row itself. Rows of other batches, and the
+  removed transaction, the batch (its FilingCabinet reference) or a removed balance, with the
+  `txn_document_note` rows on those references (a receipt is not a refusal reason: it goes
+  without `--force`); and the `import_batch` row itself. Rows of other batches, and the
   account (with its fingerprint binding), are never touched. Rule categories and rule tags are
   derived data and go with their rows.
 - **Refusals.** Without `--force` the revert is refused, naming each reason and its txn ids,

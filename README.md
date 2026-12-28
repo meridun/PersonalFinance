@@ -53,20 +53,21 @@ app follow [AGENTS.md](AGENTS.md).
 **Ingest core.** Package layout, `migrations/` (`001_init`, `002_owner`, `003_owner_period`,
 `004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`,
 `009_investment`, `010_account_group`, `011_balance_document`, `012_import_batch_account`,
-`013_transfer_dismissal`, `014_txn_note`, `015_batch_revert`, `016_txn_part`), config
+`013_transfer_dismissal`, `014_txn_note`, `015_batch_revert`, `016_txn_part`,
+`017_txn_document`), config
 resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit`, `pf batch list|revert`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|lookup`, `pf batch list|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
 `txn_count`, `import_batch_list`, `import_batch_lookup`, `transfer_candidates`, `transfer_list`,
 `report_spending`, `report_cashflow`, `report_owner_ledger`, `paths`, `tag_list`,
-`report_net_worth`, `balance_lookup` and write tools `import_file` (inbox-confined),
+`report_net_worth`, `balance_lookup`, `txn_lookup` and write tools `import_file` (inbox-confined),
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-`txn_set_tags`, `balance_record_filed`, `txn_set_note` and `txn_split`; the
+`txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split` and `txn_record_filed`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads;
 pytest suite, CI. Not built yet: budgeting and all
 sibling-app integration code.
@@ -125,6 +126,10 @@ pf txn show --txn 12
 # reports and category/tag filters read an itemized transaction by its parts
 pf txn list --category "Food:Coffee"
 pf txn list --has-parts
+# name a receipt already filed in FilingCabinet, by its sha256; the file is never read
+pf txn record-filed --txn 12 --sha256 HEX
+pf txn lookup --sha256 HEX
+pf txn list --has-receipt
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list

@@ -1,8 +1,9 @@
 # Architecture — Integrations
 
 How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches and on hand-entered or backfilled balances are built; this page records the seam
-and the facts it was designed against (verified against the sibling repos on 2026-12-03).
+import batches, on hand-entered or backfilled balances and on transactions are built; this page
+records the seam and the facts it was designed against (verified against the sibling repos on
+2026-12-03).
 
 ## The seam: `external_ref`
 
@@ -53,7 +54,7 @@ a `manual` or `backfill` `balance_snapshot` for the document a balance was read 
 because it is content identity and survives a FilingCabinet re-index; `ref_kind='document_id'`
 remains available as a secondary pointer.
 
-Status: **built for import batches and balance snapshots**; receipts on `txn` are not built.
+Status: **built for import batches, balance snapshots and transactions**.
 
 - **Filing is agent-driven.** The engine never calls FilingCabinet: the agent files the
   statement file with FilingCabinet's own tools, then records the reference here. This keeps the
@@ -83,6 +84,14 @@ Status: **built for import batches and balance snapshots**; receipts on `txn` ar
   FilingCabinet, then record the balance with the reference
   ([AGENTS.md](../AGENTS.md#documenting-a-hand-entered-balance)). A `statement` balance takes
   none: its document is its import batch's.
+- **Transactions (017).** A transaction holds one `external_ref` per document, such as a receipt
+  (`entity_type='txn'`), with an optional note in `txn_document_note`. Record with `pf txn
+  record-filed --txn N --sha256 HEX [--note TEXT]` (MCP `txn_record_filed`); look up with `pf txn
+  lookup --sha256 HEX` (MCP `txn_lookup`); correct with the CLI-only `pf txn detach-filed`. The
+  hash is not checked against FilingCabinet or any file, and nothing checks that the document
+  belongs to the transaction. Order: the owner confirms the transaction and the document, file
+  the document, confirm the hash with FilingCabinet, record the reference, then check with the
+  lookup ([AGENTS.md](../AGENTS.md#documenting-a-transaction)).
 
 ## pemr (medical records)
 

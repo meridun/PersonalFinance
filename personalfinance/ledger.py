@@ -1,6 +1,7 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
 per-transaction owner override, manual transaction categories, transaction tags,
-owner-written transaction notes, transaction parts and the CLI-only import batch revert."""
+owner-written transaction notes, transaction parts, transaction documents (FilingCabinet
+references) and the CLI-only import batch revert."""
 
 from __future__ import annotations
 
@@ -50,6 +51,7 @@ def list_transactions(
     tag: str | None = None,
     has_note: bool = False,
     has_parts: bool = False,
+    has_receipt: bool = False,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -65,10 +67,11 @@ def list_transactions(
     only rows in exactly that category, or with ``include_children`` also in its descendants.
     ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
     every other filter. ``has_note`` keeps only rows with a note; ``has_parts`` only rows with
-    parts. Each row also has ``note``
+    parts; ``has_receipt`` only rows with a FilingCabinet document. Each row also has ``note``
     (the owner-written note, or None) and ``tags``: ``[{"name", "source", "rule"}]`` by name.
     A row whose transaction has parts also has ``parts`` (see :func:`get_transaction`); a row
-    without parts has no ``parts`` key at all.
+    without parts has no ``parts`` key at all. In the same way only a row whose transaction has
+    FilingCabinet documents has ``documents``: ``[{"sha256", "note"}]`` in record order.
 
     The ``category`` (with ``include_children``) and ``tag`` filters also match through parts:
     a transaction matches when its own category or tags match or any part's do (a part's tags
@@ -83,10 +86,10 @@ def list_transactions(
     where, params, match = _txn_where(
         conn, account=account, owner=owner, since=since, until=until,
         uncategorized=uncategorized, category=category, include_children=include_children,
-        tag=tag, has_note=has_note, has_parts=has_parts)
-    sql = _TXN_SELECT + where + " ORDER BY t.posted_on DESC, t.txn_id DESC LIMIT ? OFFSET ?"
+        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt)
+    sql = _TXN_SELECT + where + _TXN_ORDER + " LIMIT ? OFFSET ?"
     rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
-    rows = _attach_parts(conn, _attach_tags(conn, rows))
+    rows = _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, rows)))
     if match["category_ids"] is not None or match["tag_id"] is not None:
         _matched_parts(conn, rows, **match)
     return rows
@@ -105,6 +108,7 @@ def count_transactions(
     tag: str | None = None,
     has_note: bool = False,
     has_parts: bool = False,
+    has_receipt: bool = False,
 ) -> int:
     """The number of transactions matching the :func:`list_transactions` filters: always the
     number of rows it returns with the same filters and no limit. Invalid filters are refused
@@ -113,7 +117,7 @@ def count_transactions(
     where, params, _ = _txn_where(
         conn, account=account, owner=owner, since=since, until=until,
         uncategorized=uncategorized, category=category, include_children=include_children,
-        tag=tag, has_note=has_note, has_parts=has_parts)
+        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt)
     return conn.execute("SELECT COUNT(*) " + _TXN_FROM + where, params).fetchone()[0]
 
 
@@ -130,6 +134,7 @@ def _txn_where(
     tag: str | None,
     has_note: bool,
     has_parts: bool,
+    has_receipt: bool,
 ) -> tuple[str, list, dict]:
     """Validate the transaction filters and build ``(" WHERE ..." or "", params, match)``
     over :data:`_TXN_FROM`; shared by the list and the count so they never disagree. The
@@ -184,6 +189,9 @@ def _txn_where(
         where.append("t.note IS NOT NULL")
     if has_parts:
         where.append(_HAS_PARTS)
+    if has_receipt:
+        where.append(_HAS_RECEIPT)
+        params += [FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND]
     return (" WHERE " + " AND ".join(where) if where else ""), params, match
 
 
@@ -194,6 +202,10 @@ _HAS_TAG = ("(EXISTS (SELECT 1 FROM txn_tag x WHERE x.txn_id = t.txn_id AND x.ta
 
 # The transaction has parts.
 _HAS_PARTS = "EXISTS (SELECT 1 FROM txn_part p WHERE p.txn_id = t.txn_id)"
+
+# The transaction has a FilingCabinet document (two bound parameters: system and ref kind).
+_HAS_RECEIPT = ("EXISTS (SELECT 1 FROM external_ref r WHERE r.entity_type = 'txn' "
+                "AND r.entity_id = t.txn_id AND r.system = ? AND r.ref_kind = ?)")
 
 # The ids of a category and its descendants (one bound parameter: the category id).
 _SUBTREE = (
@@ -215,6 +227,8 @@ _TXN_SELECT = (
     "t.amount_minor, t.currency, t.payee, t.description, c.path AS category, "
     "t.category_source, t.category_rule, t.import_batch_id, t.note "
 ) + _TXN_FROM
+
+_TXN_ORDER = " ORDER BY t.posted_on DESC, t.txn_id DESC"
 
 
 def _txn_row(row: sqlite3.Row) -> dict:
@@ -277,6 +291,30 @@ def _attach_parts(conn: sqlite3.Connection, rows: list[dict], *,
     return rows
 
 
+def _attach_documents(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """Set ``documents`` (``[{"sha256", "note"}]``, in record order) in place on each row whose
+    transaction holds FilingCabinet documents, and on no other; returns ``rows``. One query per
+    500 ids."""
+    found: dict[int, list[dict]] = {}
+    ids = list(dict.fromkeys(r["txn_id"] for r in rows))
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute(
+            "SELECT r.entity_id, r.ref_value, n.note FROM external_ref r "
+            "LEFT JOIN txn_document_note n ON n.external_ref_id = r.external_ref_id "
+            "WHERE r.entity_type = 'txn' AND r.system = ? AND r.ref_kind = ? "
+            f"AND r.entity_id IN ({marks}) ORDER BY r.external_ref_id",
+            (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, *chunk),
+        ):
+            found.setdefault(row["entity_id"], []).append(
+                {"sha256": row["ref_value"], "note": row["note"]})
+    for r in rows:
+        if r["txn_id"] in found:
+            r["documents"] = found[r["txn_id"]]
+    return rows
+
+
 def _matched_parts(conn: sqlite3.Connection, rows: list[dict], *,
                    category_ids: list[int] | None, tag_id: int | None) -> None:
     """Set ``matched_parts`` in place on each row that has ``parts``: the positions (sorted)
@@ -306,8 +344,8 @@ def _matched_parts(conn: sqlite3.Connection, rows: list[dict], *,
 
 
 def _row(conn: sqlite3.Connection, txn_id: int) -> dict:
-    return _attach_parts(conn, _attach_tags(conn, [_txn_row(conn.execute(
-        _TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())]))[0]
+    return _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, [_txn_row(
+        conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())])))[0]
 
 
 def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, dict]:
@@ -485,13 +523,15 @@ def set_txn_tags(conn: sqlite3.Connection, *, txn_ids: list[int], add: list[str]
 
 def get_transaction(conn: sqlite3.Connection, *, txn_id: int) -> dict:
     """One transaction in the :func:`list_transactions` row shape, with ``parts`` always set
-    (``[]`` when it has none). An unknown id raises ``ValueError``."""
+    (``[]`` when it has none) and ``documents`` only when it has some. An unknown id raises
+    ``ValueError``."""
     db.require_migrated(conn)
     txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
     row = conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone()
     if row is None:
         raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
-    return _attach_parts(conn, _attach_tags(conn, [_txn_row(row)]), always=True)[0]
+    return _attach_documents(
+        conn, _attach_parts(conn, _attach_tags(conn, [_txn_row(row)]), always=True))[0]
 
 
 def txn_ids_with_parts(conn: sqlite3.Connection, txn_ids: list[int]) -> set[int]:
@@ -707,6 +747,139 @@ def unsplit_txn(conn: sqlite3.Connection, *, txn_id: int) -> dict:
             "category": row["category"]}
 
 
+# --- transaction documents (017_txn_document) ----------------------------------------------
+
+def _document_ref(conn: sqlite3.Connection, txn_id: int, sha: str) -> sqlite3.Row | None:
+    """The transaction's reference to one document: ``external_ref_id`` and its ``note`` (None
+    without one), or None when it holds no such reference."""
+    return conn.execute(
+        "SELECT r.external_ref_id, n.note FROM external_ref r "
+        "LEFT JOIN txn_document_note n ON n.external_ref_id = r.external_ref_id "
+        "WHERE r.entity_type = 'txn' AND r.entity_id = ? AND r.system = ? AND r.ref_kind = ? "
+        "AND r.ref_value = ?",
+        (txn_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha)).fetchone()
+
+
+def _store_document(conn: sqlite3.Connection, txn_id: int, sha: str, note: str | None) -> str:
+    """Record one checked document inside the caller's transaction. Returns ``recorded``,
+    ``unchanged`` or ``note_added``; ``ValueError`` when a different note is stored."""
+    ref = _document_ref(conn, txn_id, sha)
+    if ref is None:
+        ref_id = conn.execute(
+            "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
+            "created_at) VALUES ('txn', ?, ?, ?, ?, ?)",
+            (txn_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha,
+             db.utc_now())).lastrowid
+        status = "recorded"
+    elif note is None or ref["note"] == note:
+        return "unchanged"
+    elif ref["note"] is None:
+        ref_id, status = ref["external_ref_id"], "note_added"
+    else:
+        raise ValueError(f"document {sha} is already recorded against transaction #{txn_id} "
+                         "with a different note - not overwritten; detach it first with "
+                         "`pf txn detach-filed`")
+    if note is not None:
+        conn.execute("INSERT INTO txn_document_note (external_ref_id, note, created_at) "
+                     "VALUES (?, ?, ?)", (ref_id, note, db.utc_now()))
+    return status
+
+
+def _require_txn(conn: sqlite3.Connection, txn_id: int) -> None:
+    if conn.execute("SELECT 1 FROM txn WHERE txn_id = ?", (txn_id,)).fetchone() is None:
+        raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
+
+
+def record_txn_document(conn: sqlite3.Connection, *, txn_id: int, sha256: str,
+                        note: str | None = None) -> dict:
+    """Record that the FilingCabinet document ``sha256`` (a receipt, for example) belongs to
+    transaction ``txn_id``, with an optional ``note`` under the transaction-note rules. The
+    transaction itself never changes, the hash is not checked against FilingCabinet or any
+    file, and nothing here can tell whether the document belongs to the transaction.
+
+    Idempotent: ``status`` is ``recorded``, ``unchanged`` (already recorded, with no note
+    given or the same one) or ``note_added`` (already recorded without a note). A different
+    note than the stored one is refused, never overwritten. A malformed hash, an unknown
+    transaction and a bad note are refused with nothing recorded. Checks and writes inside one
+    ``BEGIN IMMEDIATE``. Returns the :func:`list_transactions`-shaped row (with ``documents``)
+    plus ``status`` and the lowercase ``sha256``.
+    """
+    db.require_migrated(conn)
+    nothing = " - nothing recorded"
+    try:
+        txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+        if note is not None:
+            note = _clean_owner_text(note, "document note")
+    except ValueError as exc:
+        raise ValueError(f"{exc}{nothing}") from None
+    sha = _normalize_sha256(sha256, nothing)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            _require_txn(conn, txn_id)
+            status = _store_document(conn, txn_id, sha, note)
+        except ValueError as exc:
+            raise ValueError(f"{exc}{nothing}") from None
+        row = _row(conn, txn_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**row, "status": status, "sha256": sha}
+
+
+def detach_txn_document(conn: sqlite3.Connection, *, txn_id: int, sha256: str) -> dict:
+    """Remove the FilingCabinet document ``sha256`` (and its note) from transaction
+    ``txn_id``, inside one ``BEGIN IMMEDIATE``. CLI only (``pf txn detach-filed``). The
+    transaction, its other documents and the same document on other transactions are
+    untouched. An unknown transaction and a document it does not hold are refused with nothing
+    detached. Returns the :func:`list_transactions`-shaped row (its remaining ``documents``)
+    plus the removed ``sha256`` and ``document_note`` (``note`` is the transaction's own)."""
+    db.require_migrated(conn)
+    nothing = " - nothing detached"
+    try:
+        txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+    except ValueError as exc:
+        raise ValueError(f"{exc}{nothing}") from None
+    sha = _normalize_sha256(sha256, nothing)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            _require_txn(conn, txn_id)
+        except ValueError as exc:
+            raise ValueError(f"{exc}{nothing}") from None
+        ref = _document_ref(conn, txn_id, sha)
+        if ref is None:
+            raise ValueError(f"document {sha} is not recorded against transaction "
+                             f"#{txn_id}{nothing}")
+        # The note first: it references the external_ref row (foreign_keys=ON).
+        conn.execute("DELETE FROM txn_document_note WHERE external_ref_id = ?",
+                     (ref["external_ref_id"],))
+        conn.execute("DELETE FROM external_ref WHERE external_ref_id = ?",
+                     (ref["external_ref_id"],))
+        row = _row(conn, txn_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**row, "sha256": sha, "document_note": ref["note"]}
+
+
+def lookup_transactions(conn: sqlite3.Connection, *, sha256: str) -> list[dict]:
+    """Read-only: every transaction holding the FilingCabinet document ``sha256``, in the
+    :func:`list_transactions` row shape and order, with no limit. ``[]`` when none does; a
+    malformed hash raises ``ValueError``."""
+    db.require_migrated(conn)
+    sha = _normalize_sha256(sha256)
+    rows = [_txn_row(row) for row in conn.execute(
+        _TXN_SELECT + " WHERE t.txn_id IN (SELECT entity_id FROM external_ref "
+        "WHERE entity_type = 'txn' AND system = ? AND ref_kind = ? AND ref_value = ?)"
+        + _TXN_ORDER, (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha))]
+    return _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, rows)))
+
+
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
     """Import batches, newest first, with ``txn_count``, the ``accounts`` their rows are in
     and ``account``, the account the batch was imported into (None when unknown: a batch from
@@ -867,8 +1040,8 @@ def _batch_list(rows: list[dict]) -> str:
 # The blockers are owner edits and transfer pairing on the batch's transactions: a revert
 # refuses them unless forced. Rule categories and rule tags are derived data and go silently.
 REVERT_TABLES = ("txn", "txn_tag", "txn_part", "txn_part_tag", "txn_investment",
-                 "transfer_link", "transfer_dismissal", "balance_snapshot", "external_ref",
-                 "import_batch")
+                 "transfer_link", "transfer_dismissal", "balance_snapshot",
+                 "txn_document_note", "external_ref", "import_batch")
 REVERT_BLOCKERS = {
     "manual_category": "manual category",
     "note": "note",
@@ -936,6 +1109,9 @@ def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
             conn, f"SELECT transfer_dismissal_id FROM transfer_dismissal WHERE low_txn_id IN "
                   f"({_BATCH_TXNS}) OR high_txn_id IN ({_BATCH_TXNS})", batch_id),
         "balance_snapshot": _ids(conn, _SNAPSHOTS, batch_id),
+        "txn_document_note": _ids(
+            conn, f"SELECT txn_document_note_id FROM txn_document_note WHERE external_ref_id IN "
+                  f"({_EXTERNAL_REFS})", batch_id),
         "external_ref": _ids(conn, _EXTERNAL_REFS, batch_id),
         "import_batch": [batch_id],
     }
@@ -977,8 +1153,10 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
     dismissal on one of the batch's transactions) refuses with nothing written. The plan is
     recomputed inside ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal.
     The batch row is deleted, so its source file can be imported again and a second revert is
-    unknown. Foreign keys are deferred to the COMMIT (migration 015 lets a statement balance go
-    once its batch row is gone); any failure, including a failed COMMIT, rolls everything back.
+    unknown. A FilingCabinet document on a batch transaction is not a blocker: the reference and
+    its note go with the transaction. Foreign keys are deferred to the COMMIT (migration 015
+    lets a statement balance go once its batch row is gone); any failure, including a failed
+    COMMIT, rolls everything back.
     """
     db.require_migrated(conn)
     batch_id = _batch_id(batch_id, " - nothing changed")
@@ -1003,6 +1181,10 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
         # A note hangs off a balance document reference (011); none should exist for a
         # statement balance, but a note never outlives its reference.
         conn.execute(f"DELETE FROM balance_document_note WHERE external_ref_id IN "
+                     f"({_EXTERNAL_REFS})", params)
+        # A transaction document's note (017) goes before its reference, explicitly: the
+        # plan's counts must equal what is removed, so nothing is left to 017's delete trigger.
+        conn.execute(f"DELETE FROM txn_document_note WHERE external_ref_id IN "
                      f"({_EXTERNAL_REFS})", params)
         conn.execute(f"DELETE FROM external_ref WHERE external_ref_id IN ({_EXTERNAL_REFS})",
                      params)
