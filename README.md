@@ -34,7 +34,9 @@ re-inventing the logic on every request.
 Full design — data model, conventions, data posture, ingest — in
 [docs/Architecture.md](docs/Architecture.md); integrations in
 [docs/Architecture_Integrations.md](docs/Architecture_Integrations.md). Agents operating the
-app follow [AGENTS.md](AGENTS.md).
+app follow [AGENTS.md](AGENTS.md). To set up a private place where an agent operates it
+over many sessions, follow
+[docs/Development_InstallAdoption.md](docs/Development_InstallAdoption.md).
 
 ## Design decisions
 
