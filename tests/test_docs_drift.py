@@ -1,7 +1,8 @@
 """Docs drift: the README status section names every shipped migration and MCP tool, and the
 AGENTS.md tool table agrees with the registry, and AGENTS.md gives every CLI verb and MCP tool
 exactly one gate tier. Reads the registries; the only literal list is the owner-only flags, which
-no registry marks: whoever adds such a flag to a gated write adds it to ``OWNER_ONLY_FLAGS``."""
+no registry marks: whoever adds such a flag to a gated write adds it to ``OWNER_ONLY_FLAGS``.
+The filing steps must also confirm a document with a lookup by sha256."""
 
 import argparse
 import re
@@ -242,3 +243,57 @@ def test_gate_tiers_name_the_owner_only_flags(verb, flag):
     _, _, flags = _gate_section().partition("Owner-only flags on a gated write")
     assert f"- `pf {verb} {flag}" in flags, f"AGENTS.md does not list pf {verb} {flag}"
     assert flag in _leaf_parsers(cli.build_parser())[verb]._option_string_actions
+
+
+BLOCK_START = re.compile(r"\s*(?:[-*+] |\d+\. |\||#{1,6} )")
+FIND_OR_STATUS = re.compile(r"(?:\S+ )?(?:find|status)(?: .*)?")
+
+
+def _blocks(text: str) -> list[str]:
+    """Each list item with its wrapped lines, table row, heading or paragraph, on one line."""
+    blocks: list[list[str]] = []
+    fresh = True
+    for line in text.splitlines():
+        if not line.strip():
+            fresh = True
+            continue
+        if fresh or BLOCK_START.match(line):
+            blocks.append([])
+        blocks[-1].append(line)
+        fresh = line.startswith("#")
+    return [" ".join(" ".join(block).split()) for block in blocks]
+
+
+@pytest.mark.parametrize(
+    ("heading", "number", "also"),
+    [
+        pytest.param(
+            "## Filing imported statement files",
+            3,
+            # Two inboxes: PersonalFinance's, whose file is removed, and FilingCabinet's.
+            ("`[paths].inbox_dir`", "`[paths].inbox`"),
+            id="statement",
+        ),
+        pytest.param("## Documenting a hand-entered balance", 2, (), id="balance"),
+        pytest.param("## Documenting a transaction", 3, (), id="transaction"),
+    ],
+)
+def test_filing_steps_confirm_by_locate(heading, number, also):
+    section = _section((ROOT / "AGENTS.md").read_text(encoding="utf-8"), heading)
+    step = next((b for b in _blocks(section) if b.startswith(f"{number}. ")), "")
+    missing = [t for t in ("`locate <sha256>`", "`missing_since`", *also) if t not in step]
+    assert not missing, f"AGENTS.md '{heading}' step {number} does not name {missing}: {step!r}"
+
+
+def test_no_step_confirms_a_hash_with_find_or_status():
+    skills = sorted((ROOT / ".github" / "skills").rglob("*.md"))
+    assert skills, "no skill files found"
+    hits = []
+    for path in (ROOT / "AGENTS.md", ROOT / "install" / "PROFILE.md", *skills):
+        for block in _blocks(path.read_text(encoding="utf-8")):
+            lowered = block.lower()
+            if "confirm" not in lowered or not ("sha256" in lowered or "hash" in lowered):
+                continue
+            if any(FIND_OR_STATUS.fullmatch(span) for span in re.findall(r"`([^`]+)`", block)):
+                hits.append(f"{path.relative_to(ROOT).as_posix()}: {block}")
+    assert not hits, "find and status cannot confirm a hash:\n" + "\n".join(hits)
