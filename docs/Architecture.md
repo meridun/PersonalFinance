@@ -42,14 +42,14 @@ personalfinance/        Python package (the engine)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories;
-                        transaction documents
+                        transaction documents and orders
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
                         | account add|list|set-owner|set-group|rename|set-dates
                         | owner-history
                         | unset-owner-change
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|count|set-owner|set-category
-                        | txn record-filed|detach-filed|lookup
+                        | txn record-filed|detach-filed|record-order|detach-order|lookup
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
@@ -118,10 +118,10 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-  `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`) run the same checks read-only first, then open
+  `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`, `txn_record_order`) run the same checks read-only first, then open
   read-write.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
@@ -644,6 +644,28 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   reference on a missing transaction, a note on anything but such a reference and every note
   update, and delete a transaction's notes and its references of every system with it (also
   covering a reused transaction id). A ledger without references gives byte-identical output.
+- **Transaction orders.** A transaction may name the retailer orders it paid for, as references
+  only: one `external_ref` row each (`entity_type='txn'`, `system='order'`, the owner's source
+  name in `ref_kind`, the retailer's order id in `ref_value`), with no migration, no note and no
+  order contents. Several orders may be on one transaction and one order on several transactions
+  (a charge per shipment, a later refund). The source is trimmed and lower-cased, at most 32
+  characters matching `[a-z0-9][a-z0-9._-]*`, with no run of 9 or more digits. The order id is
+  trimmed, at most 64 characters with no control or format characters, keeps its case (ids differing
+  in case are different orders) and is stored as plain text; many ids are long digit runs, so only
+  a run of 13 or more digits (card-number length) is refused. That rule sees unbroken runs only: a
+  card number typed with separators is not caught. No engine refusal echoes the source or the id.
+  The transaction itself never changes, and nothing can tell whether an order belongs to it, so
+  the owner confirms each pairing first (`AGENTS.md`, "Documenting a transaction"). `pf txn
+  record-order --txn ID --source NAME --order ID` (MCP `txn_record_order`) records one, and again
+  is a no-op (`unchanged`); `pf txn detach-order` with the same arguments (CLI-only) removes
+  exactly that reference, and an absent one is refused. The schema does not check that an `order`
+  reference names an existing transaction, so both check and write inside one `BEGIN IMMEDIATE`;
+  trigger `txn_references_removed` (017) deletes the references with their transaction. No
+  snapshot is taken. `pf txn lookup --source NAME --order ID` (MCP `txn_lookup`) lists the
+  transactions holding an order; a lookup takes `--sha256` or that pair, and both, neither or half
+  a pair is an error (exit 1). A transaction row carries `orders` (`source`, `order`) only when it
+  has some, `pf txn list`, `show` and `lookup` print each as an `order <source> <id>` line, and `pf
+  txn list|count --has-order` (MCP `has_order`) keeps only transactions with one.
 
 ## Conventions (enforced in the schema where SQLite can)
 
@@ -1135,10 +1157,10 @@ intact, so recovering from a wrong import no longer means restoring a whole snap
   `transfer_link` and `transfer_dismissal` rows; the batch's `balance_snapshot` rows (a
   statement balance, or an investment import's market value); every `external_ref` row on a
   removed transaction, the batch (its FilingCabinet reference) or a removed balance, with the
-  `txn_document_note` rows on those references (a receipt is not a refusal reason: it goes
-  without `--force`); and the `import_batch` row itself. Rows of other batches, and the
-  account (with its fingerprint binding), are never touched. Rule categories and rule tags are
-  derived data and go with their rows.
+  `txn_document_note` rows on those references (a receipt or a retailer order is not a refusal
+  reason: it goes without `--force`); and the `import_batch` row itself. Rows of other batches,
+  and the account (with its fingerprint binding), are never touched. Rule categories and rule tags
+  are derived data and go with their rows.
 - **Refusals.** Without `--force` the revert is refused, naming each reason and its txn ids,
   when a batch transaction carries an owner edit (a manual category, a note, an owner
   override, a manual tag, parts) or is in a transfer link or dismissal. `--force` removes them with
@@ -1171,7 +1193,9 @@ batch pointing at them through `external_ref` (by sha256) rather than copying by
 `external_ref (entity_type, entity_id, system, ref_kind, ref_value)`, unique across all five,
 lets any local row reference a record in another app (`system` = `filingcabinet`, `pemr`, ...;
 `ref_kind` = `sha256`, `document_id`, ...) without a schema change per app. It is polymorphic,
-so it has no foreign key. FilingCabinet references sit on import batches (the statement file)
-and on `manual` / `backfill` balance snapshots (the document a balance was read from; see
-"Balance snapshots"). Details and the verified facts about each sibling:
+so it has no foreign key. FilingCabinet references sit on import batches (the statement file),
+on `manual` / `backfill` balance snapshots (the document a balance was read from; see
+"Balance snapshots") and on transactions (a receipt). Retailer orders on transactions use the
+same table with `system='order'`, which is not an app (see "Categories and rules", transaction
+orders). Details and the verified facts about each sibling:
 [Architecture_Integrations.md](Architecture_Integrations.md).

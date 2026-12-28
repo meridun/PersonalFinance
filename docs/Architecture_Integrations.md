@@ -1,9 +1,9 @@
 # Architecture — Integrations
 
 How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches, on hand-entered or backfilled balances and on transactions are built; this page
-records the seam and the facts it was designed against (verified against the sibling repos on
-2026-12-03).
+import batches, on hand-entered or backfilled balances and on transactions, and the retailer
+order references on transactions, are built; this page records the seam and the facts it was
+designed against (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
 
@@ -18,6 +18,13 @@ PersonalFinance stores **references only**, never another app's bytes or records
 The OFX importer also uses the seam internally: an account's statement-account fingerprint is
 an `external_ref` with `system='ofx'`, `ref_kind='acct_fingerprint'` (see
 [Architecture.md](Architecture.md#ingest)).
+
+A retailer order on a transaction uses it too, with `system='order'`. That is not a sibling app:
+`ref_kind` is the owner's own short name for the retailer (lower case) and `ref_value` the
+retailer's order id. Nothing is fetched and no order contents are stored. Record with `pf txn
+record-order` (MCP `txn_record_order`), look up with `pf txn lookup --source NAME --order ID` (MCP
+`txn_lookup`), correct with the CLI-only `pf txn detach-order`; the rules are in
+[Architecture.md](Architecture.md#categories-and-rules), "Transaction orders".
 
 ## Cross-tool contract
 

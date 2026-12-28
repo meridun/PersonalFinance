@@ -4,7 +4,7 @@ Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
-lookup, transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
+record-order|detach-order|lookup, transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed|revert, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
@@ -654,6 +654,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
     for t in rows:
         print(_txn_line(t))
         _print_documents(t.get("documents", []), "    ")
+        _print_orders(t.get("orders", []), "    ")
     if total is not None and args.offset + len(rows) < total:
         print(f"showing {args.offset + 1}-{args.offset + len(rows)} of {total} "
               "(truncated; use --limit/--offset)")
@@ -682,6 +683,8 @@ def _add_txn_filter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--has-parts", action="store_true", help="only transactions with parts")
     p.add_argument("--has-receipt", action="store_true",
                    help="only transactions with a FilingCabinet document (a receipt)")
+    p.add_argument("--has-order", action="store_true",
+                   help="only transactions with a retailer order")
 
 
 def _txn_filters(args: argparse.Namespace) -> dict:
@@ -689,7 +692,7 @@ def _txn_filters(args: argparse.Namespace) -> dict:
             "until": args.until, "uncategorized": args.uncategorized,
             "category": args.category, "include_children": args.include_children,
             "tag": args.tag, "has_note": args.has_note, "has_parts": args.has_parts,
-            "has_receipt": args.has_receipt}
+            "has_receipt": args.has_receipt, "has_order": args.has_order}
 
 
 def _cmd_txn_count(args: argparse.Namespace) -> int:
@@ -753,6 +756,7 @@ def _cmd_txn_show(args: argparse.Namespace) -> int:
     if not t["parts"]:
         print("  no parts")
     _print_documents(t.get("documents", []), "    ")
+    _print_orders(t.get("orders", []), "    ")
     return 0
 
 
@@ -825,10 +829,40 @@ def _cmd_txn_detach_filed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_txn_record_order(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.record_txn_order(conn, txn_id=args.txn, source=args.source,
+                                         order=args.order)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = "recorded" if result["status"] == "recorded" else "already recorded:"
+    print(f"{verb} txn #{result['txn_id']} {_order_text(result)}")
+    return 0
+
+
+def _cmd_txn_detach_order(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.detach_txn_order(conn, txn_id=args.txn, source=args.source,
+                                         order=args.order)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {_order_text(result)} from txn #{result['txn_id']}")
+    return 0
+
+
 def _cmd_txn_lookup(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
-        rows = ledger.lookup_transactions(conn, sha256=args.sha256)
+        rows = ledger.lookup_transactions(conn, sha256=args.sha256, source=args.source,
+                                          order=args.order)
     finally:
         conn.close()
     if args.json:
@@ -840,6 +874,7 @@ def _cmd_txn_lookup(args: argparse.Namespace) -> int:
     for t in rows:
         print(_txn_line(t))
         _print_documents(t.get("documents", []), "    ")
+        _print_orders(t.get("orders", []), "    ")
     return 0
 
 
@@ -1482,6 +1517,16 @@ def _print_documents(documents: list[dict], indent: str) -> None:
         print(f"{indent}filed {d['sha256']}{note}")
 
 
+def _order_text(o: dict) -> str:
+    """``order <source> <id>``."""
+    return sanitize_text(f"order {o['source']} {o['order']}")
+
+
+def _print_orders(orders: list[dict], indent: str) -> None:
+    for o in orders:
+        print(f"{indent}{_order_text(o)}")
+
+
 def _print_balance(s: dict) -> None:
     batch = f"  batch #{s['import_batch_id']}" if s["import_batch_id"] is not None else ""
     print(f"{s['as_of']}  {sanitize_text(s['account'])}  "
@@ -1950,7 +1995,8 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--clear", action="store_true", help="remove the note")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_set_note)
-    p = txn_sub.add_parser("show", help="one transaction, its parts and its documents")
+    p = txn_sub.add_parser("show", help="one transaction, its parts, its documents and "
+                           "its orders")
     p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_show)
@@ -1990,9 +2036,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sha256", required=True, help="the recorded document's sha256")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_detach_filed)
-    p = txn_sub.add_parser("lookup", help="the transactions a FilingCabinet document is recorded "
-                           "against, by its sha256")
-    p.add_argument("--sha256", required=True, help="a FilingCabinet document's sha256")
+    p = txn_sub.add_parser(
+        "record-order", help="record a retailer order (a source name and the retailer's order id) "
+        "against one transaction; the transaction never changes")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--source", required=True, metavar="NAME",
+                   help="your own short name for the retailer: at most 32 letters, digits, '.', "
+                   "'_' or '-', any case, starting with a letter or digit, no run of 9 or more "
+                   "digits")
+    p.add_argument("--order", required=True, metavar="ID",
+                   help="the retailer's order id, case kept: at most 64 characters, no control "
+                   "characters, no run of 13 or more digits (a card number); quote an id with "
+                   "spaces")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_record_order)
+    p = txn_sub.add_parser(
+        "detach-order", help="remove one retailer order from a transaction; the transaction and "
+        "its other orders are kept")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--source", required=True, metavar="NAME", help="the recorded source name")
+    p.add_argument("--order", required=True, metavar="ID", help="the recorded order id")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_detach_order)
+    p = txn_sub.add_parser("lookup", help="the transactions a FilingCabinet document (--sha256) "
+                           "or a retailer order (--source with --order) is recorded against")
+    p.add_argument("--sha256", help="a FilingCabinet document's sha256")
+    p.add_argument("--source", metavar="NAME", help="an order's source name (needs --order)")
+    p.add_argument("--order", metavar="ID", help="an order id (needs --source)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_lookup)
 

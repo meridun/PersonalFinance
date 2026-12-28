@@ -1,7 +1,8 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
 per-transaction owner override, manual transaction categories, transaction tags,
 owner-written transaction notes, transaction parts, transaction documents (FilingCabinet
-references) and the CLI-only import batch revert."""
+references), transaction orders (retailer order references) and the CLI-only import batch
+revert."""
 
 from __future__ import annotations
 
@@ -20,6 +21,14 @@ TXN_NOTE_MAX_CHARS = 200
 # A run of ACCOUNT_DIGITS or more decimal digits (any script, so full-width digits count too)
 # looks like an account or card number and is never stored in a note.
 _NOTE_DIGIT_RUN = re.compile(rf"\d{{{ACCOUNT_DIGITS},}}")
+# Transaction orders (docs/Architecture.md, "Transaction orders"): an `external_ref` row with
+# this system, the owner's source name in `ref_kind` and the retailer's order id in `ref_value`.
+ORDER_SYSTEM = "order"
+ORDER_SOURCE_MAX_CHARS = 32
+ORDER_ID_MAX_CHARS = 64
+ORDER_ID_DIGITS = 13  # an unbroken run this long is card-number length; many order ids have 9-12
+_ORDER_ID_DIGIT_RUN = re.compile(rf"\d{{{ORDER_ID_DIGITS},}}")
+_ORDER_SOURCE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 # Transaction parts (016_txn_part; docs/Architecture.md, "Transaction parts").
 MAX_TXN_PARTS = 500
 PART_LABEL_MAX_CHARS = TXN_NOTE_MAX_CHARS
@@ -52,6 +61,7 @@ def list_transactions(
     has_note: bool = False,
     has_parts: bool = False,
     has_receipt: bool = False,
+    has_order: bool = False,
 ) -> list[dict]:
     """Transactions, newest first (``posted_on`` then ``txn_id``, both descending).
 
@@ -67,11 +77,13 @@ def list_transactions(
     only rows in exactly that category, or with ``include_children`` also in its descendants.
     ``tag`` (an existing tag name, any case) keeps only rows carrying that tag; it combines with
     every other filter. ``has_note`` keeps only rows with a note; ``has_parts`` only rows with
-    parts; ``has_receipt`` only rows with a FilingCabinet document. Each row also has ``note``
-    (the owner-written note, or None) and ``tags``: ``[{"name", "source", "rule"}]`` by name.
+    parts; ``has_receipt`` only rows with a FilingCabinet document; ``has_order`` only rows with
+    a retailer order. Each row also has ``note`` (the owner-written note, or None) and
+    ``tags``: ``[{"name", "source", "rule"}]`` by name.
     A row whose transaction has parts also has ``parts`` (see :func:`get_transaction`); a row
     without parts has no ``parts`` key at all. In the same way only a row whose transaction has
-    FilingCabinet documents has ``documents``: ``[{"sha256", "note"}]`` in record order.
+    FilingCabinet documents has ``documents``: ``[{"sha256", "note"}]`` in record order, and
+    only one with retailer orders has ``orders``: ``[{"source", "order"}]`` in record order.
 
     The ``category`` (with ``include_children``) and ``tag`` filters also match through parts:
     a transaction matches when its own category or tags match or any part's do (a part's tags
@@ -86,10 +98,12 @@ def list_transactions(
     where, params, match = _txn_where(
         conn, account=account, owner=owner, since=since, until=until,
         uncategorized=uncategorized, category=category, include_children=include_children,
-        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt)
+        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt,
+        has_order=has_order)
     sql = _TXN_SELECT + where + _TXN_ORDER + " LIMIT ? OFFSET ?"
     rows = [_txn_row(row) for row in conn.execute(sql, (*params, limit, offset)).fetchall()]
-    rows = _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, rows)))
+    rows = _attach_orders(conn, _attach_documents(
+        conn, _attach_parts(conn, _attach_tags(conn, rows))))
     if match["category_ids"] is not None or match["tag_id"] is not None:
         _matched_parts(conn, rows, **match)
     return rows
@@ -109,6 +123,7 @@ def count_transactions(
     has_note: bool = False,
     has_parts: bool = False,
     has_receipt: bool = False,
+    has_order: bool = False,
 ) -> int:
     """The number of transactions matching the :func:`list_transactions` filters: always the
     number of rows it returns with the same filters and no limit. Invalid filters are refused
@@ -117,7 +132,8 @@ def count_transactions(
     where, params, _ = _txn_where(
         conn, account=account, owner=owner, since=since, until=until,
         uncategorized=uncategorized, category=category, include_children=include_children,
-        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt)
+        tag=tag, has_note=has_note, has_parts=has_parts, has_receipt=has_receipt,
+        has_order=has_order)
     return conn.execute("SELECT COUNT(*) " + _TXN_FROM + where, params).fetchone()[0]
 
 
@@ -135,6 +151,7 @@ def _txn_where(
     has_note: bool,
     has_parts: bool,
     has_receipt: bool,
+    has_order: bool,
 ) -> tuple[str, list, dict]:
     """Validate the transaction filters and build ``(" WHERE ..." or "", params, match)``
     over :data:`_TXN_FROM`; shared by the list and the count so they never disagree. The
@@ -192,6 +209,9 @@ def _txn_where(
     if has_receipt:
         where.append(_HAS_RECEIPT)
         params += [FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND]
+    if has_order:
+        where.append(_HAS_ORDER)
+        params.append(ORDER_SYSTEM)
     return (" WHERE " + " AND ".join(where) if where else ""), params, match
 
 
@@ -206,6 +226,10 @@ _HAS_PARTS = "EXISTS (SELECT 1 FROM txn_part p WHERE p.txn_id = t.txn_id)"
 # The transaction has a FilingCabinet document (two bound parameters: system and ref kind).
 _HAS_RECEIPT = ("EXISTS (SELECT 1 FROM external_ref r WHERE r.entity_type = 'txn' "
                 "AND r.entity_id = t.txn_id AND r.system = ? AND r.ref_kind = ?)")
+
+# The transaction has a retailer order, of any source (one bound parameter: the system).
+_HAS_ORDER = ("EXISTS (SELECT 1 FROM external_ref r WHERE r.entity_type = 'txn' "
+              "AND r.entity_id = t.txn_id AND r.system = ?)")
 
 # The ids of a category and its descendants (one bound parameter: the category id).
 _SUBTREE = (
@@ -315,6 +339,28 @@ def _attach_documents(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
     return rows
 
 
+def _attach_orders(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """Set ``orders`` (``[{"source", "order"}]``, in record order) in place on each row whose
+    transaction holds retailer orders, and on no other; returns ``rows``. One query per 500
+    ids."""
+    found: dict[int, list[dict]] = {}
+    ids = list(dict.fromkeys(r["txn_id"] for r in rows))
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute(
+            "SELECT entity_id, ref_kind, ref_value FROM external_ref "
+            "WHERE entity_type = 'txn' AND system = ? "
+            f"AND entity_id IN ({marks}) ORDER BY external_ref_id", (ORDER_SYSTEM, *chunk),
+        ):
+            found.setdefault(row["entity_id"], []).append(
+                {"source": row["ref_kind"], "order": row["ref_value"]})
+    for r in rows:
+        if r["txn_id"] in found:
+            r["orders"] = found[r["txn_id"]]
+    return rows
+
+
 def _matched_parts(conn: sqlite3.Connection, rows: list[dict], *,
                    category_ids: list[int] | None, tag_id: int | None) -> None:
     """Set ``matched_parts`` in place on each row that has ``parts``: the positions (sorted)
@@ -344,8 +390,9 @@ def _matched_parts(conn: sqlite3.Connection, rows: list[dict], *,
 
 
 def _row(conn: sqlite3.Connection, txn_id: int) -> dict:
-    return _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, [_txn_row(
-        conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())])))[0]
+    return _attach_orders(conn, _attach_documents(conn, _attach_parts(conn, _attach_tags(
+        conn, [_txn_row(conn.execute(
+            _TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone())]))))[0]
 
 
 def transaction_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, dict]:
@@ -523,15 +570,15 @@ def set_txn_tags(conn: sqlite3.Connection, *, txn_ids: list[int], add: list[str]
 
 def get_transaction(conn: sqlite3.Connection, *, txn_id: int) -> dict:
     """One transaction in the :func:`list_transactions` row shape, with ``parts`` always set
-    (``[]`` when it has none) and ``documents`` only when it has some. An unknown id raises
-    ``ValueError``."""
+    (``[]`` when it has none) and ``documents`` and ``orders`` only when it has some. An
+    unknown id raises ``ValueError``."""
     db.require_migrated(conn)
     txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
     row = conn.execute(_TXN_SELECT + " WHERE t.txn_id = ?", (txn_id,)).fetchone()
     if row is None:
         raise ValueError(f"no transaction #{txn_id} - see `pf txn list`")
-    return _attach_documents(
-        conn, _attach_parts(conn, _attach_tags(conn, [_txn_row(row)]), always=True))[0]
+    return _attach_orders(conn, _attach_documents(
+        conn, _attach_parts(conn, _attach_tags(conn, [_txn_row(row)]), always=True)))[0]
 
 
 def txn_ids_with_parts(conn: sqlite3.Connection, txn_ids: list[int]) -> set[int]:
@@ -867,17 +914,146 @@ def detach_txn_document(conn: sqlite3.Connection, *, txn_id: int, sha256: str) -
     return {**row, "sha256": sha, "document_note": ref["note"]}
 
 
-def lookup_transactions(conn: sqlite3.Connection, *, sha256: str) -> list[dict]:
-    """Read-only: every transaction holding the FilingCabinet document ``sha256``, in the
-    :func:`list_transactions` row shape and order, with no limit. ``[]`` when none does; a
-    malformed hash raises ``ValueError``."""
+def lookup_transactions(conn: sqlite3.Connection, *, sha256: str | None = None,
+                        source: str | None = None, order: str | None = None) -> list[dict]:
+    """Read-only: every transaction holding one reference, in the :func:`list_transactions` row
+    shape and order, with no limit. Exactly one form: ``sha256`` (a FilingCabinet document), or
+    ``source`` and ``order`` together (a retailer order); anything else raises ``ValueError``,
+    as does a malformed value. ``[]`` when no transaction holds the reference."""
     db.require_migrated(conn)
-    sha = _normalize_sha256(sha256)
+    by_order = source is not None and order is not None
+    if (sha256 is None) != by_order or (source is None) != (order is None):
+        raise ValueError("look up by sha256, or by source and order together")
+    if by_order:
+        ref = (ORDER_SYSTEM, _clean_order_source(source), _clean_order_id(order))
+    else:
+        ref = (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, _normalize_sha256(sha256))
     rows = [_txn_row(row) for row in conn.execute(
         _TXN_SELECT + " WHERE t.txn_id IN (SELECT entity_id FROM external_ref "
         "WHERE entity_type = 'txn' AND system = ? AND ref_kind = ? AND ref_value = ?)"
-        + _TXN_ORDER, (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha))]
-    return _attach_documents(conn, _attach_parts(conn, _attach_tags(conn, rows)))
+        + _TXN_ORDER, ref)]
+    return _attach_orders(conn, _attach_documents(
+        conn, _attach_parts(conn, _attach_tags(conn, rows))))
+
+
+# --- transaction orders (`external_ref` only, no table of their own) -------------------------
+
+def _clean_order_source(value: object) -> str:
+    """The owner's name for a retailer, trimmed and lower-cased; ``ValueError`` otherwise.
+    Messages never echo it. ASCII is checked first, so no other letter lower-cases into one."""
+    if not isinstance(value, str):
+        raise ValueError("order source must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("order source must not be blank")
+    if len(cleaned) > ORDER_SOURCE_MAX_CHARS:
+        raise ValueError(f"order source is longer than {ORDER_SOURCE_MAX_CHARS} characters")
+    if not cleaned.isascii() or not _ORDER_SOURCE.fullmatch(cleaned.lower()):
+        raise ValueError("order source must be letters a-z, digits, '.', '_' or '-', starting "
+                         "with a letter or digit")
+    if _NOTE_DIGIT_RUN.search(cleaned):
+        raise ValueError(f"order source holds a run of {ACCOUNT_DIGITS} or more digits, which "
+                         "looks like an account or card number")
+    return cleaned.lower()
+
+
+def _clean_order_id(value: object) -> str:
+    """A retailer's order id, trimmed, case kept; ``ValueError`` otherwise. Messages never echo
+    it. Shorter digit runs than :data:`ORDER_ID_DIGITS` are normal in an order id."""
+    if not isinstance(value, str):
+        raise ValueError("order id must be a string")
+    cleaned = accounts.clean_name(value, "order id")
+    if len(cleaned) > ORDER_ID_MAX_CHARS:
+        raise ValueError(f"order id is longer than {ORDER_ID_MAX_CHARS} characters")
+    if _ORDER_ID_DIGIT_RUN.search(cleaned):
+        raise ValueError(f"order id holds a run of {ORDER_ID_DIGITS} or more digits, which "
+                         "looks like a card number")
+    return cleaned
+
+
+def _order_ref(conn: sqlite3.Connection, txn_id: int, source: str, order: str) -> int | None:
+    """The ``external_ref_id`` of the transaction's reference to one order, or None."""
+    row = conn.execute(
+        "SELECT external_ref_id FROM external_ref WHERE entity_type = 'txn' AND entity_id = ? "
+        "AND system = ? AND ref_kind = ? AND ref_value = ?",
+        (txn_id, ORDER_SYSTEM, source, order)).fetchone()
+    return None if row is None else row["external_ref_id"]
+
+
+def record_txn_order(conn: sqlite3.Connection, *, txn_id: int, source: str,
+                     order: str) -> dict:
+    """Record that transaction ``txn_id`` paid for the retailer order ``order`` of ``source``
+    (the owner's own short name for the retailer). A reference only: no order contents are
+    stored, the transaction itself never changes, and nothing here can tell whether the order
+    belongs to it.
+
+    Idempotent: ``status`` is ``recorded`` or ``unchanged`` (already recorded). A bad source or
+    order id and an unknown transaction are refused with nothing recorded, never echoing the
+    source or the id. Checks and writes inside one ``BEGIN IMMEDIATE``: no trigger checks that
+    the transaction exists. Returns the :func:`list_transactions`-shaped row (with ``orders``)
+    plus ``status`` and the stored ``source`` and ``order``.
+    """
+    db.require_migrated(conn)
+    nothing = " - nothing recorded"
+    try:
+        txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+        source, order = _clean_order_source(source), _clean_order_id(order)
+    except ValueError as exc:
+        raise ValueError(f"{exc}{nothing}") from None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            _require_txn(conn, txn_id)
+        except ValueError as exc:
+            raise ValueError(f"{exc}{nothing}") from None
+        status = "unchanged"
+        if _order_ref(conn, txn_id, source, order) is None:
+            conn.execute(
+                "INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
+                "created_at) VALUES ('txn', ?, ?, ?, ?, ?)",
+                (txn_id, ORDER_SYSTEM, source, order, db.utc_now()))
+            status = "recorded"
+        row = _row(conn, txn_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**row, "status": status, "source": source, "order": order}
+
+
+def detach_txn_order(conn: sqlite3.Connection, *, txn_id: int, source: str,
+                     order: str) -> dict:
+    """Remove the retailer order ``order`` of ``source`` from transaction ``txn_id``, inside one
+    ``BEGIN IMMEDIATE``. CLI only (``pf txn detach-order``). The transaction, its other orders
+    and the same order on other transactions are untouched. An unknown transaction and an order
+    it does not hold are refused with nothing detached. Returns the
+    :func:`list_transactions`-shaped row (its remaining ``orders``) plus the removed ``source``
+    and ``order``."""
+    db.require_migrated(conn)
+    nothing = " - nothing detached"
+    try:
+        txn_id = _bounded_int(txn_id, "txn id", 1, MAX_SQLITE_INT)
+        source, order = _clean_order_source(source), _clean_order_id(order)
+    except ValueError as exc:
+        raise ValueError(f"{exc}{nothing}") from None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            _require_txn(conn, txn_id)
+        except ValueError as exc:
+            raise ValueError(f"{exc}{nothing}") from None
+        ref_id = _order_ref(conn, txn_id, source, order)
+        if ref_id is None:
+            raise ValueError(f"that order is not recorded against transaction #{txn_id}{nothing}")
+        conn.execute("DELETE FROM external_ref WHERE external_ref_id = ?", (ref_id,))
+        row = _row(conn, txn_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**row, "source": source, "order": order}
 
 
 def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
@@ -1153,10 +1329,10 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
     dismissal on one of the batch's transactions) refuses with nothing written. The plan is
     recomputed inside ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal.
     The batch row is deleted, so its source file can be imported again and a second revert is
-    unknown. A FilingCabinet document on a batch transaction is not a blocker: the reference and
-    its note go with the transaction. Foreign keys are deferred to the COMMIT (migration 015
-    lets a statement balance go once its batch row is gone); any failure, including a failed
-    COMMIT, rolls everything back.
+    unknown. A FilingCabinet document or a retailer order on a batch transaction is not a blocker:
+    the reference (and a document's note) goes with the transaction. Foreign keys are deferred
+    to the COMMIT (migration 015 lets a statement balance go once its batch row is gone); any
+    failure, including a failed COMMIT, rolls everything back.
     """
     db.require_migrated(conn)
     batch_id = _batch_id(batch_id, " - nothing changed")

@@ -322,7 +322,8 @@ def test_tool_registry_canonical_pin():
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
                                       "txn_set_tags", "balance_record_filed",
-                                      "txn_set_note", "txn_split", "txn_record_filed")
+                                      "txn_set_note", "txn_split", "txn_record_filed",
+                                      "txn_record_order")
     assert mcp_server.TOOL_NAMES == mcp_server.READ_ONLY_TOOLS + mcp_server.WRITE_TOOLS
     assert len(set(mcp_server.TOOL_NAMES)) == len(mcp_server.TOOL_NAMES)
 
@@ -365,7 +366,11 @@ def test_build_server_registers_exactly_the_declared_tools():
     # A transaction's receipt takes its id, a sha256 and a note only; detaching stays CLI-only.
     assert set(tools["txn_record_filed"].inputSchema["properties"]) == {
         "txn_id", "sha256", "note"}
-    assert set(tools["txn_lookup"].inputSchema["properties"]) == {"sha256"}
+    assert set(tools["txn_lookup"].inputSchema["properties"]) == {"sha256", "source", "order"}
+    # A retailer order takes the transaction id, a source name and the order id only: no note,
+    # no order contents; detaching stays CLI-only.
+    assert set(tools["txn_record_order"].inputSchema["properties"]) == {
+        "txn_id", "source", "order"}
     # Owners are read-only over MCP: listing, owner history, filtering and read-only owner
     # reporting, never adding, renaming, reassigning, owner changes or overrides (those stay
     # CLI-only, like account add).
@@ -373,10 +378,10 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["account_list"].inputSchema["properties"]) == {"owner"}
     assert set(tools["txn_list"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "limit", "offset", "uncategorized", "category",
-        "include_children", "tag", "has_note", "has_parts", "has_receipt"}
+        "include_children", "tag", "has_note", "has_parts", "has_receipt", "has_order"}
     assert set(tools["txn_count"].inputSchema["properties"]) == {
         "account", "owner", "since", "until", "uncategorized", "category", "include_children",
-        "tag", "has_note", "has_parts", "has_receipt"}
+        "tag", "has_note", "has_parts", "has_receipt", "has_order"}
     assert set(tools["account_owner_history"].inputSchema["properties"]) == {"account"}
     assert not any("owner" in name and name not in (
         "owner_list", "account_owner_history", "report_owner_ledger") for name in tools)

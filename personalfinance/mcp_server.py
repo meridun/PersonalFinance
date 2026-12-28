@@ -54,7 +54,7 @@ READ_ONLY_TOOLS = (
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
                "import_batch_record_filed", "txn_set_tags", "balance_record_filed",
-               "txn_set_note", "txn_split", "txn_record_filed")
+               "txn_set_note", "txn_split", "txn_record_filed", "txn_record_order")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -153,6 +153,7 @@ def txn_list(
     has_note: bool = False,
     has_parts: bool = False,
     has_receipt: bool = False,
+    has_order: bool = False,
 ) -> list[dict[str, Any]]:
     """[read] Transactions, newest first. Mirrors ``pf txn list --json``."""
     try:
@@ -163,6 +164,7 @@ def txn_list(
             tag=tag, has_note=_flag(has_note, "has_note"),
             has_parts=_flag(has_parts, "has_parts"),
             has_receipt=_flag(has_receipt, "has_receipt"),
+            has_order=_flag(has_order, "has_order"),
         )
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -181,6 +183,7 @@ def txn_count(
     has_note: bool = False,
     has_parts: bool = False,
     has_receipt: bool = False,
+    has_order: bool = False,
 ) -> dict[str, int]:
     """[read] Number of matching transactions. Mirrors ``pf txn count --json``."""
     try:
@@ -190,6 +193,7 @@ def txn_count(
             include_children=_flag(include_children, "include_children"), tag=tag,
             has_note=_flag(has_note, "has_note"), has_parts=_flag(has_parts, "has_parts"),
             has_receipt=_flag(has_receipt, "has_receipt"),
+            has_order=_flag(has_order, "has_order"),
         )}
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
@@ -292,11 +296,13 @@ def balance_lookup(conn: sqlite3.Connection, sha256: str) -> list[dict[str, Any]
         raise ToolError(str(exc)) from exc
 
 
-def txn_lookup(conn: sqlite3.Connection, sha256: str) -> list[dict[str, Any]]:
-    """[read] The transactions a FilingCabinet document is recorded against, by its sha256;
-    an empty list when there are none. Mirrors ``pf txn lookup --json``."""
+def txn_lookup(conn: sqlite3.Connection, sha256: str | None = None, source: str | None = None,
+               order: str | None = None) -> list[dict[str, Any]]:
+    """[read] The transactions a FilingCabinet document (by its sha256) or a retailer order (by
+    source and order id together) is recorded against; an empty list when there are none.
+    Mirrors ``pf txn lookup --json``."""
     try:
-        return _ledger.lookup_transactions(conn, sha256=sha256)
+        return _ledger.lookup_transactions(conn, sha256=sha256, source=source, order=order)
     except (ValueError, db.DbError) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -599,6 +605,22 @@ def txn_record_filed(txn_id: int, sha256: str, note: str | None = None) -> dict[
         conn.close()
 
 
+def txn_record_order(txn_id: int, source: str, order: str) -> dict[str, Any]:
+    """[write] Record a retailer order (the owner's source name and the retailer's order id)
+    against one transaction; the transaction never changes. Idempotent. Mirrors
+    ``pf txn record-order --json``.
+
+    One reference row, so no snapshot is taken. Stores no order contents.
+    """
+    conn = _connect(readonly=False)
+    try:
+        return _ledger.record_txn_order(conn, txn_id=txn_id, source=source, order=order)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
 def build_server():
     """The FastMCP server with every tool registered under its public name."""
     try:
@@ -664,23 +686,25 @@ def build_server():
         has_note: StrictBool = False,
         has_parts: StrictBool = False,
         has_receipt: StrictBool = False,
+        has_order: StrictBool = False,
     ) -> list[dict]:
         """Ledger transactions, newest first; amounts are integer minor units (cents).
         Each row names its account and its owner (the account's owner on the posting date,
         unless owner_overridden is true), its category path with category_source
         (manual, rule or null) and category_rule, its tags (name, source, rule) and its
         owner-written note (or null), parts only when itemized, and documents (the sha256
-        and note of each FilingCabinet document, such as a receipt) only when it has some.
+        and note of each FilingCabinet document, such as a receipt) and orders (the source
+        and order id of each retailer order) only when it has some.
         Filter by account, owner, dates, uncategorized, a category path (include_children for
-        its subcategories), a tag name, has_note, has_parts or has_receipt (only rows with
-        documents). The category and tag filters also
+        its subcategories), a tag name, has_note, has_parts, has_receipt (only rows with
+        documents) or has_order (only rows with orders). The category and tag filters also
         match a transaction's parts (a row with parts then has matched_parts, the positions
         of the matching parts; [] when only the transaction itself matched), and
         uncategorized treats an itemized transaction as categorized. Returns at most limit
         rows (default 100, max 1000; page with offset): use txn_count for the exact total."""
         return _run(lambda conn: txn_list(conn, account, since, until, limit, offset, owner,
                                           uncategorized, category, include_children, tag,
-                                          has_note, has_parts, has_receipt))
+                                          has_note, has_parts, has_receipt, has_order))
 
     @server.tool(name="txn_count", annotations=ro)
     def txn_count_tool(
@@ -695,13 +719,14 @@ def build_server():
         has_note: StrictBool = False,
         has_parts: StrictBool = False,
         has_receipt: StrictBool = False,
+        has_order: StrictBool = False,
     ) -> dict:
         """The exact number of ledger transactions matching any combination of the txn_list
-        filters (has_parts and has_receipt included), independent of paging (limit and offset):
-        {"total": N}."""
+        filters (has_parts, has_receipt and has_order included), independent of paging (limit
+        and offset): {"total": N}."""
         return _run(lambda conn: txn_count(conn, account, since, until, owner, uncategorized,
                                            category, include_children, tag, has_note,
-                                           has_parts, has_receipt))
+                                           has_parts, has_receipt, has_order))
 
     @server.tool(name="tag_list", annotations=ro)
     def tag_list_tool() -> list[dict]:
@@ -822,13 +847,17 @@ def build_server():
         return _run(lambda conn: balance_lookup(conn, sha256))
 
     @server.tool(name="txn_lookup", annotations=ro)
-    def txn_lookup_tool(sha256: StrictStr) -> list[dict]:
-        """The transactions a FilingCabinet document (such as a receipt) is recorded against,
-        by the document's sha256, newest first, in the txn_list row shape: each row's
-        documents lists every document it holds (sha256 and note). An empty list when no
-        transaction holds the reference. A statement file's reference is on its import batch
-        (import_batch_lookup), a balance's on the balance (balance_lookup)."""
-        return _run(lambda conn: txn_lookup(conn, sha256))
+    def txn_lookup_tool(sha256: StrictStr | None = None, source: StrictStr | None = None,
+                        order: StrictStr | None = None) -> list[dict]:
+        """The transactions a reference is recorded against. Pass exactly one form: sha256
+        (a FilingCabinet document, such as a receipt), or source and order together (a
+        retailer order: the owner's source name in any case, and the order id as text, case
+        exact). Newest first, in the txn_list row shape: each row's documents lists every
+        document it holds (sha256 and note) and its orders every order (source and order).
+        An empty list when no transaction holds the reference. A statement file's reference is
+        on its import batch (import_batch_lookup), a balance's on the balance
+        (balance_lookup)."""
+        return _run(lambda conn: txn_lookup(conn, sha256, source, order))
 
     @server.tool(name="paths", annotations=ro)
     def paths_tool() -> dict:
@@ -906,7 +935,7 @@ def build_server():
                               category: StrictStr | None = None) -> list[dict]:
         """Set the category (an existing path) of up to 500 transactions as a manual choice,
         or clear it with category=null; all or nothing. A returned row carries documents
-        when the transaction has some. Only for assignments the owner approved."""
+        and orders when the transaction has some. Only for assignments the owner approved."""
         return txn_set_category(txn_ids, category)
 
     @server.tool(name="import_batch_record_filed", annotations={"readOnlyHint": False,
@@ -928,8 +957,8 @@ def build_server():
         """Add existing tags to (as a manual choice) and/or remove tags from up to 500
         transactions; all or nothing, and the category is never changed. Never creates a
         tag: only the owner adds tags, with the CLI. A removed tag that a rule still
-        matches comes back on the next categorize. A returned row carries documents when the
-        transaction has some. Only for changes the owner approved."""
+        matches comes back on the next categorize. A returned row carries documents and
+        orders when the transaction has some. Only for changes the owner approved."""
         return txn_set_tags(txn_ids, add, remove)
 
     @server.tool(name="balance_record_filed", annotations={"readOnlyHint": False,
@@ -955,7 +984,7 @@ def build_server():
         note=null. A note is at most 200 characters, with no control or format characters
         and no run of 9 or more digits (an account or card number is never stored). It
         never changes the category, tags, owner or amount. The returned row carries
-        documents when the transaction has some. Only for text the owner approved."""
+        documents and orders when the transaction has some. Only for text the owner approved."""
         return txn_set_note(txn_id, note)
 
     @server.tool(name="txn_split", annotations={"readOnlyHint": False,
@@ -990,6 +1019,21 @@ def build_server():
         is the owner's, with the CLI (`pf txn detach-filed`). Records a reference only: it
         never reads, moves or deletes a file."""
         return txn_record_filed(txn_id, sha256, note)
+
+    @server.tool(name="txn_record_order", annotations={"readOnlyHint": False,
+                                                       "destructiveHint": False,
+                                                       "idempotentHint": True})
+    def txn_record_order_tool(txn_id: StrictInt, source: StrictStr, order: StrictStr) -> dict:
+        """Record that a retailer order was paid by one transaction. Call it only for a
+        transaction and order the owner approved: nothing here can check that the order
+        belongs to the transaction. source is the owner's own short name for the retailer
+        (reuse the name already in use; case is ignored; at most 32 letters, digits, '.', '_'
+        or '-', no run of 9 or more digits). order is the retailer's order id as text, never a
+        number, case kept (at most 64 characters, no control or format characters, no run of
+        13 or more digits). No order contents are stored. The transaction never changes, and
+        recording the same order again is a no-op. Removing a reference is the owner's, with
+        the CLI (`pf txn detach-order`)."""
+        return txn_record_order(txn_id, source, order)
 
     return server
 
