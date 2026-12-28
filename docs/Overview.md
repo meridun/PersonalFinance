@@ -41,6 +41,8 @@ statement formats as a backstop.
 ## Where to go next
 
 - [Architecture.md](Architecture.md) — data model, conventions, posture, seams
+- [Development_InstallAdoption.md](Development_InstallAdoption.md) — set up a private install
+  where an agent operates the app
 - [Development_AgenticSDLC.md](Development_AgenticSDLC.md) — the issue-driven pipeline this repo
   is built with
 - [Documentation.md](Documentation.md) — L3 doc governance

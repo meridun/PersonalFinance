@@ -48,4 +48,6 @@ process.
   (worked `gh-issue` profile); the label taxonomy lives in `sdlc/bindings/gh-issue/labels.md`
 - `Development_WorkLoop.md` — draft: the minimal seven-step loop for agent-driven work that is
   not software development; the rules and blank profile it explains are in `workloop/`
+- [Development_InstallAdoption.md](Development_InstallAdoption.md) — setting up a private install
+  where an agent operates the app; the profile template it fills is `install/PROFILE.md`
 - `Development_TokenTools.md` — vtk/graphify setup notes, if adopted
