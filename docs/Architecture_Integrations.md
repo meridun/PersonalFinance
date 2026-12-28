@@ -52,7 +52,8 @@ Verified facts:
 
 - FilingCabinet identifies a document by **`sha256`** (`TEXT UNIQUE NOT NULL`), with an integer
   `document_id` primary key.
-- It exposes CLI `fc find` / `fc status` and MCP tools `find` / `status` / `dupes`.
+- It exposes CLI `fc find` / `fc status` / `fc locate` / `fc export` and MCP tools `find` /
+  `status` / `dupes` / `locate` (`locate` and `export` verified on 2026-12-28).
 
 Design: PersonalFinance stores the document's sha256 in `external_ref`
 (`system='filingcabinet'`, `ref_kind='sha256'`) — on an `import_batch` for a PDF statement, on
@@ -72,12 +73,13 @@ Status: **built for import batches, balance snapshots and transactions**.
 - **Lookup:** `pf batch lookup --batch N | --sha256 HEX` (MCP `import_batch_lookup`) traces a
   batch to its document and a document to its batch. A sha256 matches only a recorded
   reference, never the bare file hash.
-- **Resolve a sha256 to a path** (planned, not yet built). FilingCabinet's export manifest
+- **Resolve a sha256 to a path.** FilingCabinet's export manifest
   ([meridun/FilingCabinet#39](https://github.com/meridun/FilingCabinet/issues/39)) and its
   `locate <sha256>` lookup
   ([meridun/FilingCabinet#40](https://github.com/meridun/FilingCabinet/issues/40)) are the
-  supported ways to turn a stored sha256 into a document's current path. Until they land, the
-  agent resolves it with FilingCabinet's own `find`.
+  supported ways to turn a stored sha256 into a document's current path. `found: true` from
+  `locate` does not promise a file: every path can be marked missing. The agent runs them; the
+  engine calls neither.
 - **Order:** confirm filed by hash in FilingCabinet, record the reference, and only then clear
   the file from the inbox ([AGENTS.md](../AGENTS.md#filing-imported-statement-files)). The app
   never reads, moves or deletes inbox files for this.

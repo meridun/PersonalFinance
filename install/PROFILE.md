@@ -66,7 +66,8 @@ or the skill, and it never loosens either. Two places differ from what they say:
   - A rules file change: a categorize dry run before the real one; its listed rows are the evidence.
   - A CSV profile change: an import dry run of a file that uses it.
   - A playbook change: the owner's review of the text.
-  - A FilingCabinet hand-off: FilingCabinet reports a document with exactly the file's sha256.
+  - A FilingCabinet hand-off: the confirmation step of the matching `AGENTS.md` section (the three
+    that the Gate rule slot lists), met in full. A document reported only as found is not verified.
   - A push: the pushed file list is the one approved, with no statement, database or key file in it.
 - **Sinks:** *(fill in)* Where evidence, settled decisions, playbook updates and the install-state
   record are written.

@@ -205,9 +205,17 @@ step runs only after the one before it succeeded:
 
 1. The import succeeded: `imported` or `already_imported` gives the `import_batch_id`, and
    `import_batch_list` gives its `source_sha256`.
-2. Hand the inbox file to FilingCabinet with FilingCabinet's own CLI or MCP tools.
-3. Confirm with FilingCabinet (`find` / `status`) that it holds a document with exactly that
-   sha256.
+2. Hand the inbox file to FilingCabinet with FilingCabinet's own CLI or MCP tools: copy it, do
+   not move it, into FilingCabinet's own inbox and ingest it there, as section 7 of the
+   [interop contract](https://github.com/meridun/FilingCabinet/blob/dev/docs/Architecture_Interop.md)
+   describes.
+3. Confirm that the document store holds a document with exactly that sha256, and that at least
+   one of its paths is not marked missing. That path must be the store's own copy, never the file
+   in PersonalFinance's inbox (`[paths].inbox_dir`) that step 6 removes. In FilingCabinet:
+   `locate <sha256>` (CLI or MCP tool) must return `found: true` and an occurrence whose
+   `missing_since` is `null` and whose `rel_path` is under FilingCabinet's inbox (`[paths].inbox`
+   in FilingCabinet's own `config.toml`). Read the result, not the exit status, which is 0 for an
+   unknown hash too. The full rule is in section 7 of the same contract.
 4. Call `import_batch_record_filed(batch_id, sha256)`.
 5. Call `import_batch_lookup(batch_id)` and check that `filingcabinet_sha256` is set.
 6. Only then remove the file from the inbox.
@@ -225,8 +233,10 @@ read from a document the owner keeps in FilingCabinet: a tax notice, an appraisa
 statement. Record which one, in this order, each step only after the one before succeeded:
 
 1. File the document with FilingCabinet's own CLI or MCP tools.
-2. Confirm with FilingCabinet (`find` / `status`) that it holds a document with exactly that
-   sha256. PersonalFinance never checks the hash against FilingCabinet.
+2. Confirm that the document store holds a document with exactly that sha256, with at least one
+   path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
+   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
+   FilingCabinet.
 3. The owner records the balance with the reference (`pf balance add --account <name> --date
    <YYYY-MM-DD> --amount <amount> --filed <sha256> [--note <text>]`), or, for a balance
    already stored, call `balance_record_filed(account, as_of, sha256, note=...)` (`source`
@@ -249,8 +259,10 @@ succeeded:
    engine can detect a wrong pairing. One approval covers only the pairs shown; a changed
    transaction, document or note needs a new one.
 2. File the document with FilingCabinet's own CLI or MCP tools.
-3. Confirm with FilingCabinet (`find` / `status`) that it holds a document with exactly that
-   sha256. PersonalFinance never checks the hash against FilingCabinet.
+3. Confirm that the document store holds a document with exactly that sha256, with at least one
+   path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
+   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
+   FilingCabinet.
 4. Call `txn_record_filed(txn_id, sha256, note=...)` with exactly what the owner approved.
 5. Check with `txn_lookup(sha256)` that the transaction is listed.
 
