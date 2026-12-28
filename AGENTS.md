@@ -28,8 +28,8 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `account_owner_history` | read | one account's owners over time, oldest first; `effective_from` is null for the initial period (`pf account owner-history`) |
 | `category_list` | read | categories in tree order: `path` (levels joined by `:`), kind, parent and directly assigned transaction count (`pf category list`) |
 | `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
-| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), `tags` (`name`, `source`, `rule`), the owner-written `note` (or null) and, only when the transaction is itemized, `parts` (`position`, `amount_minor`, `category`, `label`, `tags`), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`), `tag`, `has_note` or `has_parts`; `category` and `tag` also match an itemized transaction's parts (its row then carries `matched_parts`, the matching part positions, `[]` when only the transaction itself matched) and `uncategorized` treats an itemized transaction as categorized; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
-| `txn_count` | read | `{"total": N}`: the exact number of transactions matching the same filters as `txn_list` (account, owner, dates, `uncategorized`, `category` plus `include_children`, `tag`, `has_note`, `has_parts`), ignoring paging (`pf txn count`) |
+| `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), `tags` (`name`, `source`, `rule`), the owner-written `note` (or null) and, only when the transaction is itemized, `parts` (`position`, `amount_minor`, `category`, `label`, `tags`) and, only when it has some, `documents` (the `sha256` and `note` of each FilingCabinet document recorded against it, such as a receipt), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`), `tag`, `has_note`, `has_parts` or `has_receipt` (only transactions with `documents`); `category` and `tag` also match an itemized transaction's parts (its row then carries `matched_parts`, the matching part positions, `[]` when only the transaction itself matched) and `uncategorized` treats an itemized transaction as categorized; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
+| `txn_count` | read | `{"total": N}`: the exact number of transactions matching the same filters as `txn_list` (account, owner, dates, `uncategorized`, `category` plus `include_children`, `tag`, `has_note`, `has_parts`, `has_receipt`), ignoring paging (`pf txn count`) |
 | `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference; when one document is linked to several batches (one per account), pass `account` to choose one, or the lookup refuses and names each (`pf batch lookup`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm`; pairs the owner dismissed as not a transfer (`pf transfer dismiss`) are left out (`pf transfer candidates`) |
@@ -39,16 +39,18 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `report_owner_ledger` | read | linked transfers between different derived owners (`kind: transfer`) and the balance carried at each owner change (`kind: carried`), with a running balance per owner pair and currency (`pf report owner-ledger`) |
 | `report_net_worth` | read | per account the latest recorded balance on or before `as_of` (default today), with that balance's own date, source and `age_days`; subtotals per account group and a total per currency (never summed across currencies; debts negative and summed signed; same date: statement, then manual, then backfill; closed accounts left out); a `series` at each month or quarter end (`every`, from `from_date`) or at each date with a balance; `owner` filters by the owner on each date, and `household` (owner names) makes up the total while other owners are shown separately; each account is flagged `stale` when its balance is more than `stale_days` (default 45) days old, and `reconciliation` lists pairs of consecutive balances that the transactions in between (linked transfers included) do not explain, skipping investment, retirement and valuation-only accounts; a pair whose difference equals rows dated within 3 days of one or both of its dates (one unique combination) carries `explained_by` naming them, a possible timing effect (`pf report net-worth`) |
 | `balance_lookup` | read | the stored balances a FilingCabinet document backs, by its `sha256`: account, date, source (`manual` or `backfill`), amount and each balance's `documents` (sha256 and note); an error when none does, naming an import batch that holds the reference instead (`pf balance lookup`) |
+| `txn_lookup` | read | the transactions a FilingCabinet document (such as a receipt) is recorded against, by its `sha256`, newest first, as `txn_list` rows with their `documents`; an empty list when there are none (`pf txn lookup`) |
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download, or an investment account's older statements (rows carry an `investment` action, `market_value` records the statement value); the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed; a dry run also lists each row whose category or rule tags would change (`rows`, at most 200, `rows_truncated`) (`pf categorize`) |
-| `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing (`pf txn set-category`) |
+| `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing; a returned row carries `documents` when the transaction has some (`pf txn set-category`) |
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
-| `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize` (`pf txn set-tags`) |
-| `txn_set_note` | write | set, replace or clear (`note` null) one transaction's owner-written note; at most 200 characters; refused with control or format characters or a run of 9 or more digits; never changes the category, tags, owner or amount (`pf txn set-note`) |
+| `txn_set_tags` | write | add (manual) and/or remove existing tags on up to 500 transactions, all or nothing; never changes the category and never creates a tag; a removed tag a rule still matches comes back on the next `categorize`; a returned row carries `documents` when the transaction has some (`pf txn set-tags`) |
+| `txn_set_note` | write | set, replace or clear (`note` null) one transaction's owner-written note; at most 200 characters; refused with control or format characters or a run of 9 or more digits; never changes the category, tags, owner or amount; the returned row carries `documents` when the transaction has some (`pf txn set-note`) |
 | `txn_split` | write | itemize one transaction: set or replace all of its `parts` at once (each an `amount` as decimal text, a `category` path, an optional `label` and optional existing `tags`), all or nothing; the amounts sum exactly to the transaction's amount; `dry_run` writes nothing and returns the parts and their sum; the transaction's own amount, category, tags and note never change; refused for a confirmed transfer leg and an investment-statement row; removal is CLI-only, with `pf txn unsplit` (`pf txn split`) |
 | `balance_record_filed` | write | attach a FilingCabinet document (by `sha256`, with an optional `note` of at most 200 characters) to a stored `manual` (default) or `backfill` balance of an account on `as_of`; the amount never changes; idempotent, and a different note than the stored one is refused; never reads, moves or deletes a file (`pf balance record-filed`) |
+| `txn_record_filed` | write | record a FilingCabinet document (by `sha256`, with an optional `note` of at most 200 characters, no run of 9 or more digits), such as a receipt, against one transaction, only for a transaction, document and note the owner approved; the transaction never changes; idempotent, and a different note than the stored one is refused; never reads, moves or deletes a file; removal is CLI-only, with `pf txn detach-filed` (`pf txn record-filed`) |
 
 An agent sets a note only for text the owner approved (`txn_set_note`), never one it composed
 or copied from statement text on its own initiative.
@@ -114,6 +116,9 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf txn show` | none | read |
 | `pf txn split` | `txn_split` | gated write |
 | `pf txn unsplit` | none | owner-only |
+| `pf txn record-filed` | `txn_record_filed` | gated write |
+| `pf txn detach-filed` | none | owner-only |
+| `pf txn lookup` | `txn_lookup` | read |
 | `pf transfer candidates` | `transfer_candidates` | read |
 | `pf transfer confirm` | none | owner-only |
 | `pf transfer unlink` | none | owner-only |
@@ -228,6 +233,28 @@ statement. Record which one, in this order, each step only after the one before 
 A balance may name several documents, and one document may back several balances. A wrong
 reference or note is corrected by the owner with `pf balance detach` (CLI-only), then attached
 again. A statement balance's document is its import batch's (see the filing steps above).
+
+## Documenting a transaction
+
+A transaction can name the document its detail came from, such as a receipt the owner keeps in
+FilingCabinet. It is always optional. Record it in this order, each step only after the one before
+succeeded:
+
+1. Find the transaction with `txn_list` and confirm with the owner its `txn_id`, date and amount,
+   which document belongs to it, and the exact note text if there is one. Never pair a receipt
+   with a transaction on your own initiative, however well the amounts match: nothing in the
+   engine can detect a wrong pairing. One approval covers only the pairs shown; a changed
+   transaction, document or note needs a new one.
+2. File the document with FilingCabinet's own CLI or MCP tools.
+3. Confirm with FilingCabinet (`find` / `status`) that it holds a document with exactly that
+   sha256. PersonalFinance never checks the hash against FilingCabinet.
+4. Call `txn_record_filed(txn_id, sha256, note=...)` with exactly what the owner approved.
+5. Check with `txn_lookup(sha256)` that the transaction is listed.
+
+A transaction may name several documents, and one document may back several transactions (one
+receipt paid with two cards). Receipts and parts are independent: a transaction may have either,
+both or neither. A wrong reference or note is corrected by the owner with `pf txn detach-filed`
+(CLI-only), then recorded again.
 
 ## Extraction procedure
 

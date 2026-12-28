@@ -29,10 +29,10 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "extraction"
 SAVINGS_ACCTID = "00005555666677"
 TABLES = ("import_batch", "txn", "txn_tag", "txn_investment", "transfer_link",
           "transfer_dismissal", "balance_snapshot", "external_ref", "balance_document_note",
-          "account", "tag", "category", "owner")
+          "txn_document_note", "account", "tag", "category", "owner")
 REMOVED_TABLES = ("txn", "txn_tag", "txn_part", "txn_part_tag", "txn_investment",
-                  "transfer_link", "transfer_dismissal", "balance_snapshot", "external_ref",
-                  "import_batch")
+                  "transfer_link", "transfer_dismissal", "balance_snapshot", "txn_document_note",
+                  "external_ref", "import_batch")
 BLOCKERS = ("manual_category", "note", "owner_override", "manual_tag", "transfer_link",
             "transfer_dismissal", "parts")
 UNKNOWN = "unknown, or already reverted"

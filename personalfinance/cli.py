@@ -3,8 +3,8 @@
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
-list|show|set-owner|set-category|set-tags|set-note|split|unsplit, transfer
-candidates|confirm|unlink|dismiss|undismiss|list, batch
+list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
+lookup, transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed|revert, balance add|remove|list|backfill|record-filed|detach|lookup, report
 spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
@@ -653,6 +653,7 @@ def _cmd_txn_list(args: argparse.Namespace) -> int:
         return 0
     for t in rows:
         print(_txn_line(t))
+        _print_documents(t.get("documents", []), "    ")
     if total is not None and args.offset + len(rows) < total:
         print(f"showing {args.offset + 1}-{args.offset + len(rows)} of {total} "
               "(truncated; use --limit/--offset)")
@@ -679,13 +680,16 @@ def _add_txn_filter_args(p: argparse.ArgumentParser) -> None:
                    "transaction or any of its parts")
     p.add_argument("--has-note", action="store_true", help="only transactions with a note")
     p.add_argument("--has-parts", action="store_true", help="only transactions with parts")
+    p.add_argument("--has-receipt", action="store_true",
+                   help="only transactions with a FilingCabinet document (a receipt)")
 
 
 def _txn_filters(args: argparse.Namespace) -> dict:
     return {"account": args.account, "owner": args.owner, "since": args.since,
             "until": args.until, "uncategorized": args.uncategorized,
             "category": args.category, "include_children": args.include_children,
-            "tag": args.tag, "has_note": args.has_note, "has_parts": args.has_parts}
+            "tag": args.tag, "has_note": args.has_note, "has_parts": args.has_parts,
+            "has_receipt": args.has_receipt}
 
 
 def _cmd_txn_count(args: argparse.Namespace) -> int:
@@ -748,6 +752,7 @@ def _cmd_txn_show(args: argparse.Namespace) -> int:
         print(_part_line(p, t["currency"]))
     if not t["parts"]:
         print("  no parts")
+    _print_documents(t.get("documents", []), "    ")
     return 0
 
 
@@ -788,6 +793,53 @@ def _cmd_txn_unsplit(args: argparse.Namespace) -> int:
     own = (f"its own category [{sanitize_text(result['category'])}] applies"
            if result["category"] else "it is uncategorized")
     print(f"txn #{result['txn_id']}: {result['removed']} part(s) removed; {own}")
+    return 0
+
+
+def _cmd_txn_record_filed(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.record_txn_document(conn, txn_id=args.txn, sha256=args.sha256,
+                                            note=args.note)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = {"recorded": "recorded", "unchanged": "already recorded:",
+            "note_added": "note added:"}[result["status"]]
+    print(f"{verb} txn #{result['txn_id']} filed {result['sha256']}")
+    return 0
+
+
+def _cmd_txn_detach_filed(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.detach_txn_document(conn, txn_id=args.txn, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {result['sha256']} from txn #{result['txn_id']}")
+    return 0
+
+
+def _cmd_txn_lookup(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = ledger.lookup_transactions(conn, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no transactions")
+        return 0
+    for t in rows:
+        print(_txn_line(t))
+        _print_documents(t.get("documents", []), "    ")
     return 0
 
 
@@ -1898,7 +1950,7 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--clear", action="store_true", help="remove the note")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_set_note)
-    p = txn_sub.add_parser("show", help="one transaction and its parts")
+    p = txn_sub.add_parser("show", help="one transaction, its parts and its documents")
     p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_show)
@@ -1920,6 +1972,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_unsplit)
+    p = txn_sub.add_parser(
+        "record-filed", help="record a FilingCabinet document (by sha256), such as a receipt, "
+        "against one transaction; the transaction never changes")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--sha256", required=True,
+                   help="the document's sha256 as FilingCabinet reports it")
+    p.add_argument("--note", metavar="TEXT",
+                   help="a note on the document: at most 200 characters, no control characters, "
+                   "no run of 9 or more digits (an account or card number)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_record_filed)
+    p = txn_sub.add_parser(
+        "detach-filed", help="remove one FilingCabinet document (and its note) from a "
+        "transaction; the transaction and its other documents are kept")
+    p.add_argument("--txn", required=True, type=int, help="transaction id (see `pf txn list`)")
+    p.add_argument("--sha256", required=True, help="the recorded document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_detach_filed)
+    p = txn_sub.add_parser("lookup", help="the transactions a FilingCabinet document is recorded "
+                           "against, by its sha256")
+    p.add_argument("--sha256", required=True, help="a FilingCabinet document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_lookup)
 
     p_transfer = sub.add_parser("transfer",
                                 help="link the two legs of a transfer between your accounts")

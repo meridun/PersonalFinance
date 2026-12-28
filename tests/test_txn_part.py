@@ -63,9 +63,9 @@ def _parts(n, total_minor):
 
 # --- migration ------------------------------------------------------------------------------
 
-def test_migration_016_is_newest_and_adds_two_strict_tables(conn):
-    assert all_migrations()[-1] == "016_txn_part.sql"
-    assert db.applied_versions(conn)[-1] == "016_txn_part.sql"
+def test_migration_016_adds_two_strict_tables(conn):
+    assert "016_txn_part.sql" in all_migrations()
+    assert "016_txn_part.sql" in db.applied_versions(conn)
     for table in PART_TABLES:
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
         assert sql.rstrip().endswith("STRICT")
