@@ -73,6 +73,10 @@ Status: **built for import batches, balance snapshots and transactions**.
 - **Lookup:** `pf batch lookup --batch N | --sha256 HEX` (MCP `import_batch_lookup`) traces a
   batch to its document and a document to its batch. A sha256 matches only a recorded
   reference, never the bare file hash.
+- **Detach:** `pf batch detach --batch N --sha256 HEX` (CLI-only), for a document that has left
+  the store. It removes only that batch's reference; the batch, its rows and other batches'
+  references stay, and a reference the batch does not hold is refused. No file is touched and no
+  snapshot is taken. The reference can be recorded again.
 - **Resolve a sha256 to a path.** FilingCabinet's export manifest
   ([meridun/FilingCabinet#39](https://github.com/meridun/FilingCabinet/issues/39)) and its
   `locate <sha256>` lookup

@@ -1149,6 +1149,41 @@ def record_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dic
     return {**_batch_ref_row(conn, batch_id), "recorded": cur.rowcount == 1}
 
 
+def detach_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dict:
+    """Remove import batch ``batch_id``'s FilingCabinet reference ``sha256``, inside one
+    ``BEGIN IMMEDIATE``. CLI only (``pf batch detach``). The batch, its rows and the same
+    document on other batches, balances and transactions are untouched. An unknown batch and a
+    document it does not hold are refused with nothing detached. Returns the
+    :func:`lookup_import_batch` row (``filingcabinet_sha256`` now null) plus the removed
+    ``sha256``."""
+    db.require_migrated(conn)
+    nothing = " - nothing detached"
+    try:
+        batch_id = _bounded_int(batch_id, "batch id", 1, MAX_SQLITE_INT)
+    except ValueError as exc:
+        raise ValueError(f"{exc}{nothing}") from None
+    sha = _normalize_sha256(sha256, nothing)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if _batch_ref_row(conn, batch_id) is None:
+            raise ValueError(f"no import batch #{batch_id}{nothing}")
+        ref = conn.execute(
+            "SELECT external_ref_id FROM external_ref WHERE entity_type = 'import_batch' "
+            "AND entity_id = ? AND system = ? AND ref_kind = ? AND ref_value = ?",
+            (batch_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha)).fetchone()
+        if ref is None:
+            raise ValueError(f"document {sha} is not recorded against batch #{batch_id}{nothing}")
+        conn.execute("DELETE FROM external_ref WHERE external_ref_id = ?",
+                     (ref["external_ref_id"],))
+        row = _batch_ref_row(conn, batch_id)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return {**row, "sha256": sha}
+
+
 def lookup_import_batch(conn: sqlite3.Connection, *, batch_id: int | None = None,
                         sha256: str | None = None, account: str | None = None) -> dict:
     """An import batch and its FilingCabinet reference, by batch id or by document sha256

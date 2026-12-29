@@ -5,8 +5,8 @@ rename|set-dates|owner-history|unset-owner-change|binding-history, category add|
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
 record-order|detach-order|lookup, transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
-list|lookup|record-filed|revert, balance add|remove|list|backfill|record-filed|detach|lookup, report
-spending|cashflow|owner-ledger|net-worth.
+list|lookup|record-filed|detach|revert, balance add|remove|list|backfill|record-filed|detach|
+lookup, report spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -1420,6 +1420,19 @@ def _cmd_batch_record_filed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_batch_detach(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=False)
+    try:
+        result = ledger.detach_filed(conn, batch_id=args.batch, sha256=args.sha256)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {result['sha256']} from batch #{result['import_batch_id']}")
+    return 0
+
+
 def _cmd_batch_lookup(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
@@ -2121,6 +2134,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the document's sha256 as FilingCabinet reports it")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_record_filed)
+    p = batch_sub.add_parser(
+        "detach", help="remove a batch's FilingCabinet reference; the batch and its rows are kept")
+    p.add_argument("--batch", required=True, type=int, help="import batch id")
+    p.add_argument("--sha256", required=True, help="the recorded document's sha256")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_detach)
     p = batch_sub.add_parser(
         "lookup", help="a batch and its FilingCabinet reference, by batch id or by sha256")
     which = p.add_mutually_exclusive_group(required=True)
