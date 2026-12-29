@@ -2,7 +2,8 @@
 AGENTS.md tool table agrees with the registry, and AGENTS.md gives every CLI verb and MCP tool
 exactly one gate tier. Reads the registries; the only literal list is the owner-only flags, which
 no registry marks: whoever adds such a flag to a gated write adds it to ``OWNER_ONLY_FLAGS``.
-The filing steps must also confirm a document with a lookup by sha256."""
+The filing steps must also confirm a document with a lookup by sha256, and point at the store's own
+hand-off and the bulk filing skill."""
 
 import argparse
 import re
@@ -283,6 +284,42 @@ def test_filing_steps_confirm_by_locate(heading, number, also):
     step = next((b for b in _blocks(section) if b.startswith(f"{number}. ")), "")
     missing = [t for t in ("`locate <sha256>`", "`missing_since`", *also) if t not in step]
     assert not missing, f"AGENTS.md '{heading}' step {number} does not name {missing}: {step!r}"
+
+
+FILING_SKILL = ".github/skills/pf-file-statements/SKILL.md"
+
+
+def _filing_section() -> str:
+    text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    return _section(text, "## Filing imported statement files")
+
+
+def test_filing_step_2_names_the_stores_hand_off():
+    step = next((b for b in _blocks(_filing_section()) if b.startswith("2. ")), "")
+    terms = ("document store's own inbound hand-off", "copy", "`ingest --inbox`",
+             "FilingCabinet/blob/dev/docs/Architecture_Interop.md")
+    missing = [t for t in terms if t not in step]
+    assert not missing, f"AGENTS.md filing step 2 does not name {missing}: {step!r}"
+
+
+def test_bulk_filing_skill_is_linked_and_names_the_tools():
+    section = _filing_section()
+    assert f"`{FILING_SKILL}`" in section and "`import_batch_list(unfiled=true)`" in section
+    path = ROOT / FILING_SKILL
+    skill = path.read_text(encoding="utf-8") if path.is_file() else ""
+    terms = ("`import_batch_list`", "`import_batch_list(unfiled=true)`",
+             "`import_batch_record_filed(batch_id, sha256)`", "`import_batch_lookup(batch_id)`",
+             "`pf batch detach`", "AGENTS.md#filing-imported-statement-files")
+    missing = [t for t in terms if t not in skill]
+    assert not missing, f"{FILING_SKILL} does not name {missing}"
+
+
+@pytest.mark.parametrize("name", ["install/PROFILE.md", "docs/Development_InstallAdoption.md"])
+def test_install_texts_cover_every_skill_an_install_uses(name):
+    text = " ".join((ROOT / name).read_text(encoding="utf-8").split())
+    named = re.findall(r"`AGENTS\.md` and the `pf-fetch-records` skill", text)
+    assert not named, f"{name} leaves out pf-file-statements: {named}"
+    assert "`AGENTS.md` and the `pf-fetch-records` and `pf-file-statements` skills" in text
 
 
 def test_no_step_confirms_a_hash_with_find_or_status():

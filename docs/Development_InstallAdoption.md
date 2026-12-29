@@ -19,8 +19,8 @@ An install is a private repository beside the framework checkout:
 - the **data directories** hold the data: database, statements, documents, snapshots. They are in
   neither repository.
 
-In `AGENTS.md` and the `pf-fetch-records` skill, "this repository" always means the framework
-checkout, never the install.
+In `AGENTS.md` and the `pf-fetch-records` and `pf-file-statements` skills, "this repository" always
+means the framework checkout, never the install.
 
 ## 2. Layout
 
@@ -171,8 +171,8 @@ contain it, so keep a copy yourself, for example in a password manager.
    `<install>/CLAUDE.md`:
 
 ```markdown
-In `AGENTS.md` and the `pf-fetch-records` skill, "this repository" means the framework checkout, not
-this install, and `PROFILE.md` wins where it is stricter.
+In `AGENTS.md` and the `pf-fetch-records` and `pf-file-statements` skills, "this repository" means
+the framework checkout, not this install, and `PROFILE.md` wins where it is stricter.
 
 For any item that retrieves statements or documents from an institution's website, first read
 `<framework>/.github/skills/pf-fetch-records/SKILL.md` and follow it.

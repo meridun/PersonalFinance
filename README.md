@@ -71,7 +71,8 @@ read tools
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
 `txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split`, `txn_record_filed` and
 `txn_record_order`; the
-`pf-fetch-records` agent skill for owner-directed statement downloads;
+`pf-fetch-records` agent skill for owner-directed statement downloads and the
+`pf-file-statements` skill for filing many imported statement files;
 pytest suite, CI. Not built yet: budgeting and all
 sibling-app integration code.
 
@@ -110,6 +111,8 @@ set PF_PLAYBOOKS_DIR=C:\personalfinance-private\playbooks
 pf paths
 pf txn list --account "Everyday checking" --since 2026-01-01
 pf batch list
+# only the batches with no FilingCabinet reference yet
+pf batch list --unfiled
 # categories (paths use ':'); a child inherits its parent's kind
 pf category add --name "Food" --kind expense
 pf category add --name "Coffee" --parent "Food"

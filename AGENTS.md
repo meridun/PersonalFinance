@@ -30,7 +30,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `tag_list` | read | tags by name with the number of transactions carrying each; tags are flat labels across the category tree (`pf tag list`) |
 | `txn_list` | read | transactions with account and owner (the account's owner on the posting date, or a per-transaction override, flagged `owner_overridden`), category (`category` path, `category_source` `manual`/`rule`/null, `category_rule` label), `tags` (`name`, `source`, `rule`), the owner-written `note` (or null) and, only when the transaction is itemized, `parts` (`position`, `amount_minor`, `category`, `label`, `tags`) and, only when it has some, `documents` (the `sha256` and `note` of each FilingCabinet document recorded against it, such as a receipt) and `orders` (the `source` and `order` id of each retailer order recorded against it), newest first, filter by account, owner, dates, `uncategorized`, `category` (plus `include_children`), `tag`, `has_note`, `has_parts`, `has_receipt` (only transactions with `documents`) or `has_order` (only transactions with `orders`); `category` and `tag` also match an itemized transaction's parts (its row then carries `matched_parts`, the matching part positions, `[]` when only the transaction itself matched) and `uncategorized` treats an itemized transaction as categorized; filters are ANDed, so an account none of whose transactions belong to that owner yields no rows; returns at most `limit` rows (default 100, max 1000; page with `offset`), so use `txn_count` for the exact total (`pf txn list`) |
 | `txn_count` | read | `{"total": N}`: the exact number of transactions matching the same filters as `txn_list` (account, owner, dates, `uncategorized`, `category` plus `include_children`, `tag`, `has_note`, `has_parts`, `has_receipt`, `has_order`), ignoring paging (`pf txn count`) |
-| `import_batch_list` | read | imported statement files with row counts (`pf batch list`) |
+| `import_batch_list` | read | imported statement files with row counts, each with its `source_sha256` and `filingcabinet_sha256` (null until recorded); `unfiled` returns only batches with no recorded reference (`pf batch list`) |
 | `import_batch_lookup` | read | one import batch and its FilingCabinet reference, by `batch_id` or by a FilingCabinet document's `sha256` (exactly one); `filingcabinet_sha256` is null until recorded, and a `sha256` matches only a recorded reference; when one document is linked to several batches (one per account), pass `account` to choose one, or the lookup refuses and names each (`pf batch lookup`) |
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm`; pairs the owner dismissed as not a transfer (`pf transfer dismiss`) are left out (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`) |
@@ -206,8 +206,9 @@ step runs only after the one before it succeeded:
 
 1. The import succeeded: `imported` or `already_imported` gives the `import_batch_id`, and
    `import_batch_list` gives its `source_sha256`.
-2. Hand the inbox file to FilingCabinet with FilingCabinet's own CLI or MCP tools: copy it, do
-   not move it, into FilingCabinet's own inbox and ingest it there, as section 7 of the
+2. Hand the inbox file over through the document store's own inbound hand-off: copy it, do not
+   move it, to where the store receives documents, and have the store take it in. In FilingCabinet:
+   copy it into FilingCabinet's inbox, then run `ingest --inbox`, as section 7 of the
    [interop contract](https://github.com/meridun/FilingCabinet/blob/dev/docs/Architecture_Interop.md)
    describes.
 3. Confirm that the document store holds a document with exactly that sha256, and that at least
@@ -228,6 +229,9 @@ accounts (see the Extraction procedure) has one batch per account, all with its 
 to find one of them. If the document later leaves the store, the owner removes the batch's
 reference with `pf batch detach --batch N --sha256 HEX` (CLI-only); it can be recorded again once
 the document is filed again.
+
+`import_batch_list(unfiled=true)` lists the batches still to file. To file many, follow the
+`pf-file-statements` skill (`.github/skills/pf-file-statements/SKILL.md`).
 
 ## Documenting a hand-entered balance
 

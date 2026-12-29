@@ -1056,10 +1056,11 @@ def detach_txn_order(conn: sqlite3.Connection, *, txn_id: int, source: str,
     return {**row, "source": source, "order": order}
 
 
-def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
-    """Import batches, newest first, with ``txn_count``, the ``accounts`` their rows are in
-    and ``account``, the account the batch was imported into (None when unknown: a batch from
-    before migration 012 with no rows).
+def list_import_batches(conn: sqlite3.Connection, *, unfiled: bool = False) -> list[dict]:
+    """Import batches, newest first, with ``txn_count``, the ``accounts`` their rows are in,
+    ``account``, the account the batch was imported into (None when unknown: a batch from
+    before migration 012 with no rows), and ``filingcabinet_sha256``, its recorded FilingCabinet
+    reference (None until recorded). ``unfiled`` keeps only the batches with no reference.
 
     A batch whose every row was a duplicate has ``txn_count`` 0 and no accounts: it records
     only that the file was seen.
@@ -1068,12 +1069,19 @@ def list_import_batches(conn: sqlite3.Connection) -> list[dict]:
     batches = [
         dict(row) for row in conn.execute(
             "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
-            "b.source_sha256, a.name AS account, COUNT(t.txn_id) AS txn_count "
+            "b.source_sha256, a.name AS account, COUNT(t.txn_id) AS txn_count, "
+            # A subquery, not a join: a second reference row would inflate txn_count.
+            "(SELECT r.ref_value FROM external_ref r WHERE r.entity_type = 'import_batch' "
+            "AND r.entity_id = b.import_batch_id AND r.system = ? AND r.ref_kind = ? "
+            "ORDER BY r.external_ref_id LIMIT 1) AS filingcabinet_sha256 "
             "FROM import_batch b LEFT JOIN account a ON a.account_id = b.account_id "
             "LEFT JOIN txn t ON t.import_batch_id = b.import_batch_id "
-            "GROUP BY b.import_batch_id ORDER BY b.import_batch_id DESC"
+            "GROUP BY b.import_batch_id ORDER BY b.import_batch_id DESC",
+            (FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND),
         ).fetchall()
     ]
+    if unfiled:
+        batches = [b for b in batches if b["filingcabinet_sha256"] is None]
     names: dict[int, list[str]] = {}
     for row in conn.execute(
         "SELECT DISTINCT t.import_batch_id, a.name FROM txn t "
