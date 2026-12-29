@@ -1026,3 +1026,56 @@ def test_cli_list_non_cash_empty_and_exclusive(books, capsys, db_path):
     with pytest.raises(SystemExit) as exc:
         run(capsys, "--db", db_path, "transfer", "list", "--non-cash", "--dismissed")
     assert exc.value.code == 2
+
+
+def test_imported_internal_rows_through_the_cli(tmp_path, capsys):
+    """Smoke: statements imported and every transfer verb run through the CLI."""
+    from conftest import build_inv_ofx, build_ofx, inv_entry, txn
+
+    def pf(*argv):
+        return run(capsys, "--db", tmp_path / "pf.db", "--backup-dir", tmp_path / "backups", *argv)
+
+    def listed(*argv):
+        rc, out, err = pf("transfer", *argv, "--json")
+        assert rc == 0, err
+        return json.loads(out)
+
+    assert pf("migrate")[0] == 0
+    statements = {
+        "Fund A": ("investment", build_inv_ofx([
+            inv_entry("INVBANKTRAN", "A1", "800.00", "20260105"),
+            inv_entry("BUYMF", "A2", "-500.00", "20260110", units="5", price="100"),
+            inv_entry("REINVEST", "A3", "-0.07", "20260120", units="0.01", price="7",
+                      incometype="DIV")])),
+        "Fund B": ("investment", build_inv_ofx([
+            inv_entry("SELLMF", "B1", "500.00", "20260110", units="-5", price="100")],
+            acctid="00001111222233")),
+        "Checking": ("checking", build_ofx([
+            txn("C1", "-800.00", "20260105"), txn("C2", "-500.00", "20260111"),
+            txn("C3", "0.07", "20260120")])),
+        "Savings": ("savings", build_ofx([txn("D1", "500.00", "20260111")],
+                                         acctid="000099998888")),
+    }
+    for name, (kind, text) in statements.items():
+        path = tmp_path / f"{name}.ofx"
+        path.write_text(text, encoding="cp1252")
+        assert pf("account", "add", "--name", name, "--type", kind)[0] == 0
+        rc, _, err = pf("import", "--account", name, path)
+        assert rc == 0, err
+    conn = db.open_existing(tmp_path / "pf.db")
+    try:
+        ids = {r["dedup_key"].removeprefix("ofx:"): r["txn_id"] for r in conn.execute(
+            "SELECT txn_id, dedup_key FROM txn")}
+    finally:
+        conn.close()
+
+    real = {(ids["C1"], ids["A1"]), (ids["C2"], ids["D1"])}
+    found = listed("candidates")
+    assert set(_pairs(found)) == real and found["ambiguous"] == []
+    for a, b, named in (("A2", "B1", "A2"), ("C2", "B1", "B1"), ("A3", "C3", "A3")):
+        rc, _, err = pf("transfer", "confirm", "--txn", ids[a], "--txn", ids[b])
+        assert rc == 1 and err.startswith(f"error: transaction #{ids[named]} ")
+    assert listed("list") == []
+    assert pf("transfer", "confirm", "--all-unambiguous")[0] == 0
+    assert {(x["out"]["txn_id"], x["in"]["txn_id"]) for x in listed("list")} == real
+    assert listed("list", "--non-cash") == []
