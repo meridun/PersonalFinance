@@ -1239,8 +1239,9 @@ reinvestment by its own txn id, which none of them changes.
   not count as income (a category that is not an income one, on it or on a part, or a transfer
   link), the run refuses even with `--force`, because the income would be counted zero times:
   correct that row first. The same check covers the `INCOME` rows of equal distributions of the
-  security within 15 days that are already single, since rows are paired anew on every run. When the removed row has a category and the row that stays has none, the
-  dry run and the result name the latter (`kept_uncategorized`).
+  security within 15 days that are already single, since rows are paired anew on every run. When
+  the removed row has a category and the row that stays has none, the dry run and the result name
+  the latter (`kept_uncategorized`).
 - **Snapshot and atomicity** are those of `pf batch revert`: a snapshot before any write, no
   opt-out, and one `BEGIN IMMEDIATE` transaction that recomputes the plan and the refusals.
 - **Restoring.** `pf txn restore-reinvest-income --txn ID [--dry-run] [--json]` puts the `#income`
