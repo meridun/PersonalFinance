@@ -59,7 +59,10 @@ and every other file by :func:`import_ofx`. The OFX pipeline:
 **Investment statements** import at cash level: each entry is a row with its ``TOTAL`` (an
 ``INVBANKTRAN`` its ``TRNAMT``), plus one ``txn_investment`` row (action, the internal flag
 reports use to leave buys, sells and reinvestments out, and units and unit price as text). A
-reinvestment becomes two rows, income and the internal reinvestment (:func:`_investment_rows`).
+reinvestment becomes two rows, income and the internal reinvestment (:func:`_investment_rows`),
+unless its income is also an ``INCOME`` entry of the file: then the income is stored once and
+``income_pairs`` reports the pair (:func:`reinvest.settle_rows`). Income already stored twice for
+an entry of the file is only warned about.
 
 Sign: OFX ``TRNAMT`` is already account-relative - negative is money out of the account (a
 purchase, withdrawal or fee; on a card, a charge) and positive is money in (a deposit; on a
@@ -107,7 +110,19 @@ from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
-from . import accounts, backup, balances, config, csvfile, db, extraction, money, ofx, rules
+from . import (
+    accounts,
+    backup,
+    balances,
+    config,
+    csvfile,
+    db,
+    extraction,
+    money,
+    ofx,
+    reinvest,
+    rules,
+)
 
 OFX_SYSTEM = "ofx"
 CSV_SYSTEM = "csv"
@@ -299,7 +314,9 @@ def _rows(statement: ofx.Statement) -> list[dict]:
     """Validated rows for every transaction; any bad amount refuses the whole file.
 
     An investment statement's rows also carry ``investment`` {action, internal, units_text,
-    unit_price_text}, and a reinvestment becomes two rows (see :func:`_investment_rows`)."""
+    unit_price_text}, and a reinvestment becomes two rows (see :func:`_investment_rows`). They
+    also carry ``ofx_type`` and ``security_key`` for :func:`reinvest.settle_rows`; neither is
+    stored or returned."""
     rows = []
     investment = statement.kind == "investment"
     for t in statement.transactions:
@@ -317,6 +334,8 @@ def _rows(statement: ofx.Statement) -> list[dict]:
             "description": t.memo,
             "dedup_key": "ofx:" + t.fitid,
         }
+        if investment:
+            row.update(ofx_type=t.ofx_type, security_key=t.security_key)
         rows.extend(_investment_rows(t, row) if investment else [row])
     return rows
 
@@ -617,6 +636,16 @@ def _overlap_warning(found: list[dict], account: str, dry_run: bool) -> str:
     )
 
 
+def _doubled_warning(found: list[tuple[sqlite3.Row, sqlite3.Row]], account: str) -> str:
+    dates = [row["posted_on"] for pair in found for row in pair]
+    return (
+        f"{len(found)} reinvestment(s) of {account!r} count their income twice ({min(dates)} to "
+        f"{max(dates)}): the INCOME entry and the REINVEST entry are both stored as income. "
+        "The owner can list them with `pf txn list-doubled-income` and remove the extra row "
+        "with `pf txn drop-doubled-income`"
+    )
+
+
 def import_ofx(
     conn: sqlite3.Connection,
     file_path: str | Path,
@@ -653,7 +682,10 @@ def import_ofx(
     invalid rules file, possible duplicates). ``possible_duplicates`` lists the new rows that
     match the account's rows from other batches by date and amount (checked only on a rebind
     or an account with more than one fingerprint): [{ordinal, posted_on, amount_minor,
-    txn_ids}]. ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind
+    txn_ids}]. ``income_pairs`` lists an investment statement's reinvestments whose income is
+    counted by an ``INCOME`` entry or an earlier import (:func:`reinvest.settle_rows`; rows left
+    out are in none of ``counts``); empty for every other format and for ``already_imported``.
+    ``rebind_label`` / ``rebind_from`` (with ``rebind_account`` only) note a rebind
     that adds a fingerprint; ``rebind_note`` {label, effective_from} is the note recorded, else
     None. ``balance_snapshot`` is :func:`balances.record_snapshot`'s result for the ledger
     balance (``status`` recorded | unchanged | conflict; on a dry run, what would happen), or
@@ -722,7 +754,8 @@ def import_ofx(
 
     return _write_batch(conn, acct, rows, sha256=sha256, filename=filename,
                         currency=statement.currency, bind=bind, dry_run=dry_run,
-                        rules_file=rules_file, result=result, note=note)
+                        rules_file=rules_file, result=result, note=note,
+                        settle=statement.kind == "investment")
 
 
 def _prior_batch(conn: sqlite3.Connection, sha256: str, fmt: str,
@@ -796,6 +829,7 @@ def _new_result(acct: sqlite3.Row, fmt: str, filename: str, sha256: str) -> dict
         "account_matches": True,
         "categorized": 0,
         "possible_duplicates": [],
+        "income_pairs": [],
         "rebind_note": None,
         "warnings": [],
     }
@@ -817,10 +851,11 @@ def _already(conn: sqlite3.Connection, acct: sqlite3.Row, result: dict,
 def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], *,
                  sha256: str, filename: str, currency: str, bind, dry_run: bool,
                  rules_file: str | Path | None, result: dict,
-                 note: dict | None = None) -> dict:
+                 note: dict | None = None, settle: bool = False) -> dict:
     """The one write transaction: binding (``bind(conn)`` returns its status), the batch, every
     row (new / duplicate / conflict by ``dedup_key``), the possible-duplicate check and the
-    rules, committed together or rolled back (always on a dry run)."""
+    rules, committed together or rolled back (always on a dry run). ``settle`` (investment
+    statements) first leaves out rows that would count reinvested income twice."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         prior = _prior_batch(conn, sha256, result["format"], acct["account_id"])
@@ -838,6 +873,9 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
         ).lastrowid
         counts = result["counts"]
         rows_new = []
+        file_keys = {row["dedup_key"] for row in rows}  # left-out rows included
+        if settle:
+            rows, result["income_pairs"] = reinvest.settle_rows(conn, acct["account_id"], rows)
         for row in rows:
             existing = conn.execute(
                 "SELECT txn_id, posted_on, amount_minor FROM txn "
@@ -872,6 +910,10 @@ def _write_batch(conn: sqlite3.Connection, acct: sqlite3.Row, rows: list[dict], 
                                  "amount_minor": row["amount_minor"]},
                 })
         result["batch_accounts"] = [acct["name"]] if counts["new"] else []
+        if settle:
+            doubled = reinvest.doubled_among(conn, acct["account_id"], file_keys)
+            if doubled:
+                result["warnings"].append(_doubled_warning(doubled, acct["name"]))
         if rows_new and (result["binding"] == "added"
                          or _fingerprint_count(conn, acct["account_id"]) > 1):
             found = _possible_duplicates(conn, acct["account_id"], batch_id, rows_new)

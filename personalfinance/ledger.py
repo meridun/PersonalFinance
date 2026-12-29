@@ -1,8 +1,8 @@
 """Ledger queries (transactions and import batches; shared by the CLI and MCP), the CLI-only
 per-transaction owner override, manual transaction categories, transaction tags,
 owner-written transaction notes, transaction parts, transaction documents (FilingCabinet
-references), transaction orders (retailer order references) and the CLI-only import batch
-revert."""
+references), transaction orders (retailer order references), the CLI-only import batch revert
+and the removal of a single transaction."""
 
 from __future__ import annotations
 
@@ -1271,22 +1271,28 @@ REVERT_BLOCKERS = {
     "parts": "parts",
 }
 _BATCH_TXNS = "SELECT txn_id FROM txn WHERE import_batch_id = :b"
-_BLOCKER_SQL = {
-    "manual_category": "SELECT txn_id FROM txn WHERE import_batch_id = :b "
-                       "AND category_source = 'manual'",
-    "note": "SELECT txn_id FROM txn WHERE import_batch_id = :b AND note IS NOT NULL",
-    "owner_override": "SELECT txn_id FROM txn WHERE import_batch_id = :b "
-                      "AND owner_override_id IS NOT NULL",
-    "manual_tag": f"SELECT DISTINCT txn_id FROM txn_tag WHERE source = 'manual' "
-                  f"AND txn_id IN ({_BATCH_TXNS})",
-    "transfer_link": f"SELECT txn_id FROM ({_BATCH_TXNS}) WHERE txn_id IN "
-                     f"(SELECT out_txn_id FROM transfer_link UNION "
-                     f"SELECT in_txn_id FROM transfer_link)",
-    "transfer_dismissal": f"SELECT txn_id FROM ({_BATCH_TXNS}) WHERE txn_id IN "
-                          f"(SELECT low_txn_id FROM transfer_dismissal UNION "
-                          f"SELECT high_txn_id FROM transfer_dismissal)",
-    "parts": f"SELECT DISTINCT txn_id FROM txn_part WHERE txn_id IN ({_BATCH_TXNS})",
-}
+
+
+def _blocker_sql(scope: str) -> dict[str, str]:
+    """One query per :data:`REVERT_BLOCKERS` key: the txn ids it applies to among the
+    transactions the subselect ``scope`` yields (bound to ``:b``)."""
+    txns = f"SELECT txn_id FROM txn WHERE txn_id IN ({scope}) AND "
+    return {
+        "manual_category": txns + "category_source = 'manual'",
+        "note": txns + "note IS NOT NULL",
+        "owner_override": txns + "owner_override_id IS NOT NULL",
+        "manual_tag": f"SELECT DISTINCT txn_id FROM txn_tag WHERE source = 'manual' "
+                      f"AND txn_id IN ({scope})",
+        "transfer_link": txns + "txn_id IN (SELECT out_txn_id FROM transfer_link UNION "
+                                "SELECT in_txn_id FROM transfer_link)",
+        "transfer_dismissal": txns + "txn_id IN (SELECT low_txn_id FROM transfer_dismissal "
+                                     "UNION SELECT high_txn_id FROM transfer_dismissal)",
+        "parts": f"SELECT DISTINCT txn_id FROM txn_part WHERE txn_id IN ({scope})",
+    }
+
+
+_BLOCKER_SQL = _blocker_sql(_BATCH_TXNS)
+_TXN_BLOCKER_SQL = _blocker_sql("SELECT :b")
 _BATCH_PARTS = f"SELECT txn_part_id FROM txn_part WHERE txn_id IN ({_BATCH_TXNS})"
 _SNAPSHOTS = "SELECT balance_snapshot_id FROM balance_snapshot WHERE import_batch_id = :b"
 _EXTERNAL_REFS = (
@@ -1297,8 +1303,8 @@ _EXTERNAL_REFS = (
 )
 
 
-def _ids(conn: sqlite3.Connection, sql: str, batch_id: int) -> list[int]:
-    return sorted(row[0] for row in conn.execute(sql, {"b": batch_id}))
+def _ids(conn: sqlite3.Connection, sql: str, scope_id: int) -> list[int]:
+    return sorted(row[0] for row in conn.execute(sql, {"b": scope_id}))
 
 
 def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
@@ -1416,3 +1422,45 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
             conn.execute("ROLLBACK")
         raise
     return {**plan, "status": "reverted"}
+
+
+# Removing one transaction (`pf txn drop-doubled-income`; see :mod:`personalfinance.reinvest`).
+# Children first; the condition selects the rows of transaction ``:b``.
+_TXN_PARTS = "SELECT txn_part_id FROM txn_part WHERE txn_id = :b"
+_TXN_REFS = "SELECT external_ref_id FROM external_ref WHERE entity_type = 'txn' AND entity_id = :b"
+_TXN_REMOVAL = (
+    ("transfer_link", "transfer_link_id", "out_txn_id = :b OR in_txn_id = :b"),
+    ("transfer_dismissal", "transfer_dismissal_id", "low_txn_id = :b OR high_txn_id = :b"),
+    ("txn_tag", "txn_id, tag_id", "txn_id = :b"),
+    ("txn_part_tag", "txn_part_id, tag_id", f"txn_part_id IN ({_TXN_PARTS})"),
+    ("txn_part", "txn_part_id", "txn_id = :b"),
+    ("txn_investment", "txn_id", "txn_id = :b"),
+    ("txn_document_note", "txn_document_note_id", f"external_ref_id IN ({_TXN_REFS})"),
+    ("external_ref", "external_ref_id", "entity_type = 'txn' AND entity_id = :b"),
+    ("txn", "txn_id", "txn_id = :b"),
+)
+TXN_TABLES = tuple(t for t in REVERT_TABLES if t in {table for table, _, _ in _TXN_REMOVAL})
+
+
+def txn_blockers(conn: sqlite3.Connection, txn_id: int) -> dict[str, list[int]]:
+    """The owner edits and transfer pairing on one transaction, as in
+    :func:`plan_batch_revert`'s ``blockers``: each key maps to ``[txn_id]`` or ``[]``."""
+    return {key: _ids(conn, sql, txn_id) for key, sql in _TXN_BLOCKER_SQL.items()}
+
+
+def txn_removal(conn: sqlite3.Connection, txn_id: int) -> dict[str, list]:
+    """What :func:`delete_txn` would remove: table to sorted ids, in the shapes of
+    :func:`plan_batch_revert`'s ``removed``."""
+    removed = {}
+    for table, columns, where in _TXN_REMOVAL:
+        rows = sorted(list(r) for r in conn.execute(
+            f"SELECT {columns} FROM {table} WHERE {where}", {"b": txn_id}))
+        removed[table] = rows if "," in columns else [r[0] for r in rows]
+    return {table: removed[table] for table in TXN_TABLES}
+
+
+def delete_txn(conn: sqlite3.Connection, txn_id: int) -> None:
+    """Delete one transaction and every row hanging off it, inside the caller's transaction.
+    Its import batch and the account's balances stay. The caller checks :func:`txn_blockers`."""
+    for table, _, where in _TXN_REMOVAL:
+        conn.execute(f"DELETE FROM {table} WHERE {where}", {"b": txn_id})

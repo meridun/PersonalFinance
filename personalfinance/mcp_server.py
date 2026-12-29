@@ -366,7 +366,9 @@ def import_file(file: str, account: str, dry_run: bool = False,
     investment statement ``balance_parts`` (cash, positions, total and the cash rule) must be
     shown to the owner with the dry run. A file whose ``AVAILCASH`` may be counted twice is
     refused on a real import: the owner resolves it with the CLI-only ``pf import
-    --avail-cash add|omit`` (no override here).
+    --avail-cash add|omit`` (no override here). ``income_pairs`` (reinvestments whose income is
+    also an ``INCOME`` entry, counted once) must be shown to the owner with the dry run too. A
+    warning that income is stored twice is the owner's to fix, in the CLI.
     """
     try:
         inbox_dir = config.resolve_inbox_dir()
@@ -882,7 +884,10 @@ def build_server():
         an unbound CSV import). For an investment statement also show balance_parts (cash,
         positions, total, cash rule) so the owner can compare with the broker's site. When a
         warning says the cash may be counted twice, a real import is refused here: the owner
-        runs `pf import <file> --account <name> --avail-cash add|omit` in the CLI.
+        runs `pf import <file> --account <name> --avail-cash add|omit` in the CLI. Show
+        income_pairs too (a reinvestment and the INCOME entry that pays for it, by position,
+        date and amount), so the owner can spot a wrong pair. Pass on a warning that a
+        reinvestment's income is counted twice: the owner fixes it in the CLI.
         """
         return import_file(file, account, dry_run, profile)
 

@@ -1185,3 +1185,223 @@ def test_txn_investment_action_is_checked_in_python(inv_books, write_ofx, monkey
     path = write_ofx("a.ofx", build_inv_ofx([inv_entry("INCOME", "I1", "1.00")]))
     inv_refused(inv_books, lambda: imp(inv_books, path, account="Brokerage"),
                 "unknown investment action 'income'")
+
+
+# --- a REINVEST whose income is also an INCOME entry (#126) ---------------------------------
+
+def income(fitid="I1", total="12.34", dt="20260115", **kwargs):
+    return inv_entry("INCOME", fitid, total, dt, **{"incometype": "MISC", **kwargs})
+
+
+def reinvest(fitid="R1", total="-12.34", dt="20260115", **kwargs):
+    return inv_entry("REINVEST", fitid, total, dt, **{"incometype": "MISC", **kwargs})
+
+
+@pytest.fixture()
+def load(inv_books, write_ofx):
+    """Import the entries as one new file into Brokerage (every file's bytes differ)."""
+    made = []
+
+    def call(*entries, **kwargs):
+        made.append(1)
+        path = write_ofx(f"pair{len(made)}.ofx", build_inv_ofx(
+            list(entries), positions=None, availcash=None, dtasof=f"202602{len(made):02d}"))
+        return imp(inv_books, path, account="Brokerage", **kwargs)
+    return call
+
+
+def keys(conn):
+    return [r[3] for r in inv_rows(conn)]
+
+
+def states(result):
+    return [p["state"] for p in result["income_pairs"]]
+
+
+def income_minor(conn):
+    """The account's counted income: what a report would sum."""
+    return sum(r[0] for r in inv_rows(conn) if r[4] == "income")
+
+
+DOUBLED = "income twice"
+
+
+def test_same_day_pair_stores_the_income_once(inv_books, load):
+    result = load(income(memo="Long-Term Capital Gains Distribution"),
+                  reinvest(units="0.617", price="20.00"))
+    assert result["counts"] == {"new": 2, "duplicate": 0, "conflict": 0}
+    assert [(r[0], r[2], r[3], r[4], r[5], r[6]) for r in inv_rows(inv_books)] == [
+        (1234, "INCOME MISC: Long-Term Capital Gains Distribution", "ofx:I1", "income", 0,
+         None),
+        (-1234, "REINVEST MISC", "ofx:R1", "reinvest", 1, "0.617")]
+    assert result["income_pairs"] == [{
+        "state": "single", "reinvest_ordinal": 2, "reinvest_posted_on": "2026-01-15",
+        "income_ordinal": 1, "income_posted_on": "2026-01-15", "amount_minor": 1234}]
+    assert not any(DOUBLED in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("total", ["-12.34", "12.34"])
+def test_pair_three_days_apart_with_other_income_types(inv_books, load, total):
+    result = load(reinvest(total=total, dt="20260118"),
+                  income(dt="20260115", incometype="DIV"))
+    assert keys(inv_books) == ["ofx:R1", "ofx:I1"]
+    assert result["income_pairs"] == [{
+        "state": "single", "reinvest_ordinal": 1, "reinvest_posted_on": "2026-01-18",
+        "income_ordinal": 2, "income_posted_on": "2026-01-15", "amount_minor": 1234}]
+
+
+@pytest.mark.parametrize("other", [
+    income(secid=FAKE_CUSIP2),
+    income(total="12.35"),
+    income(dt="20260109"),
+    income(dt="20260121"),
+    income(total="-12.34"),
+    inv_entry("RETOFCAP", "I1", "12.34", "20260115"),
+], ids=["security", "amount", "6 days before", "6 days after", "negative", "RETOFCAP"])
+def test_reinvest_with_no_matching_income_keeps_two_rows(inv_books, load, other):
+    result = load(other, reinvest())
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1#income", "ofx:R1"]
+    assert result["income_pairs"] == []
+
+
+def test_entries_without_a_security_never_pair(inv_books, load):
+    result = load(income(secid=None), reinvest(secid=None))
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1#income", "ofx:R1"]
+    assert result["income_pairs"] == []
+
+
+def test_one_income_settles_only_one_of_two_equal_reinvestments(inv_books, load):
+    result = load(income(), reinvest("R1"), reinvest("R2"))
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1", "ofx:R2#income", "ofx:R2"]
+    assert states(result) == ["single"] and result["income_pairs"][0]["reinvest_ordinal"] == 2
+    assert not any(DOUBLED in w for w in result["warnings"])
+
+
+def test_stored_income_is_kept_and_the_income_entry_left_out(inv_books, load):
+    load(reinvest())
+    result = load(income(), reinvest())
+    assert states(result) == ["kept_synthesized"]
+    assert result["counts"] == {"new": 0, "duplicate": 2, "conflict": 0}
+    assert keys(inv_books) == ["ofx:R1#income", "ofx:R1"]
+    assert not any(DOUBLED in w for w in result["warnings"])
+
+
+def test_reimported_pair_stays_single(inv_books, load):
+    load(income(), reinvest())
+    result = load(income(), reinvest())
+    assert states(result) == ["single"]
+    assert result["counts"] == {"new": 0, "duplicate": 2, "conflict": 0}
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1"]
+
+
+def test_later_file_with_only_the_reinvestment_adds_no_income(inv_books, load):
+    load(income(), reinvest())
+    result = load(reinvest())
+    assert result["income_pairs"] == [{
+        "state": "reinvest_stored_alone", "reinvest_ordinal": 1,
+        "reinvest_posted_on": "2026-01-15", "income_ordinal": None, "income_posted_on": None,
+        "amount_minor": 1234}]
+    assert result["counts"] == {"new": 0, "duplicate": 1, "conflict": 0}
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1"]
+
+
+def test_stored_income_entry_pairs_with_a_new_reinvestment(inv_books, load):
+    load(income())
+    result = load(income(), reinvest())
+    assert states(result) == ["single"]
+    assert result["counts"] == {"new": 1, "duplicate": 1, "conflict": 0}
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1"]
+
+
+def test_conflicting_income_entry_keeps_the_synthesized_income(inv_books, load):
+    load(income(total="99.00"))
+    result = load(income(), reinvest())
+    assert states(result) == ["income_conflict"]
+    assert result["counts"] == {"new": 2, "duplicate": 0, "conflict": 1}
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1#income", "ofx:R1"]
+
+
+def test_unmatched_reinvestment_reimported_is_not_listed(inv_books, load):
+    load(reinvest())
+    result = load(reinvest())
+    assert result["income_pairs"] == [] and result["counts"]["duplicate"] == 2
+    assert keys(inv_books) == ["ofx:R1#income", "ofx:R1"]
+
+
+def test_income_arriving_alone_later_is_stored_and_warned_about(inv_books, load):
+    load(reinvest(dt="20260118"))
+    assert states(load(income(), reinvest(dt="20260118"))) == ["kept_synthesized"]
+    result = load(income())
+    assert result["counts"]["new"] == 1 and result["income_pairs"] == []
+    assert keys(inv_books) == ["ofx:R1#income", "ofx:R1", "ofx:I1"]
+    (warning,) = [w for w in result["warnings"] if DOUBLED in w]
+    assert "1 reinvestment(s)" in warning and "2026-01-15 to 2026-01-18" in warning
+    assert "pf txn list-doubled-income" in warning
+    assert "pf txn drop-doubled-income" in warning
+    again = load(income(), reinvest(dt="20260118"))
+    assert states(again) == ["both_stored"]
+    assert again["counts"] == {"new": 0, "duplicate": 3, "conflict": 0}
+    assert any(DOUBLED in w for w in again["warnings"])
+
+
+def test_doubled_income_outside_the_file_is_not_warned_about(inv_books, load):
+    load(reinvest())
+    load(income())
+    result = load(income("I9", "1.00"))
+    assert not any(DOUBLED in w for w in result["warnings"])
+
+
+def test_equal_reinvestments_split_across_overlapping_files(inv_books, load):
+    load(income("I1"), reinvest("R1"))
+    result = load(income("I1"), income("I2"), reinvest("R2"), reinvest("R1"))
+    assert states(result) == ["single", "single"]
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1", "ofx:I2", "ofx:R2"]
+    assert income_minor(inv_books) == 2 * 1234
+
+
+def test_income_used_by_a_stored_reinvestment_settles_no_other(inv_books, load):
+    load(income("I1"), reinvest("R1"))
+    result = load(income("I1"), reinvest("R2"))
+    assert result["income_pairs"] == []
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1", "ofx:R2#income", "ofx:R2"]
+    assert not any(DOUBLED in w for w in result["warnings"])
+
+
+def test_stored_single_reinvestment_uses_up_no_other_income(inv_books, load):
+    load(income("I1"), reinvest("R1"))
+    result = load(reinvest("R1"), income("I2"), reinvest("R2"))
+    assert states(result) == ["reinvest_stored_alone", "single"]
+    assert keys(inv_books) == ["ofx:I1", "ofx:R1", "ofx:I2", "ofx:R2"]
+
+
+def test_stored_income_of_another_account_settles_nothing(inv_books, load, write_ofx):
+    imp(inv_books, write_ofx("p.ofx", build_inv_ofx([income(), reinvest()], acctid="55554444",
+                                                    positions=None, availcash=None)),
+        account="Pension")
+    load(reinvest())
+    assert keys(inv_books) == ["ofx:R1#income", "ofx:R1"]
+
+
+def test_dry_run_reports_the_same_pairs_and_writes_nothing(inv_books, load):
+    entries = (income(), reinvest(), reinvest("R2", dt="20260116"))
+    before = inv_counts(inv_books)
+    dry = load(*entries, dry_run=True)
+    assert states(dry) == ["single"] and inv_counts(inv_books) == before
+    real = load(*entries)
+    assert real["income_pairs"] == dry["income_pairs"] and real["counts"] == dry["counts"]
+
+
+def test_an_income_id_shaped_like_a_synthesized_key_is_still_stored(inv_books, load):
+    load(income("R1#income"), reinvest("R1"))
+    assert keys(inv_books) == ["ofx:R1#income", "ofx:R1"] and income_minor(inv_books) == 1234
+
+
+def test_income_pairs_name_no_identifier(inv_books, load):
+    dump = json.dumps(load(income(), reinvest())["income_pairs"])
+    assert "I1" not in dump and "R1" not in dump and FAKE_CUSIP not in dump
+
+
+def test_every_result_has_income_pairs(books, fx):
+    path = fx("bank_v1_cp1252.ofx")
+    assert imp(books, path, account="Checking")["income_pairs"] == []
+    assert imp(books, path, account="Checking")["income_pairs"] == []  # already_imported

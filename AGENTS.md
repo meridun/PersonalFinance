@@ -122,6 +122,9 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf txn record-order` | `txn_record_order` | gated write |
 | `pf txn detach-order` | none | owner-only |
 | `pf txn lookup` | `txn_lookup` | read |
+| `pf txn list-doubled-income` | none | read |
+| `pf txn drop-doubled-income` | none | owner-only |
+| `pf txn restore-reinvest-income` | none | owner-only |
 | `pf transfer candidates` | `transfer_candidates` | read |
 | `pf transfer confirm` | none | owner-only |
 | `pf transfer unlink` | none | owner-only |
@@ -162,7 +165,10 @@ Owner-only flags on a gated write (no tool exposes them):
    you do not know which one, ask the owner. A CSV result has no statement dates or ledger
    balance. For an investment statement also show `balance_parts`: the positions, the cash
    (`AVAILCASH`), the total and the cash rule applied (`added`, `omitted` or `none`), so the
-   owner can compare the total with the broker's site.
+   owner can compare the total with the broker's site. Show `income_pairs` too: each is a
+   reinvestment and the `INCOME` entry that pays for it, by position, date and amount, whose
+   income is counted once. If the owner says a pair is wrong, they put the income row back after
+   the import with `pf txn restore-reinvest-income --txn ID` (owner-only).
 3. Only after the owner agrees, run `import_file(file, account)` (with the same `profile`).
 4. If the result is `already_imported`, say so; if `account_matches` is false, tell the owner
    the file's rows are already in the account(s) listed in `batch_accounts`, not the one asked
@@ -187,6 +193,9 @@ Owner-only flags on a gated write (no tool exposes them):
    refused; only the owner resolves it, by running `pf import <file> --account <name>
    --avail-cash add` (the cash is separate) or `--avail-cash omit` (the cash is that
    position). A statement snapshot can never be changed afterwards.
+10. If a warning says reinvestments count their income twice, pass it on. `pf txn
+    list-doubled-income` (read) shows them; removing the extra row is the owner's, with
+    `pf txn drop-doubled-income --txn ID`, `--dry-run` first.
 
 **Institution change.** When an institution moves an account to another platform (a merger,
 an acquisition, a conversion), the new platform's files carry a different account identifier,
@@ -374,8 +383,11 @@ Recovery from a wrong import is `pf batch revert <id>`, run by the owner, with `
 It removes that batch and the rows it created, takes a snapshot first, and refuses when those rows
 carry owner edits or transfer links unless `--force` is given. `pf restore` of a snapshot remains
 the fallback. Rows a reconciled statement did not store are recovered with `--add-missing`
-instead. An import that adds rows takes a snapshot automatically when a backup directory is
-configured; pass any `warnings` from the result on to the owner.
+instead. A reinvestment's income stored twice needs no revert: the owner removes the extra row with
+`pf txn drop-doubled-income` (dry run, snapshot and `--force` as above), and
+`pf txn restore-reinvest-income` puts it back. An import that adds rows takes a snapshot
+automatically when a backup directory is configured; pass any `warnings` from the result on to
+the owner.
 
 ## Categorizing
 
