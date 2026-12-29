@@ -61,7 +61,7 @@ resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup`, `pf batch list|lookup|record-filed|detach|revert`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income`, `pf batch list|lookup|record-filed|detach|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,

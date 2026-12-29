@@ -4,7 +4,8 @@ Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
 add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
 list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
-record-order|detach-order|lookup, transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
+record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income,
+transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed|detach|revert, balance add|remove|list|backfill|record-filed|detach|
 lookup, report spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
@@ -55,6 +56,7 @@ from . import (
     importer,
     ledger,
     money,
+    reinvest,
     reports,
     rules,
     tags,
@@ -968,6 +970,119 @@ def _cmd_txn_set_tags(args: argparse.Namespace) -> int:
     return 0
 
 
+def _doubled_text(p: dict) -> str:
+    """One doubled reinvestment: its own line and the two income rows' line."""
+    cur = p["currency"]
+    return (f"#{p['reinvest_txn_id']}  {p['reinvest_posted_on']}  "
+            f"{money.format_minor(p['amount_minor'], cur)} {cur}  {sanitize_text(p['account'])}  "
+            f"{sanitize_text(p['payee'] or '')}\n"
+            f"    income twice: #{p['synthesized_txn_id']} (from the REINVEST entry, batch "
+            f"#{p['import_batch_id']} {sanitize_text(p['original_filename'] or '')}) and "
+            f"#{p['income_txn_id']} (INCOME entry, {p['income_posted_on']})")
+
+
+def _cmd_txn_list_doubled_income(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args))
+    try:
+        rows = reinvest.list_doubled(conn, account=args.account)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no reinvestment has its income stored twice")
+    for p in rows:
+        print(_doubled_text(p))
+    return 0
+
+
+def _print_drop(result: dict) -> None:
+    """``pf txn drop-doubled-income`` text output, for a dry run and a real run."""
+    done = result["status"] == "dropped"
+    for p in result["pairs"]:
+        if p["outcome"] == "already_single":
+            print(f"reinvestment #{p['reinvest_txn_id']}: no income row to remove "
+                  "(already counted once)")
+        else:
+            print(f"reinvestment #{p['reinvest_txn_id']}: {'removed' if done else 'would remove'} "
+                  f"income row #{p['synthesized_txn_id']}, "
+                  f"{money.format_minor(p['amount_minor'], p['currency'])} {p['currency']}; "
+                  f"income row #{p['income_txn_id']} stays")
+    _print_removed(result["removed"])
+    for txn_id in result["kept_uncategorized"]:
+        print(f"  note: the income row that stays, #{txn_id}, is uncategorized, but the row "
+              f"{'removed' if done else 'to remove'} has a category - set one with "
+              f"`pf txn set-category --txn {txn_id}`")
+
+
+def _cmd_txn_drop_doubled_income(args: argparse.Namespace) -> int:
+    db_path = _db_path(args)
+    conn = db.open_existing(db_path)
+    try:
+        plan = reinvest.plan_drop(conn, txn_ids=args.txn)
+    finally:
+        conn.close()
+    refusal = reinvest.drop_refusal(plan, force=args.force)
+    if args.dry_run:
+        if args.json:
+            print(json.dumps({**plan, "snapshot": None}, indent=2))
+            return 0
+        print("dry run: nothing written")
+        _print_drop(plan)
+        if refusal is not None:
+            print(f"  a real run is refused: {refusal}")
+        return 0
+    if refusal is not None:
+        raise CliError(refusal)
+    snapshot, pruned = None, []
+    result = plan
+    if plan["status"] == "planned":
+        snapshot, pruned = _snapshot_before_delete(args, db_path, "removing a row")
+        conn = db.open_existing(db_path, readonly=False)
+        try:
+            result = reinvest.drop_doubled(conn, txn_ids=args.txn, force=args.force)
+        finally:
+            conn.close()
+    if args.json:
+        print(json.dumps({**result, "snapshot": str(snapshot) if snapshot else None}, indent=2))
+        return 0
+    if snapshot is not None:
+        print(f"snapshot {snapshot}")
+    _print_drop(result)
+    if result["status"] == "nothing_to_drop":
+        print("nothing to remove")
+    if pruned:
+        print(f"pruned {len(pruned)} old snapshot(s)")
+    return 0
+
+
+def _cmd_txn_restore_reinvest_income(args: argparse.Namespace) -> int:
+    conn = db.open_existing(_db_path(args), readonly=args.dry_run)
+    try:
+        r = reinvest.restore_income(conn, txn_id=args.txn, dry_run=args.dry_run)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    if r["status"] == "nothing_to_restore":
+        print(f"reinvestment #{r['reinvest_txn_id']} already has its income row "
+              f"#{r['synthesized_txn_id']}; nothing to restore")
+        return 0
+    row = (f"{r['posted_on']}  {money.format_minor(r['amount_minor'], r['currency'])} "
+           f"{r['currency']}  {sanitize_text(r['account'])}  {sanitize_text(r['description'])}")
+    if r["status"] == "dry_run":
+        print(f"dry run: would add the income row of reinvestment #{r['reinvest_txn_id']} - "
+              "nothing written")
+    else:
+        print(f"added income row #{r['synthesized_txn_id']} of reinvestment "
+              f"#{r['reinvest_txn_id']}")
+    print(f"  {row}")
+    print("  it has no category until `pf categorize` or `pf txn set-category`")
+    return 0
+
+
 def _print_tag(g: dict) -> None:
     print(f"#{g['tag_id']}  {sanitize_text(g['name'])}  {g['txn_count']} txn(s)")
 
@@ -1479,13 +1594,36 @@ def _print_revert(result: dict, verb: str) -> None:
           f"{sanitize_text(result['original_filename'] or '')}, imported "
           f"{result['imported_at']}, {account})"
           + (" - nothing written" if verb == "dry run:" else ""))
-    for table, ids in result["removed"].items():
+    _print_removed(result["removed"])
+
+
+def _print_removed(removed: dict[str, list]) -> None:
+    """One line per non-empty table: its name, the row count and the ids."""
+    for table, ids in removed.items():
         if not ids:
             continue
         shown = (", ".join(f"#{t}/#{g}" for t, g in ids)
                  if table in ("txn_tag", "txn_part_tag")
                  else ", ".join(f"#{i}" for i in ids))
         print(f"  {table} {len(ids)}: {shown}")
+
+
+def _snapshot_before_delete(args: argparse.Namespace, db_path: Path,
+                            what: str) -> tuple[Path, list[Path]]:
+    """Snapshot (then prune) before ``what`` deletes ledger rows; there is no opt-out. A missing
+    backup directory or a failed snapshot refuses. Returns the snapshot and the pruned files."""
+    try:
+        backup_dir = config.resolve_backup_dir(args.backup_dir, args.config)
+    except config.NoBackupDir as exc:
+        raise CliError(f"{exc}; {what} snapshots the database first - {_BACKUP_DIR_HINT}; "
+                       "nothing changed") from exc
+    keep_last = config.resolve_keep_last(args.config)
+    snapshot = backup.create_backup(db_path, backup_dir)
+    try:
+        return snapshot, backup.prune(backup_dir, keep_last, protect=snapshot)
+    except OSError as exc:
+        _warn(f"pruning old snapshots failed: {exc}")
+        return snapshot, []
 
 
 def _cmd_batch_revert(args: argparse.Namespace) -> int:
@@ -1511,19 +1649,7 @@ def _cmd_batch_revert(args: argparse.Namespace) -> int:
         return 0
     if refusal is not None and not args.force:
         raise CliError(refusal)
-    # The snapshot is taken before any write and has no opt-out: a revert deletes ledger rows.
-    try:
-        backup_dir = config.resolve_backup_dir(args.backup_dir, args.config)
-    except config.NoBackupDir as exc:
-        raise CliError(f"{exc}; a revert snapshots the database first - {_BACKUP_DIR_HINT}; "
-                       "nothing changed") from exc
-    keep_last = config.resolve_keep_last(args.config)
-    snapshot = backup.create_backup(db_path, backup_dir)
-    try:
-        pruned = backup.prune(backup_dir, keep_last, protect=snapshot)
-    except OSError as exc:
-        pruned = []
-        _warn(f"pruning old snapshots failed: {exc}")
+    snapshot, pruned = _snapshot_before_delete(args, db_path, "a revert")
     conn = db.open_existing(db_path, readonly=False)
     try:
         result = ledger.revert_import_batch(conn, batch_id=args.batch_id, force=args.force)
@@ -2099,6 +2225,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--order", metavar="ID", help="an order id (needs --source)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_lookup)
+    p = txn_sub.add_parser(
+        "list-doubled-income", help="reinvestments whose income is stored twice, from an INCOME "
+        "entry and from the REINVEST entry, newest first")
+    p.add_argument("--account", metavar="NAME", help="only this account")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_list_doubled_income)
+    p = txn_sub.add_parser(
+        "drop-doubled-income", help="remove the income row made from a REINVEST entry when the "
+        "INCOME entry is stored too (snapshot first), all or nothing")
+    p.add_argument("--txn", required=True, type=int, action="append",
+                   help="the reinvestment's transaction id (see `pf txn list-doubled-income`); "
+                   "repeat for several")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list what would be removed and any refusals; write nothing")
+    p.add_argument("--force", action="store_true",
+                   help="also when either income row carries owner edits (manual category, note, "
+                        "owner override, manual tag, parts) or a transfer dismissal, or the "
+                        "removed row is in a transfer link")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_drop_doubled_income)
+    p = txn_sub.add_parser(
+        "restore-reinvest-income", help="put back the income row of one reinvestment, after a "
+        "wrong pair at import or a wrong drop-doubled-income")
+    p.add_argument("--txn", required=True, type=int, help="the reinvestment's transaction id")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show the row that would be added; write nothing")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_txn_restore_reinvest_income)
 
     p_transfer = sub.add_parser("transfer",
                                 help="link the two legs of a transfer between your accounts")

@@ -40,6 +40,8 @@ personalfinance/        Python package (the engine)
   money.py              exact decimal text <-> integer minor units
   ofx.py                OFX 1.x/2.x statement parser (untrusted input; no database)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
+  reinvest.py           a REINVEST and the INCOME entry that pays for it: pairing at import;
+                        list, drop and restore of income rows stored twice
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories;
                         transaction documents and orders
@@ -50,6 +52,7 @@ personalfinance/        Python package (the engine)
                         | category add|list|rename | categorize
                         | backup | restore | import | txn list|count|set-owner|set-category
                         | txn record-filed|detach-filed|record-order|detach-order|lookup
+                        | txn list-doubled-income|drop-doubled-income|restore-reinvest-income
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed|detach|revert
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
@@ -113,12 +116,12 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
   every MCP tool with a clear message.
 - **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf tag list`, `pf txn list|count|show|lookup`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
+  `pf category list`, `pf tag list`, `pf txn list|count|show|lookup|list-doubled-income`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
   read tools check the database
   on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
   file never converts or decorates it. Write commands (`pf owner add|rename`,
   `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order`,
+  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|drop-doubled-income|restore-reinvest-income`,
   `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|detach|revert`) and the MCP write tools
   (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
   `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`, `txn_record_order`) run the same checks read-only first, then open
@@ -909,6 +912,30 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
 - **Reinvestment** is income paid and spent inside the account, so it becomes two rows netting
   to zero: income of `+|TOTAL|` (key `ofx:<FITID>#income`, counted) and the internal
   reinvestment of `-|TOTAL|` (key `ofx:<FITID>`), whatever sign the file wrote.
+- **Reinvestment with its own `INCOME` entry.** Some files report the same distribution as an
+  `INCOME` entry too, so the two income rows would count it twice. The import pairs a `REINVEST`
+  with an `INCOME` entry (not `RETOFCAP`) of the same `SECID` and the same absolute amount, at
+  most 5 calendar days apart either way (`reinvest.PAIR_DAYS`), and leaves out the `#income` row.
+  Each entry is used once: nearest date first, then file order. `INCOMETYPE` is not compared, and
+  an entry without a `SECID` never pairs. Pairing runs inside the write transaction, because what
+  the account already stores decides (first match wins):
+
+  | Stored already | Its `INCOME` in the file | The import | `state` |
+  |---|---|---|---|
+  | `#income` row | none | today's two rows (duplicates) | not listed |
+  | `#income` row | stored | nothing new; warns | `both_stored` |
+  | `#income` row | not stored | leaves out the `INCOME` row | `kept_synthesized` |
+  | reinvestment only | any | leaves out `#income` | `single` |
+  | reinvestment only | none | leaves out `#income` | `reinvest_stored_alone` |
+  | neither | none | two rows | not listed |
+  | neither | new or an exact duplicate | leaves out `#income` | `single` |
+  | neither | conflicts with its stored row | two rows, plus the conflict | `income_conflict` |
+
+  Every import result carries `income_pairs` (`state`, `reinvest_ordinal`, `reinvest_posted_on`,
+  `income_ordinal`, `income_posted_on`, `amount_minor`; empty for other formats and for
+  `already_imported`), in the dry run too, and the CLI prints one `income pair:` line each. A
+  left-out row is in none of `counts`. When an entry of the file belongs to a reinvestment whose
+  income is stored twice, `warnings` says so (see "Doubled reinvestment income").
 - **Refused entry types.** `TRANSFER` (shares in or out), `SPLIT`, `JRNLSEC`, `JRNLFUND` and
   `CLOSUREOPT` carry no cash amount (or none with a net effect on the account), and an unknown
   entry type cannot be read safely: either refuses the whole file, naming the entry and its
@@ -945,8 +972,12 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
   decides the snapshot amount.
 - **Known limitations.** An internal buy can still appear as a transfer candidate against an
   unrelated equal inflow elsewhere; a plan that reports payroll contributions only as `BUY*`
-  entries shows internal buys and no contribution income; a file holding both an `INCOME` and
-  a `REINVEST` for one dividend counts the income twice (recategorize one).
+  entries shows internal buys and no contribution income. An `INCOME` and its `REINVEST` in two
+  different files are both counted: the import warns and `pf txn list-doubled-income` shows them,
+  unless the two files name the security differently. A reversal `REINVEST` is stored like a
+  normal one, since files disagree on the sign. Reverting a batch can remove the only income row
+  of a pair whose other half is in another batch: revert both and import again, or use
+  `pf txn restore-reinvest-income`.
 
 After an import that inserted at least one row, the CLI and the MCP tool take a snapshot and
 prune (as `pf backup` does). The import is already committed at that point, so a missing
@@ -1185,6 +1216,39 @@ intact, so recovering from a wrong import no longer means restoring a whole snap
   `already_imported`. Recover by reverting both batches and importing again, by `pf
   import-extraction --add-missing` for an extraction batch (it re-adds the rows the batch
   lacks), or by `pf restore`.
+
+### Doubled reinvestment income
+
+Reinvestments imported before the pairing above, or whose `INCOME` arrived in a later file, have
+their income stored twice. Three CLI-only verbs (no MCP tool) find and correct that; each names a
+reinvestment by its own txn id, which none of them changes.
+
+- **Listing.** `pf txn list-doubled-income [--account NAME] [--json]` (read-only) pairs the stored
+  rows by the import's rule. Stored rows carry no `SECID`, so the same payee (the security's name)
+  within one account stands in for it; two securities sharing a name could be confused, so nothing
+  is removed automatically. An `INCOME` row that already pays for a reinvestment stored without an
+  `#income` row is used up and makes no other one a double.
+- **Removing.** `pf txn drop-doubled-income --txn ID [--txn ID ...] [--dry-run] [--force] [--json]`
+  removes only the `#income` row of each named reinvestment, with the rows hanging off it (a
+  receipt or order reference is listed and goes with it), all or nothing. The other rows, the
+  batch and the balances stay. A reinvestment without an `#income` row is reported as
+  `already_single`, so a second run does nothing, takes no snapshot and exits 0. An id that is not
+  an OFX reinvestment, or whose `#income` row is its only income, refuses the whole run.
+- **Refusals.** Owner edits and transfer pairing, the same list as `pf batch revert`, on the row to
+  remove or on the `INCOME` row that stays refuse without `--force`. When the row that stays does
+  not count as income (a category that is not an income one, on it or on a part, or a transfer
+  link), the run refuses even with `--force`, because the income would be counted zero times:
+  correct that row first. The same check covers the `INCOME` rows of equal distributions of the
+  security within 15 days that are already single, since rows are paired anew on every run. When the removed row has a category and the row that stays has none, the
+  dry run and the result name the latter (`kept_uncategorized`).
+- **Snapshot and atomicity** are those of `pf batch revert`: a snapshot before any write, no
+  opt-out, and one `BEGIN IMMEDIATE` transaction that recomputes the plan and the refusals.
+- **Restoring.** `pf txn restore-reinvest-income --txn ID [--dry-run] [--json]` puts the `#income`
+  row back as an import without an `INCOME` entry would have stored it, in the reinvestment's
+  batch: the remedy for a wrong pair at import, or for a wrong removal. The row has no category
+  until `pf categorize`. A second run does nothing. It only adds one row, so it takes no snapshot.
+- **Limits.** Nothing records the owner's decision, so a restored row is listed as doubled again
+  and overlapping files warn about it.
 
 Not built yet: other formats (XLSX, QIF), and PDFs, which are stored in FilingCabinet with the
 batch pointing at them through `external_ref` (by sha256) rather than copying bytes.
