@@ -370,8 +370,9 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
   amount) is recorded once as one `transfer_dismissal` row, whichever order the ids are given;
   repeating it is a no-op. It is validated like an explicit confirm (the window does not apply),
   except that it accepts a leg with parts or an internal investment row, and changes no
-  transaction, category, tag or link. Candidates leave dismissed pairs out of the graph before components are formed, so a dismissed pair is gone from unambiguous pairs and
-  ambiguous groups alike, and a group it shrinks to one pair is unambiguous (also for
+  transaction, category, tag or link. Candidates leave dismissed pairs out of the graph before
+  components are formed, so a dismissed pair is gone from unambiguous pairs and ambiguous groups
+  alike, and a group it shrinks to one pair is unambiguous (also for
   `confirm --all-unambiguous`). `pf transfer undismiss --txn A --txn B` deletes the row (the pair
   is suggested again when it still meets the candidate rule; undismissing a pair that is not
   dismissed is an error); `pf transfer list --dismissed` lists dismissals, newest first. An explicit
