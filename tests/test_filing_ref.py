@@ -1,5 +1,5 @@
-"""FilingCabinet references on import batches (#10): record, both lookups, refusals; and the
-owner's detach (#121).
+"""FilingCabinet references on import batches (#10): record, both lookups, refusals; the
+owner's detach (#121); and the batch listing's reference and unfiled filter (#119).
 
 Every batch here comes from fabricated OFX (``conftest.build_ofx``); every hash is computed
 from those bytes, never a real document's.
@@ -296,6 +296,54 @@ def test_detach_removes_only_that_batchs_reference(shared):
     assert ledger.lookup_import_batch(conn, sha256=sha)["import_batch_id"] == b
 
 
+# --- batch list (#119) ----------------------------------------------------------------------
+
+def test_batch_list_carries_the_reference(batch):
+    conn, bid, sha = batch
+    (before,) = ledger.list_import_batches(conn)
+    assert before["import_batch_id"] == bid
+    assert before.get("filingcabinet_sha256", "no such key") is None
+    ledger.record_filed(conn, batch_id=bid, sha256=sha)
+    (after,) = ledger.list_import_batches(conn)
+    assert after == {**before, "filingcabinet_sha256": sha}
+    # A second reference row neither inflates txn_count nor replaces the first one.
+    conn.execute("INSERT INTO external_ref (entity_type, entity_id, system, ref_kind, ref_value, "
+                 "created_at) SELECT entity_type, entity_id, system, ref_kind, ?, created_at "
+                 "FROM external_ref WHERE entity_type = 'import_batch'", ("0" * 64,))
+    assert ref_count(conn) == 2
+    assert ledger.list_import_batches(conn) == [after]
+    assert after["txn_count"] == 2
+    assert after["filingcabinet_sha256"] == ledger.lookup_import_batch(
+        conn, batch_id=bid)["filingcabinet_sha256"]
+
+
+def _ids(rows):
+    return [row["import_batch_id"] for row in rows]
+
+
+def test_batch_list_unfiled_judges_each_batch_not_its_document(shared):
+    conn, a, b, sha = shared
+    assert ledger.list_import_batches(conn, unfiled=True) == ledger.list_import_batches(conn)
+    ledger.record_filed(conn, batch_id=a, sha256=sha)
+    left = ledger.list_import_batches(conn, unfiled=True)
+    assert _ids(left) == [b]
+    assert left[0]["source_sha256"] == sha and left[0]["accounts"] == ["Savings"]
+    assert _ids(ledger.list_import_batches(conn)) == [b, a]
+    ledger.record_filed(conn, batch_id=b, sha256=sha)
+    assert ledger.list_import_batches(conn, unfiled=True) == []
+    assert _ids(ledger.list_import_batches(conn)) == [b, a]
+
+
+def test_batch_list_takes_no_path_and_writes_nothing(batch):
+    conn, bid, sha = batch
+    for fn in (ledger.list_import_batches, mcp_server.import_batch_list):
+        assert set(inspect.signature(fn).parameters) == {"conn", "unfiled"}
+    before = list(conn.iterdump())
+    for unfiled in (False, True):
+        ledger.list_import_batches(conn, unfiled=unfiled)
+    assert list(conn.iterdump()) == before
+
+
 # --- CLI ----------------------------------------------------------------------------------
 
 def run(capsys, *argv):
@@ -355,6 +403,34 @@ def test_cli_lookup_is_read_only(capsys, tmp_path):
     assert not missing.exists()
 
 
+def test_cli_batch_list_shows_and_filters_the_reference(shared, db_path, capsys):
+    conn, a, b, sha = shared
+    ls = ("--db", db_path, "batch", "list")
+    ledger.record_filed(conn, batch_id=a, sha256=sha)
+    rc, out, _ = run(capsys, *ls)
+    line_b, line_a = out.splitlines()
+    assert rc == 0
+    assert line_a.startswith(f"#{a}  ")
+    assert line_a.endswith("-> Checking  filingcabinet: recorded")
+    assert line_b.startswith(f"#{b}  ")
+    assert line_b.endswith("-> Savings  filingcabinet: not recorded")
+    assert run(capsys, *ls, "--unfiled") == (0, line_b + "\n", "")
+    rc, out, _ = run(capsys, *ls, "--json")
+    assert rc == 0 and json.loads(out) == ledger.list_import_batches(conn)
+    rc, out, _ = run(capsys, *ls, "--unfiled", "--json")
+    assert rc == 0 and _ids(json.loads(out)) == [b]
+    ledger.record_filed(conn, batch_id=b, sha256=sha)
+    assert run(capsys, *ls, "--unfiled") == (0, "no unfiled import batches\n", "")
+    assert run(capsys, *ls, "--unfiled", "--json") == (0, "[]\n", "")
+    assert len(run(capsys, *ls)[1].splitlines()) == 2
+
+
+def test_cli_batch_list_with_no_batches(conn, db_path, capsys):
+    assert run(capsys, "--db", db_path, "batch", "list") == (0, "no import batches\n", "")
+    assert run(capsys, "--db", db_path, "batch", "list", "--unfiled") == (
+        0, "no unfiled import batches\n", "")
+
+
 def test_cli_detach(batch, db_path, capsys):
     conn, bid, sha = batch
     detach = ("--db", db_path, "batch", "detach", "--batch", bid, "--sha256", sha)
@@ -388,6 +464,29 @@ def test_mcp_lookup_mirrors_engine(batch):
         conn, sha256=sha)
     with pytest.raises(mcp_server.ToolError, match="no import batch #999"):
         mcp_server.import_batch_lookup(conn, batch_id=999)
+
+
+def test_mcp_batch_list_filters_unfiled(shared):
+    conn, a, b, sha = shared
+    ledger.record_filed(conn, batch_id=a, sha256=sha)
+    assert mcp_server.import_batch_list(conn) == ledger.list_import_batches(conn)
+    rows = mcp_server.import_batch_list(conn, unfiled=True)
+    assert rows == ledger.list_import_batches(conn, unfiled=True)
+    assert _ids(rows) == [b]
+    for bad in ("yes", 1, None):
+        with pytest.raises(mcp_server.ToolError, match="unfiled must be true or false"):
+            mcp_server.import_batch_list(conn, unfiled=bad)
+
+
+def test_mcp_batch_list_schema():
+    pytest.importorskip("mcp.server.fastmcp")
+    import asyncio
+
+    tools = {t.name: t for t in asyncio.run(mcp_server.build_server().list_tools())}
+    tool = tools["import_batch_list"]
+    assert set(tool.inputSchema["properties"]) == {"unfiled"}
+    assert tool.annotations.readOnlyHint is True
+    assert "filingcabinet_sha256" in tool.description and "unfiled" in tool.description
 
 
 def test_mcp_record_writes_and_maps_refusals(batch, db_path, monkeypatch):

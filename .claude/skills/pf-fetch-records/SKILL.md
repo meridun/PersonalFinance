@@ -110,7 +110,8 @@ say so rather than treating it as a fault.
 After a successful import, file the original with FilingCabinet and record the reference, in the
 order the [AGENTS.md](../../../AGENTS.md#filing-imported-statement-files) procedure gives:
 confirm filed by hash, `import_batch_record_filed`, check with `import_batch_lookup`, and only
-then remove the file from the inbox. If any step fails, leave the file where it is.
+then remove the file from the inbox. If any step fails, leave the file where it is. To file many
+batches at once, use the [pf-file-statements](../pf-file-statements/SKILL.md) skill.
 
 ### 8. Documents
 

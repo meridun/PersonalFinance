@@ -73,6 +73,10 @@ Status: **built for import batches, balance snapshots and transactions**.
 - **Lookup:** `pf batch lookup --batch N | --sha256 HEX` (MCP `import_batch_lookup`) traces a
   batch to its document and a document to its batch. A sha256 matches only a recorded
   reference, never the bare file hash.
+- **Unfiled:** `pf batch list` (MCP `import_batch_list`) gives each batch's
+  `filingcabinet_sha256`, null until recorded; `--unfiled` (`unfiled`) keeps only the batches
+  with none. It judges each batch, not its document. The `pf-file-statements` skill
+  ([SKILL.md](../.github/skills/pf-file-statements/SKILL.md)) files many of them.
 - **Detach:** `pf batch detach --batch N --sha256 HEX` (CLI-only), for a document that has left
   the store. It removes only that batch's reference; the batch, its rows and other batches'
   references stay, and a reference the batch does not hold is refused. No file is touched and no

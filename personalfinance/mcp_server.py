@@ -199,10 +199,11 @@ def txn_count(
         raise ToolError(str(exc)) from exc
 
 
-def import_batch_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """[read] Import batches, newest first. Mirrors ``pf batch list --json``."""
+def import_batch_list(conn: sqlite3.Connection, unfiled: bool = False) -> list[dict[str, Any]]:
+    """[read] Import batches, newest first, each with its FilingCabinet reference; ``unfiled``
+    keeps only those with none. Mirrors ``pf batch list --json``."""
     try:
-        return _ledger.list_import_batches(conn)
+        return _ledger.list_import_batches(conn, unfiled=_flag(unfiled, "unfiled"))
     except db.DbError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -735,9 +736,11 @@ def build_server():
         return _run(tag_list)
 
     @server.tool(name="import_batch_list", annotations=ro)
-    def import_batch_list_tool() -> list[dict]:
-        """Imported statement files, newest first, with their transaction counts."""
-        return _run(import_batch_list)
+    def import_batch_list_tool(unfiled: StrictBool = False) -> list[dict]:
+        """Imported statement files, newest first, with their transaction counts, source_sha256
+        and filingcabinet_sha256, the recorded FilingCabinet reference (null until recorded).
+        unfiled=true returns only the files with no recorded reference."""
+        return _run(lambda conn: import_batch_list(conn, unfiled))
 
     @server.tool(name="import_batch_lookup", annotations=ro)
     def import_batch_lookup_tool(batch_id: StrictInt | None = None,

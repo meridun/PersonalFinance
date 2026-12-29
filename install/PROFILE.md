@@ -4,11 +4,11 @@ The template for a private PersonalFinance install. Copy this file into the inst
 blanks there; never fill it here, because this repository is public. The steps are in
 `docs/Development_InstallAdoption.md` in the framework checkout.
 
-**Which repository.** `AGENTS.md` and the `pf-fetch-records` skill are the ones in the framework
-checkout. Where they say "this repository" or "the repository" they mean the framework checkout,
-never the install repository, and their relative paths resolve in the framework checkout too. The
-rules file, CSV profiles and playbooks therefore belong in the install. Statements, the database and
-the key file belong in neither.
+**Which repository.** `AGENTS.md` and the `pf-fetch-records` and `pf-file-statements` skills are the
+ones in the framework checkout. Where they say "this repository" or "the repository" they mean the
+framework checkout, never the install repository, and their relative paths resolve in the framework
+checkout too. The rules file, CSV profiles and playbooks therefore belong in the install.
+Statements, the database and the key file belong in neither.
 
 **Precedence.** Inside a work-loop pass this profile wins wherever it is stricter than `AGENTS.md`
 or the skill, and it never loosens either. Two places differ from what they say:

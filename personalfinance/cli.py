@@ -1387,19 +1387,20 @@ def _cmd_report_net_worth(args: argparse.Namespace) -> int:
 def _cmd_batch_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
-        rows = ledger.list_import_batches(conn)
+        rows = ledger.list_import_batches(conn, unfiled=args.unfiled)
     finally:
         conn.close()
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
     if not rows:
-        print("no import batches")
+        print("no unfiled import batches" if args.unfiled else "no import batches")
         return 0
     for b in rows:
         where = f"  -> {', '.join(b['accounts'])}" if b["accounts"] else ""
         print(f"#{b['import_batch_id']}  {b['imported_at']}  {b['format']}  "
-              f"{b['original_filename']}  {b['txn_count']} txn(s){where}")
+              f"{b['original_filename']}  {b['txn_count']} txn(s){where}  "
+              f"filingcabinet: {'recorded' if b['filingcabinet_sha256'] else 'not recorded'}")
     return 0
 
 
@@ -2124,6 +2125,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch = sub.add_parser("batch", help="import batches")
     batch_sub = p_batch.add_subparsers(dest="batch_command", required=True)
     p = batch_sub.add_parser("list", help="list import batches, newest first")
+    p.add_argument("--unfiled", action="store_true",
+                   help="only batches with no FilingCabinet reference")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_list)
     p = batch_sub.add_parser(
