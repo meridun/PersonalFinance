@@ -402,3 +402,30 @@ def test_import_file_reports_balance_parts_and_refuses_ambiguous_cash(live):
         mcp_server.import_file("amb.ofx", "Brokerage")
     assert _txn_count(db_path) == 0
     assert "avail_cash" not in inspect.signature(mcp_server.import_file).parameters
+
+
+def test_import_file_reports_income_pairs_and_doubled_income(live):
+    from conftest import build_inv_ofx, inv_entry
+
+    db_path, inbox = live
+    conn = db.connect(db_path)
+    try:
+        accounts.add_account(conn, name="Brokerage", type="investment")
+    finally:
+        conn.close()
+
+    def load(name, *entries, **kwargs):
+        (inbox / name).write_bytes(build_inv_ofx(list(entries), positions=None,
+                                                 availcash=None).encode())
+        return mcp_server.import_file(name, "Brokerage", **kwargs)
+
+    paid = inv_entry("INCOME", "I1", "12.34")
+    reinvested = inv_entry("REINVEST", "R1", "-12.34")
+    dry = load("pair.ofx", paid, reinvested, dry_run=True)
+    assert [p["state"] for p in dry["income_pairs"]] == ["single"]
+    assert _txn_count(db_path) == 0
+    assert load("pair.ofx", paid, reinvested)["income_pairs"] == dry["income_pairs"]
+    assert _txn_count(db_path) == 2
+    load("alone.ofx", inv_entry("REINVEST", "R2", "-5.00"))
+    late = load("late.ofx", inv_entry("INCOME", "I2", "5.00"))
+    assert any("income twice" in w for w in late["warnings"])

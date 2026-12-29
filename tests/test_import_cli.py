@@ -5,7 +5,15 @@ import shutil
 from pathlib import Path
 
 import pytest
-from conftest import FAKE_ACCTID, FAKE_BANKID, FAKE_CARD, build_ofx, txn
+from conftest import (
+    FAKE_ACCTID,
+    FAKE_BANKID,
+    FAKE_CARD,
+    build_inv_ofx,
+    build_ofx,
+    inv_entry,
+    txn,
+)
 
 from personalfinance import backup, cli
 
@@ -702,3 +710,58 @@ def test_reimport_leaves_existing_descriptions_as_they_are(pf, tmp_path):
     assert rc == 0 and "new 0, duplicate 1, conflict 0" in out
     rows = json.loads(pf("txn", "list", "--json")[1])
     assert [r["payee"] for r in rows] == ["Old name"]
+
+
+# --- a REINVEST whose income is also an INCOME entry (#126) ---------------------------------
+
+def _inv_file(path, *entries):
+    path.write_bytes(build_inv_ofx(list(entries), positions=None, availcash=None).encode())
+    return path
+
+
+def test_income_pairs_are_printed(pf, tmp_path):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    path = _inv_file(tmp_path / "pair.ofx", inv_entry("INCOME", "I1", "12.34", "20260115"),
+                     inv_entry("REINVEST", "R1", "-12.34", "20260118"))
+    line = ("  income pair: REINVEST (transaction 2, 2026-01-18) and INCOME (transaction 1, "
+            "2026-01-15), 12.34: income counted once, from the INCOME entry")
+    for extra in (("--dry-run",), ()):
+        rc, out, _ = pf("import", path, "--account", "Brokerage", *extra)
+        assert rc == 0 and line in out.splitlines() and "new 2, duplicate 0" in out
+
+
+def test_income_pairs_in_json(pf, tmp_path):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+    path = _inv_file(tmp_path / "pair.ofx", inv_entry("INCOME", "I1", "12.34"),
+                     inv_entry("REINVEST", "R1", "-12.34"))
+    for extra in (("--dry-run",), ()):
+        rc, out, _ = pf("import", path, "--account", "Brokerage", "--json", *extra)
+        pairs = json.loads(out)["income_pairs"]
+        assert rc == 0 and [(p["state"], p["amount_minor"]) for p in pairs] == [("single", 1234)]
+
+
+def test_every_income_pair_state_is_worded(pf, tmp_path):
+    assert pf("account", "add", "--name", "Brokerage", "--type", "investment")[0] == 0
+
+    def load(name, *entries):
+        rc, out, err = pf("import", _inv_file(tmp_path / name, *entries), "--account",
+                          "Brokerage")
+        assert rc == 0
+        return out, err
+
+    one = inv_entry("REINVEST", "R1", "-12.34")
+    paid = inv_entry("INCOME", "I1", "12.34")
+    load("a.ofx", one)
+    out, _ = load("b.ofx", paid, one)
+    assert "income already stored from the REINVEST entry, INCOME entry left out" in out
+    out, err = load("c.ofx", paid)
+    assert "warning: " in err and "income twice" in err
+    out, err = load("d.ofx", one, paid)
+    assert "both income rows are stored" in out and "income twice" in err
+    load("e.ofx", inv_entry("INCOME", "I2", "5.00"), inv_entry("REINVEST", "R2", "-5.00"))
+    out, _ = load("f.ofx", inv_entry("REINVEST", "R2", "-5.00"))
+    assert ("  income pair: REINVEST (transaction 1, 2026-01-10), 5.00: already stored "
+            "without an income row, none added") in out.splitlines()
+    load("g.ofx", inv_entry("INCOME", "I3", "7.00"))
+    out, _ = load("h.ofx", inv_entry("INCOME", "I3", "8.00"), inv_entry("REINVEST", "R3", "-8.00"))
+    assert "INCOME entry conflicts with its stored row, REINVEST income row used" in out

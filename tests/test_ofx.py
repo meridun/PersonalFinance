@@ -830,3 +830,20 @@ def test_is_decimal_text_matches_the_units_shape():
         assert ofx.is_decimal_text(good)
     for bad in ("", "1.2.3", "1e5", "abc", "1 000", "9" * 41):
         assert not ofx.is_decimal_text(bad)
+
+
+# --- the security key of an entry (#126) ----------------------------------------------------
+
+@pytest.mark.parametrize("kind,total", [("INCOME", "1.00"), ("REINVEST", "-1.00"),
+                                        ("BUYMF", "-1.00"), ("SELLSTOCK", "1.00")])
+def test_investment_entry_carries_its_security_key(kind, total):
+    (t,) = inv([inv_entry(kind, "F1", total)]).transactions
+    assert t.security_key == ("CUSIP", FAKE_CUSIP)
+
+
+def test_entries_naming_no_security_have_no_security_key():
+    a, b = inv([inv_entry("INCOME", "I1", "1.00", secid=None),
+                inv_entry("INVBANKTRAN", "C1", "1.00")]).transactions
+    assert a.security_key is None and b.security_key is None
+    (bank,) = only(ofx.parse(build_ofx([txn("T1", "-1.00")]).encode())).transactions
+    assert bank.security_key is None

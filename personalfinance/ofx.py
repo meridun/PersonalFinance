@@ -140,7 +140,9 @@ class Transaction:
     whether it only moves money between cash and holdings inside the account, ``ofx_type`` is
     the entry's element name and ``income_type`` its ``INCOMETYPE``. ``units_text`` and
     ``unit_price_text`` are sanitised decimal text, never converted. ``name`` is the security's
-    name and ``memo`` the ``INVTRAN`` ``MEMO``. All None/False for bank and card statements.
+    name, ``memo`` the ``INVTRAN`` ``MEMO`` and ``security_key`` the ``SECID`` as
+    ``(UNIQUEIDTYPE, UNIQUEID)`` (None without one). All None/False for bank and card
+    statements.
     """
 
     ordinal: int
@@ -156,6 +158,7 @@ class Transaction:
     unit_price_text: str | None = None
     ofx_type: str | None = None
     income_type: str | None = None
+    security_key: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -714,7 +717,7 @@ def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
                            "into the account, so the file's sign cannot be trusted")
     units = _decimal_text(base, "UNITS", here)
     unit_price = _decimal_text(base, "UNITPRICE", here)
-    payee = None
+    payee = key = None
     secid = base.child("SECID", here)
     if secid is not None:
         key = _security_key(secid, here)
@@ -734,6 +737,7 @@ def _investment_entry(node: _Node, ordinal: int, where: str, curdef: str,
         unit_price_text=unit_price,
         ofx_type=kind,
         income_type=_text(base.leaf("INCOMETYPE", here)),
+        security_key=key,
     )
 
 

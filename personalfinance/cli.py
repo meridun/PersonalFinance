@@ -556,6 +556,8 @@ def _print_import(result: dict) -> None:
               f"ledger {old['posted_on']} {money.format_minor(old['amount_minor'], currency)}, "
               f"file {new['posted_on']} {money.format_minor(new['amount_minor'], currency)} "
               "- not changed")
+    for pair in result.get("income_pairs", []):
+        print(f"  income pair: {_income_pair_text(pair, currency)}")
     for a in result.get("added", []):
         txn = f" as txn #{a['txn_id']}" if a["txn_id"] is not None else ""
         print(f"  added: row {a['ordinal']}{txn}: {a['posted_on']} "
@@ -607,6 +609,24 @@ def _print_import(result: dict) -> None:
         print(f"  {importer.unbound_notice(result['format'])}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
+
+
+_INCOME_PAIR_STATES = {
+    "single": "income counted once, from the INCOME entry",
+    "reinvest_stored_alone": "already stored without an income row, none added",
+    "kept_synthesized": "income already stored from the REINVEST entry, INCOME entry left out",
+    "both_stored": "both income rows are stored, so the income is counted twice",
+    "income_conflict": "INCOME entry conflicts with its stored row, REINVEST income row used",
+}
+
+
+def _income_pair_text(pair: dict, currency: str) -> str:
+    """One ``income_pairs`` entry: the entries' positions and dates, the amount, the outcome."""
+    income = ("" if pair["income_ordinal"] is None else
+              f" and INCOME (transaction {pair['income_ordinal']}, {pair['income_posted_on']})")
+    return (f"REINVEST (transaction {pair['reinvest_ordinal']}, {pair['reinvest_posted_on']})"
+            f"{income}, {money.format_minor(pair['amount_minor'], currency)}: "
+            f"{_INCOME_PAIR_STATES[pair['state']]}")
 
 
 def _balance_parts_text(parts: dict, currency: str) -> str:
