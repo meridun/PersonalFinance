@@ -1229,8 +1229,10 @@ def _print_pair(p: dict, verb: str = "") -> None:
     record_id = p.get("transfer_link_id", p.get("transfer_dismissal_id"))
     head = f"{verb}#{record_id}  " if record_id is not None else ""
     print(f"{head}{p['days_apart']} day(s) apart{owners}")
-    print(f"  out {_leg_text(p['out'])}")
-    print(f"  in  {_leg_text(p['in'])}")
+    for leg, label in (("out", "out"), ("in", "in ")):
+        action = p.get(f"{leg}_action")
+        suffix = f"  [{sanitize_text(action)}]" if action else ""
+        print(f"  {label} {_leg_text(p[leg])}{suffix}")
 
 
 def _cmd_transfer_candidates(args: argparse.Namespace) -> int:
@@ -1332,7 +1334,7 @@ def _cmd_transfer_list(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args))
     try:
         links = (transfers.list_dismissals(conn) if args.dismissed
-                 else transfers.list_links(conn))
+                 else transfers.list_links(conn, non_cash=args.non_cash))
     finally:
         conn.close()
     if args.json:
@@ -1340,6 +1342,9 @@ def _cmd_transfer_list(args: argparse.Namespace) -> int:
         return 0
     if not links and args.dismissed:
         print("no dismissed pairs - see `pf transfer candidates`")
+        return 0
+    if not links and args.non_cash:
+        print("no transfer links with a non-cash investment leg")
         return 0
     if not links:
         print("no transfer links - see `pf transfer candidates`")
@@ -2276,7 +2281,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--window-days", type=int, help=f"with --all-unambiguous: {window_help}")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_transfer_confirm)
-    p = transfer_sub.add_parser("unlink", help="remove the link a transaction belongs to")
+    p = transfer_sub.add_parser("unlink", help="remove the link a transaction belongs to; a link "
+                                "with a buy, sale or reinvestment leg cannot be made again")
     p.add_argument("--txn", required=True, type=int, help="transaction id of either leg")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_transfer_unlink)
@@ -2291,8 +2297,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="machine-readable output")
         p.set_defaults(func=func)
     p = transfer_sub.add_parser("list", help="list linked transfers, newest first")
-    p.add_argument("--dismissed", action="store_true",
-                   help="list pairs dismissed as not a transfer instead of links")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--dismissed", action="store_true",
+                       help="list pairs dismissed as not a transfer instead of links")
+    which.add_argument("--non-cash", action="store_true",
+                       help="only links with a leg whose investment action is not cash (a buy, "
+                       "sale, reinvestment, income or fee), showing each leg's action")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_transfer_list)
 

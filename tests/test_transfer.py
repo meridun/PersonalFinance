@@ -864,3 +864,165 @@ def test_investment_contribution_pairs_with_its_checking_leg(books, tmp_path):
         "SELECT txn_id, dedup_key FROM txn")}
     pairs = _pairs(transfers.find_candidates(books))
     assert (ids["ofx:K1"], ids["ofx:SYN-I-0001"]) in pairs
+
+
+# --- internal investment rows (#127) --------------------------------------------------------
+
+def _invest(conn, txn_id, action):
+    internal = int(action in ("buy", "sell", "reinvest"))
+    with conn:
+        conn.execute("INSERT INTO txn_investment (txn_id, action, internal, created_at) "
+                     "VALUES (?, ?, ?, ?)", (txn_id, action, internal, NOW))
+
+
+def test_internal_buy_and_sale_are_never_candidates(books, capsys, db_path, monkeypatch):
+    _invest(books, _txn(books, 1, "2026-03-02", "buy", -50000), "buy")
+    _invest(books, _txn(books, 2, "2026-03-02", "sell", 50000), "sell")
+    empty = {"window_days": 3, "unambiguous": [], "ambiguous": []}
+    assert transfers.find_candidates(books) == empty
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "candidates", "--json")
+    assert rc == 0 and json.loads(out) == empty
+    monkeypatch.setenv("PF_DB", str(db_path))
+    conn = mcp_server._connect()
+    try:
+        assert mcp_server.transfer_candidates(conn) == empty
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("action", "amount"), [
+    ("buy", -50000), ("reinvest", -7), ("reinvest", 7), ("sell", 50000)])
+def test_one_internal_leg_is_never_a_candidate(books, action, amount):
+    _invest(books, _txn(books, 1, "2026-06-30", "inv", amount), action)
+    _txn(books, 2, "2026-06-30", "bank", -amount)
+    assert transfers.find_candidates(books, window_days=31) == {
+        "window_days": 31, "unambiguous": [], "ambiguous": []}
+    assert transfers.link_unambiguous(books)["linked"] == []
+
+
+@pytest.fixture()
+def beside_internal(books):
+    """A buy, a sale and a real cash pair, all of 500.00 and within the window."""
+    buy = _txn(books, 1, "2026-03-02", "buy", -50000)
+    sale = _txn(books, 2, "2026-03-02", "sell", 50000)
+    _invest(books, buy, "buy")
+    _invest(books, sale, "sell")
+    o = _txn(books, 3, "2026-03-03", "o", -50000)
+    i = _txn(books, 5, "2026-03-03", "i", 50000)
+    return books, o, i
+
+
+def test_cash_pair_beside_internal_rows_is_unambiguous(beside_internal):
+    conn, o, i = beside_internal
+    result = transfers.find_candidates(conn)
+    assert _pairs(result) == [(o, i)] and result["ambiguous"] == []
+    bulk = transfers.link_unambiguous(conn)
+    assert [(x["out"]["txn_id"], x["in"]["txn_id"]) for x in bulk["linked"]] == [(o, i)]
+    assert bulk["ambiguous_skipped"] == 0
+
+
+def test_cli_confirm_all_links_only_the_cash_pair(beside_internal, capsys, db_path):
+    conn, o, i = beside_internal
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "confirm", "--all-unambiguous",
+                     "--json")
+    assert rc == 0
+    assert [(x["out"]["txn_id"], x["in"]["txn_id"]) for x in json.loads(out)["linked"]] == [
+        (o, i)]
+    assert len(transfers.list_links(conn)) == 1
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(("out_action", "in_action", "named"), [
+    ("buy", None, "#1 (buy)"), (None, "sell", "#2 (sell)"), ("reinvest", "sell", "#1 (reinvest)"),
+    ("cash", "sell", "#2 (sell)")])
+def test_explicit_link_of_an_internal_row_is_refused(books, out_action, in_action, named, swap):
+    ids = [_txn(books, 1, "2026-03-02", "o", -50000), _txn(books, 2, "2026-03-02", "i", 50000)]
+    for txn_id, action in zip(ids, (out_action, in_action), strict=True):
+        if action:
+            _invest(books, txn_id, action)
+    with pytest.raises(ValueError) as exc:
+        transfers.link_pair(books, txn_ids=ids[::-1] if swap else ids)
+    assert str(exc.value) == (
+        f"transaction {named} only moves money between cash and holdings inside its account, "
+        "so it is never a transfer leg; nothing linked")
+    assert transfers.list_links(books) == []
+    assert not books.in_transaction
+
+
+def test_cli_confirm_refuses_an_internal_row(books, capsys, db_path):
+    o = _txn(books, 1, "2026-03-02", "o", -50000)
+    i = _txn(books, 2, "2026-03-02", "i", 50000)
+    _invest(books, o, "buy")
+    rc, out, err = run(capsys, "--db", db_path, "transfer", "confirm", "--txn", o, "--txn", i)
+    assert rc == 1 and out == ""
+    assert err.startswith(f"error: transaction #{o} (buy) ")
+    assert transfers.list_links(books) == []
+
+
+def test_existing_link_and_dismissal_on_internal_rows_are_kept(books):
+    o = _txn(books, 1, "2026-03-02", "o", -50000)
+    i = _txn(books, 2, "2026-03-02", "i", 50000)
+    link = transfers.link_pair(books, txn_ids=[o, i])
+    _invest(books, o, "buy")
+    _invest(books, i, "sell")
+    assert transfers.list_links(books) == [link]
+    assert transfers.unlink(books, txn_id=o) == link
+    assert transfers.list_links(books) == []
+    with pytest.raises(ValueError, match="never a transfer leg"):
+        transfers.link_pair(books, txn_ids=[o, i])
+    assert transfers.dismiss_pair(books, txn_ids=[o, i])["already_dismissed"] is False
+    assert [(d["out"]["txn_id"], d["in"]["txn_id"]) for d in transfers.list_dismissals(books)
+            ] == [(o, i)]
+    transfers.undismiss_pair(books, txn_ids=[o, i])
+    assert transfers.list_dismissals(books) == []
+    assert _pairs(transfers.find_candidates(books)) == []
+
+
+def test_non_internal_investment_row_still_pairs_and_links(books):
+    o = _txn(books, 1, "2026-03-02", "o", -50000)
+    i = _txn(books, 2, "2026-03-02", "i", 50000)
+    _invest(books, i, "cash")
+    assert _pairs(transfers.find_candidates(books)) == [(o, i)]
+    link = transfers.link_pair(books, txn_ids=[o, i])
+    assert (link["out"]["txn_id"], link["in"]["txn_id"]) == (o, i)
+
+
+def test_list_non_cash_links(books, capsys, db_path):
+    assert transfers.list_links(books, non_cash=True) == []
+    outs = []
+    for day, (leg, action) in enumerate(
+            ((0, None), (1, "cash"), (0, "buy"), (1, "income")), start=1):
+        pair = [_txn(books, 1, f"2026-04-0{day}", f"o{day}", -100 * day),
+                _txn(books, 2, f"2026-04-0{day}", f"i{day}", 100 * day)]
+        transfers.link_pair(books, txn_ids=pair)
+        if action:
+            _invest(books, pair[leg], action)
+        outs.append(pair[0])
+    every = transfers.list_links(books)
+    assert [x["out"]["txn_id"] for x in every] == outs[::-1]
+    assert not any({"out_action", "in_action"} & set(x) for x in every)
+    found = transfers.list_links(books, non_cash=True)
+    assert [x["out"]["txn_id"] for x in found] == [outs[3], outs[2]]
+    assert [(x["out"]["txn_id"], x["out_action"], x["in_action"]) for x in found] == [
+        (outs[3], None, "income"), (outs[2], "buy", None)]
+    assert [{k: v for k, v in x.items() if k not in ("out_action", "in_action")}
+            for x in found] == every[:2]
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--non-cash", "--json")
+    assert rc == 0 and json.loads(out) == found
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--non-cash")
+    lines = out.splitlines()
+    assert rc == 0 and len(lines) == 6
+    assert [line.endswith(("  [buy]", "  [income]")) for line in lines] == [
+        False, False, True, False, True, False]
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list")
+    assert rc == 0 and len(out.splitlines()) == 12 and "[" not in out
+
+
+def test_cli_list_non_cash_empty_and_exclusive(books, capsys, db_path):
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--non-cash")
+    assert rc == 0 and out == "no transfer links with a non-cash investment leg\n"
+    rc, out, _ = run(capsys, "--db", db_path, "transfer", "list", "--non-cash", "--json")
+    assert rc == 0 and json.loads(out) == []
+    with pytest.raises(SystemExit) as exc:
+        run(capsys, "--db", db_path, "transfer", "list", "--non-cash", "--dismissed")
+    assert exc.value.code == 2
