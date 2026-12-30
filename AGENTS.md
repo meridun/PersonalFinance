@@ -215,9 +215,13 @@ step runs only after the one before it succeeded:
 
 1. The import succeeded: `imported` or `already_imported` gives the `import_batch_id`, and
    `import_batch_list` gives its `source_sha256`.
-2. Hand the inbox file over through the document store's own inbound hand-off: copy it, do not
-   move it, to where the store receives documents, and have the store take it in. In FilingCabinet:
-   copy it into FilingCabinet's inbox, then run `ingest --inbox`, as section 7 of the
+2. First find which file types the store accepts, from its own configuration or documentation; ask
+   the owner if you cannot determine them. A file of any other type is not handed off: do not send
+   it to the store, report it with its type, and leave it in PersonalFinance's inbox with every
+   batch of that document unfiled. Hand the inbox file over through the document store's own
+   inbound hand-off: copy it, do not move it, to where the store receives documents, and have the
+   store take it in. In FilingCabinet: copy it into FilingCabinet's inbox, then run
+   `ingest --inbox`, as section 7 of the
    [interop contract](https://github.com/meridun/FilingCabinet/blob/dev/docs/Architecture_Interop.md)
    describes.
 3. Confirm that the document store holds a document with exactly that sha256, and that at least
@@ -230,6 +234,16 @@ step runs only after the one before it succeeded:
 4. Call `import_batch_record_filed(batch_id, sha256)`.
 5. Call `import_batch_lookup(batch_id)` and check that `filingcabinet_sha256` is set.
 6. Only then remove the file from the inbox.
+
+In FilingCabinet the accepted types are `[ingest].extensions` in FilingCabinet's own
+`config.toml`, or its default, `.pdf` and image types, when the key is not set. The default does
+not include `.ofx`, `.qfx` or `.csv`. Compare extensions in lowercase. Only the owner changes the
+setting; never edit the store's configuration yourself. A list that is set replaces the default,
+so the owner restates the default types beside the added ones, taking them from the commented
+`extensions` line in FilingCabinet's `config.example.toml`. A default type left out is no longer
+scanned, and the next ingest that covers documents of that type marks them missing. Each entry
+needs its leading dot (`".ofx"`): without it the entry matches nothing, and there is no error. Once
+the type is accepted, filing resumes at step 2.
 
 If any step fails, stop and leave the file in the inbox. To find the batch for a filed
 document later, call `import_batch_lookup(sha256=...)`. A document imported for several

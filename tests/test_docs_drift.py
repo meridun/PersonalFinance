@@ -302,6 +302,28 @@ def test_filing_step_2_names_the_stores_hand_off():
     assert not missing, f"AGENTS.md filing step 2 does not name {missing}: {step!r}"
 
 
+def test_filing_step_2_checks_the_file_type():
+    blocks = _blocks(_filing_section())
+    step = next((b for b in blocks if b.startswith("2. ")), "")
+    check, copied, _ = step.partition("copy it")
+    assert copied, f"AGENTS.md filing step 2 does not say to copy the file: {step!r}"
+    terms = ("which file types the store accepts", "of any other type is not handed off",
+             "report it with its type", "leave it in PersonalFinance's inbox",
+             "every batch of that document unfiled")
+    missing = [t for t in terms if t not in check]
+    assert not missing, f"AGENTS.md filing step 2 does not say {missing} before the copy: {step!r}"
+
+    setting = next((b for b in blocks if "`[ingest].extensions`" in b), "")
+    terms = ("The default does not include `.ofx`, `.qfx` or `.csv`",
+             "Only the owner changes the setting",
+             "never edit the store's configuration",
+             "A list that is set replaces the default",
+             "restates the default types",
+             'needs its leading dot (`".ofx"`)')
+    missing = [t for t in terms if t not in setting]
+    assert not missing, f"AGENTS.md filing section does not say {missing}: {setting!r}"
+
+
 def test_bulk_filing_skill_is_linked_and_names_the_tools():
     section = _filing_section()
     assert f"`{FILING_SKILL}`" in section and "`import_batch_list(unfiled=true)`" in section
