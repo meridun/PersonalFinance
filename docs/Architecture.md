@@ -114,18 +114,17 @@ rules.example.toml      the rules file format, with invented rules (the real fil
   snapshot and never migrates (see "Storage and backups").
 - **A database is migrated** when `schema_migrations` records every file in `migrations/`. Any
   other state (missing, empty, foreign, half-migrated, behind) fails every other command and
-  every MCP tool with a clear message.
-- **Read paths cannot write.** `pf status`, `pf owner list`, `pf account list|owner-history`,
-  `pf category list`, `pf tag list`, `pf txn list|count|show|lookup|list-doubled-income`, `pf transfer candidates|list`, `pf batch list|lookup` and the MCP
-  read tools check the database
-  on a read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong
-  file never converts or decorates it. Write commands (`pf owner add|rename`,
-  `pf account add|set-owner|set-group|rename|set-dates|unset-owner-change`, `pf category add|rename`,
-  `pf tag add|rename`, `pf categorize`, `pf txn set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|drop-doubled-income|restore-reinvest-income`,
-  `pf transfer confirm|unlink|dismiss|undismiss`, `pf import`, `pf batch record-filed|detach|revert`) and the MCP write tools
-  (`import_file`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-  `txn_set_tags`, `txn_set_note`, `txn_split`, `txn_record_filed`, `txn_record_order`) run the same checks read-only first, then open
-  read-write.
+  every MCP tool with a clear message, with these exceptions: `pf paths` and its MCP tool need
+  no database; `pf backup` accepts a database whose schema is behind, but still refuses a
+  missing or foreign one; `pf restore` works without a migrated database.
+- **Read paths cannot write.** Read commands and MCP read tools check the database on a
+  read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong file
+  never converts or decorates it. Write commands and MCP write tools run the same checks
+  read-only first, and open read-write only after they pass. The exceptions: `pf migrate` and
+  `pf restore` follow the first bullet; `pf paths` and its MCP tool open no database;
+  `pf backup` reads the live database on a read-only connection and writes its snapshot to the
+  backup directory. [Gate tiers](../AGENTS.md#gate-tiers) is the complete list of CLI verbs and
+  MCP tools with their tiers; a tier is an approval level, not a connection mode.
 - **SQLite 3.37 or newer** is required (STRICT tables); `migrate` checks and says so. Python
   3.11+ builds normally bundle a newer SQLite, but Linux builds use the system library.
 
