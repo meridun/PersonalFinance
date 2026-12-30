@@ -254,8 +254,8 @@ def report_cashflow(conn: sqlite3.Connection, month: str | None = None,
                     from_date: str | None = None, to_date: str | None = None,
                     owner: str | None = None, by: str = "month",
                     tag: str | None = None) -> dict[str, Any]:
-    """[read] Income, expenses and net per month (or per tag). Mirrors
-    ``pf report cashflow --json``."""
+    """[read] Income, expenses and net per month (or per tag), with transfer-kind lines
+    summed and counted separately. Mirrors ``pf report cashflow --json``."""
     try:
         return _reports.cashflow(conn, month=month, from_date=from_date, to_date=to_date,
                                  owner=owner, by=by, tag=tag)
@@ -793,8 +793,11 @@ def build_server():
                                                  tag))
 
     @server.tool(name="report_cashflow", annotations=ro, description=(
-        "Income, expenses (signed) and net per currency and month, over every transaction "
-        "except linked transfers (both legs). by is 'month' or 'tag'; grouping by tag is "
+        "Income, expenses (signed) and net per currency and month, over the income-kind, "
+        "expense-kind and uncategorized lines. Transfer-kind lines are outside the net, in "
+        "transfers_in_minor, transfers_out_minor (signed) and transfer_line_count. Linked "
+        "transfers (both legs) and internal investment movements are excluded. by is 'month' "
+        "or 'tag'; grouping by tag is "
         "non-additive (totals count each transaction once). " + tag_doc + period_doc))
     def report_cashflow_tool(month: str | None = None, from_date: str | None = None,
                              to_date: str | None = None, owner: str | None = None,

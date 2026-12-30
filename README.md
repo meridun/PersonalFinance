@@ -27,6 +27,9 @@ re-inventing the logic on every request.
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
   account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
   statement kind or account, and report conflicting rows instead of overwriting them.
+- **Reports** — spending, cash flow, money moved between owners, and net worth. Cash flow's
+  income, expenses and net leave out linked transfers and everything in a transfer-kind
+  category; the latter is shown beside them as transfers in and out, with a count.
 - **Link to sibling apps** — an `external_ref` table lets any row point at a record in
   FilingCabinet (documents), pemr (medical records), or later apps, without a schema change per
   app.

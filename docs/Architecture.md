@@ -355,7 +355,9 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
   transaction. A confirmed leg is never split. Candidates still list a pair with parts, and a
   dismissal is unaffected.
 - **One-sided transfers stay visible.** When the other account is not tracked there is no
-  candidate and no link; the transaction is an ordinary row in `pf txn list`.
+  candidate and no link; the transaction is an ordinary row in `pf txn list`. Reports read it
+  by its category: in a transfer-kind category it is not spending, income or an expense, and
+  `pf report cashflow` shows it as a transfer in or out; uncategorized, it counts by sign.
 - **Reversible; transactions are never changed.** A link is one `transfer_link` row;
   `pf transfer unlink --txn ID` (either leg) deletes it, which restores the prior state exactly.
   Triggers refuse invalid or duplicate links (including `REPLACE` and upserts), any update of a
@@ -394,7 +396,9 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   refused. `--owner NAME` filters by the derived owner (`txn_owner`, so owner periods and
   per-transaction overrides count) and needs an existing owner.
 - **Linked transfers are excluded** (both legs) from spending and cash flow. An unlinked
-  one-sided transfer stays an ordinary row.
+  one-sided transfer is read by its category. While it is uncategorized it counts by sign (an
+  outflow as spending and a cash-flow expense, an inflow as cash-flow income); giving it a
+  transfer-kind category moves it out of those figures.
 - **Internal investment movements are excluded** from spending and cash flow, whatever their
   category: the buys, sells and reinvestments an investment statement imported
   (`txn_investment.internal = 1`), which only move money between cash and holdings inside the
@@ -407,7 +411,12 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   explicit `(uncategorized)` row, with a share of the total. Excluded: income-kind categories
   (even an outflow), transfer-kind categories and uncategorized inflows (cash-flow income).
 - **`pf report cashflow`**: per currency and month, income (positive amounts), expenses
-  (negative, kept signed) and net, over every unlinked transaction of every category kind.
+  (negative, kept signed) and net, over the unlinked transactions that are uncategorized or in
+  an income-kind or expense-kind category. Those in transfer-kind categories are reported apart,
+  as `transfers_in_minor`, `transfers_out_minor` (kept signed) and `transfer_line_count`, and
+  `net_minor` does not include them: `net_minor + transfers_in_minor + transfers_out_minor` is
+  the figure the report gave as net before it separated them. They are in no income or expense
+  figure of any report, so the count is where a row categorized as a transfer by mistake shows.
 - **`--by tag`** (spending and cash flow): the same inclusion rules, one row per tag plus
   `(untagged)` last; cash flow then lists `tags` instead of `months`. Grouping by tag is
   **non-additive**: a transaction with several tags is in each of their rows, so the rows may
@@ -418,10 +427,10 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   cash flow; one without parts is read as before. Each part is a line with its own amount and
   category, and its tags are its own plus the transaction's. Spending applies the category-kind
   rules above to each part (a refund part reduces its category; income-kind and transfer-kind
-  parts are excluded), cash flow classifies each part by its sign, `--tag` keeps the parts
-  carrying the tag, and `--by tag` counts a part's amount, never the whole transaction's,
-  under each of its tags (where the bullets above say transaction, read part). A row's `txn_count`
-  counts each transaction once. Period, owner and the linked-transfer and internal-movement
+  parts are excluded), cash flow puts a transfer-kind part in the transfer figures only and
+  classifies the others by sign, `--tag` keeps the parts carrying the tag, and `--by tag` counts
+  a part's amount, never the whole transaction's, under each of its tags (where the bullets
+  above say transaction, read part). A row's `txn_count` counts each transaction once. Period, owner and the linked-transfer and internal-movement
   exclusions apply to the transaction, so its parts go with it. The notes mention parts only
   when a part was read into the result.
 - **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
@@ -952,7 +961,7 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
   `INCOME DIV (reinvested)`), stable so rules files can match it. Contributions, withdrawals,
   income and fees categorize through the rules file as usual; a contribution's leg in a bank
   account pairs with it through the usual transfer candidates. Employer money with no bank leg
-  is ordinary positive income to the account.
+  is income in the reports unless it has a transfer-kind category.
 - **Market value.** The statement's total market value (each position's `MKTVAL` plus
   `INVBAL` `AVAILCASH`, 0 when absent, per the cash rule below) as of `DTASOF` is the import's
   `ledger_balance` (the CLI's "ledger balance" line) and is recorded as a `statement` balance
