@@ -430,9 +430,9 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   parts are excluded), cash flow puts a transfer-kind part in the transfer figures only and
   classifies the others by sign, `--tag` keeps the parts carrying the tag, and `--by tag` counts
   a part's amount, never the whole transaction's, under each of its tags (where the bullets
-  above say transaction, read part). A row's `txn_count` counts each transaction once. Period, owner and the linked-transfer and internal-movement
-  exclusions apply to the transaction, so its parts go with it. The notes mention parts only
-  when a part was read into the result.
+  above say transaction, read part). A row's `txn_count` counts each transaction once. Period,
+  owner and the linked-transfer and internal-movement exclusions apply to the transaction, so its
+  parts go with it. The notes mention parts only when a part was read into the result.
 - **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
   dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
   owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
