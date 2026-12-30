@@ -1130,6 +1130,18 @@ def _batch_ref_row(conn: sqlite3.Connection, batch_id: int) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def _insert_batch_ref(conn: sqlite3.Connection, batch_id: int, sha: str) -> bool:
+    """Add batch ``batch_id``'s FilingCabinet reference ``sha`` (lowercase, already checked to be
+    the batch's own ``source_sha256``); true when a row was added. Does not commit."""
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO external_ref "
+        "(entity_type, entity_id, system, ref_kind, ref_value, created_at) "
+        "VALUES ('import_batch', ?, ?, ?, ?, ?)",
+        (batch_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha, db.utc_now()),
+    )
+    return cur.rowcount == 1
+
+
 def record_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dict:
     """Record that import batch ``batch_id``'s source file is filed in FilingCabinet.
 
@@ -1148,13 +1160,8 @@ def record_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dic
         raise ValueError(f"sha256 {sha} is not batch #{batch_id}'s file (its source file "
                          f"hashes to {row['source_sha256']}){nothing}")
     with conn:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO external_ref "
-            "(entity_type, entity_id, system, ref_kind, ref_value, created_at) "
-            "VALUES ('import_batch', ?, ?, ?, ?, ?)",
-            (batch_id, FILINGCABINET_SYSTEM, FILINGCABINET_REF_KIND, sha, db.utc_now()),
-        )
-    return {**_batch_ref_row(conn, batch_id), "recorded": cur.rowcount == 1}
+        recorded = _insert_batch_ref(conn, batch_id, sha)
+    return {**_batch_ref_row(conn, batch_id), "recorded": recorded}
 
 
 def detach_filed(conn: sqlite3.Connection, *, batch_id: int, sha256: str) -> dict:

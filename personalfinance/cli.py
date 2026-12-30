@@ -6,8 +6,8 @@ add|list|rename, categorize, backup, restore, import, import-extraction, paths, 
 list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
 record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income,
 transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
-list|lookup|record-filed|detach|revert, balance add|remove|list|backfill|record-filed|detach|
-lookup, report spending|cashflow|owner-ledger|net-worth.
+list|lookup|record-filed|reconcile-filed|detach|revert, balance add|remove|list|backfill|
+record-filed|detach|lookup, report spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -53,6 +53,7 @@ from . import (
     csvfile,
     db,
     extraction,
+    filing,
     importer,
     ledger,
     money,
@@ -1561,6 +1562,79 @@ def _cmd_batch_record_filed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merged_into(item: dict) -> str:
+    return f"  merged into {item['superseded_by']}" if item["superseded_by"] else ""
+
+
+def _print_reconcile(result: dict) -> None:
+    """``pf batch reconcile-filed`` text output."""
+    applied = result["applied"]
+    print("reconcile applied" if applied else "dry run - nothing recorded (run again with "
+          f"--apply --plan {result['plan']})")
+    generated = result["generated_at"] or "an unknown time"
+    print(f"manifest {result['manifest']}  generated {generated}  "
+          f"{result['documents']} document(s)")
+    print(f"a live path is what FilingCabinet's index held at {generated}, not a check of the "
+          "file")
+
+    def batch_line(b: dict) -> str:
+        account = (sanitize_text(b["account"]) if b["account"] is not None
+                   else "account unknown")
+        return (f"  #{b['import_batch_id']}  {sanitize_text(b['original_filename'] or '')}  "
+                f"{account}")
+
+    batches = result["batches"]
+    print(f"import batches {batches['total']}")
+    confirmable = batches["newly_confirmable"]
+    print(f"{'recorded' if applied else 'would record'} {len(confirmable)}")
+    for b in confirmable:
+        print(batch_line(b))
+        for path in b["live_paths"]:
+            print(f"    {path}")
+        more = b["live_path_count"] - len(b["live_paths"])
+        if more:
+            print(f"    +{more} more")
+        if not b["live_path_count"]:
+            print("    (the manifest gives no path text)")
+    done = ", ".join(f"#{b['import_batch_id']}" for b in batches["already_recorded"])
+    print(f"already recorded {len(batches['already_recorded'])}{': ' if done else ''}{done}")
+    for case, title in (("no_live_path", "no live path"), ("not_in_manifest", "not in manifest")):
+        print(f"{title} {len(batches[case])}")
+        for b in batches[case]:
+            state = "reference recorded" if b["recorded"] else "no reference"
+            print(f"{batch_line(b)}  {state}{_merged_into(b)}")
+    for key, title, label in (
+            ("balances", "balance references",
+             lambda r: f"balance {r['balance_snapshot_id']}  {r['as_of']}  {r['source']}"),
+            ("transactions", "transaction references",
+             lambda r: f"txn {r['txn_id']}  {r['posted_on']}")):
+        group = result[key]
+        print(f"{title} checked {group['checked']}, no live path {len(group['no_live_path'])}, "
+              f"not in manifest {len(group['not_in_manifest'])}")
+        for case, reason in (("no_live_path", "no live path"),
+                             ("not_in_manifest", "not in manifest")):
+            for r in group[case]:
+                print(f"  {label(r)}  {sanitize_text(r['account'])}  {r['sha256']}  "
+                      f"{reason}{_merged_into(r)}")
+
+
+def _cmd_batch_reconcile_filed(args: argparse.Namespace) -> int:
+    if args.apply and args.plan is None:
+        args.usage_error("--apply needs --plan with the id the dry run printed")
+    if args.plan is not None and not args.apply:
+        args.usage_error("--plan needs --apply")
+    conn = db.open_existing(_db_path(args), readonly=not args.apply)
+    try:
+        result = filing.reconcile(conn, args.manifest, apply=args.apply, plan=args.plan)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    _print_reconcile(result)
+    return 0
+
+
 def _cmd_batch_detach(args: argparse.Namespace) -> int:
     conn = db.open_existing(_db_path(args), readonly=False)
     try:
@@ -2321,6 +2395,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the document's sha256 as FilingCabinet reports it")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_record_filed)
+    p = batch_sub.add_parser(
+        "reconcile-filed",
+        help="check recorded FilingCabinet references against its export manifest, and record "
+        "the batches it confirms; a dry run unless --apply")
+    p.add_argument("--manifest", required=True, metavar="FILE",
+                   help="a full FilingCabinet export manifest (JSON, made without --since)")
+    p.add_argument("--apply", action="store_true",
+                   help="record the confirmable batches (default: a dry run that records "
+                        "nothing); needs --plan")
+    p.add_argument("--plan", metavar="ID",
+                   help="with --apply: the plan id the dry run printed; refused when the "
+                        "batches to record have changed since")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_batch_reconcile_filed, usage_error=p.error)
     p = batch_sub.add_parser(
         "detach", help="remove a batch's FilingCabinet reference; the batch and its rows are kept")
     p.add_argument("--batch", required=True, type=int, help="import batch id")

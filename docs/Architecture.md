@@ -45,6 +45,8 @@ personalfinance/        Python package (the engine)
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories;
                         transaction documents and orders
+  filing.py             FilingCabinet export manifest: load + validate, reconcile with the
+                        recorded references (no FilingCabinet code, CLI or database)
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
                         | account add|list|set-owner|set-group|rename|set-dates
                         | owner-history
@@ -54,7 +56,7 @@ personalfinance/        Python package (the engine)
                         | txn record-filed|detach-filed|record-order|detach-order|lookup
                         | txn list-doubled-income|drop-doubled-income|restore-reinvest-income
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
-                        | batch list|lookup|record-filed|detach|revert
+                        | batch list|lookup|record-filed|reconcile-filed|detach|revert
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -120,7 +122,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - **Read paths cannot write.** Read commands and MCP read tools check the database on a
   read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong file
   never converts or decorates it. Write commands and MCP write tools run the same checks
-  read-only first, and open read-write only after they pass. The exceptions: `pf migrate` and
+  read-only first, and open read-write only after they pass; the dry run of `pf batch
+  reconcile-filed` stays on the read-only connection. The exceptions: `pf migrate` and
   `pf restore` follow the first bullet; `pf paths` and its MCP tool open no database;
   `pf backup` reads the live database on a read-only connection and writes its snapshot to the
   backup directory. [Gate tiers](../AGENTS.md#gate-tiers) is the complete list of CLI verbs and
@@ -211,7 +214,7 @@ from transactions, and it never creates or changes one.
   `ref_kind='sha256'`, the lowercase hash) with an optional note in `balance_document_note`
   (trimmed, at most 200 characters, no control or format characters). Several documents may back
   one balance and one document several balances. The app never reads, moves or deletes a file
-  and never checks the hash against FilingCabinet (the agent confirms with FilingCabinet first,
+  and does not check the hash when it records it (the agent confirms with FilingCabinet first,
   `AGENTS.md`). `pf balance record-filed --account --date [--source manual|backfill] --sha256
   [--note]` (also the MCP write tool `balance_record_filed`) attaches one to a stored balance
   without changing it: attaching a stored reference again is a no-op, adding a note to one that
@@ -638,7 +641,7 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   `txn_document_note` (migration 017) under the transaction-note rules, including the refusal of
   a run of 9 or more digits. Several documents may back one transaction and one document several
   transactions; documents and parts are independent. The transaction itself never changes. The
-  app never reads, moves or deletes a file, never checks the hash against FilingCabinet, and
+  app never reads, moves or deletes a file, does not check the hash when it records it, and
   cannot tell whether a document belongs to a transaction, so the owner confirms each pairing
   first (`AGENTS.md`, "Documenting a transaction"). `pf txn record-filed --txn ID --sha256 HEX
   [--note TEXT]` (MCP `txn_record_filed`) records one: a stored reference again is a no-op

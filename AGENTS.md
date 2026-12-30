@@ -133,6 +133,7 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf transfer list` | `transfer_list` | read |
 | `pf batch list` | `import_batch_list` | read |
 | `pf batch record-filed` | `import_batch_record_filed` | gated write |
+| `pf batch reconcile-filed` | none | gated write |
 | `pf batch detach` | none | owner-only |
 | `pf batch lookup` | `import_batch_lookup` | read |
 | `pf batch revert` | none | owner-only |
@@ -256,6 +257,20 @@ the document is filed again.
 `import_batch_list(unfiled=true)` lists the batches still to file. To file many, follow the
 `pf-file-statements` skill (`.github/skills/pf-file-statements/SKILL.md`).
 
+For a backlog whose documents are already in the store, or to check later that recorded documents
+are still there, use `pf batch reconcile-filed --manifest FILE` (CLI-only). It compares every
+recorded reference with a FilingCabinet export manifest, and records the batches whose document
+has a live path. Use a fresh full export: run a full `ingest` of the store first (not
+`ingest --inbox`, which looks for missing files in the inbox only, so a path elsewhere can be
+stale), then `export` without `--since`. Show the owner the dry run with its live paths, and only
+after they approve run it again with `--apply --plan ID`, the id that dry run printed. A refused id
+means the batches changed: show the new dry run. A live path is what the store's index held when
+the manifest was made, not a check of the file. This command does not replace step 3 and never
+licenses removing an inbox file: a batch whose file is still in PersonalFinance's inbox is filed by
+the steps above. So is a batch whose only live path is PersonalFinance's own inbox copy; it is not
+filed, so if the dry run lists one, do not apply that plan. A reference reported absent is the
+owner's to detach.
+
 ## Documenting a hand-entered balance
 
 A `manual` or `backfill` balance (a house valuation, a vehicle, a loan with no download) is
@@ -265,8 +280,8 @@ statement. Record which one, in this order, each step only after the one before 
 1. File the document with FilingCabinet's own CLI or MCP tools.
 2. Confirm that the document store holds a document with exactly that sha256, with at least one
    path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
-   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
-   FilingCabinet.
+   occurrence whose `missing_since` is `null`). PersonalFinance does not check the hash
+   when it records it.
 3. The owner records the balance with the reference (`pf balance add --account <name> --date
    <YYYY-MM-DD> --amount <amount> --filed <sha256> [--note <text>]`), or, for a balance
    already stored, call `balance_record_filed(account, as_of, sha256, note=...)` (`source`
@@ -291,8 +306,8 @@ succeeded:
 2. File the document with FilingCabinet's own CLI or MCP tools.
 3. Confirm that the document store holds a document with exactly that sha256, with at least one
    path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
-   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
-   FilingCabinet.
+   occurrence whose `missing_since` is `null`). PersonalFinance does not check the hash
+   when it records it.
 4. Call `txn_record_filed(txn_id, sha256, note=...)` with exactly what the owner approved.
 5. Check with `txn_lookup(sha256)` that the transaction is listed.
 
