@@ -760,7 +760,8 @@ def build_server():
     def transfer_candidates_tool(window_days: StrictInt = 3) -> dict:
         """Suggested transfers between the owner's own accounts: an out leg and an in leg
         with opposite amounts (integer minor units), the same currency, different accounts
-        and posting dates at most window_days (0..31) apart. Unambiguous pairs and ambiguous
+        and posting dates at most window_days (0..31) apart. Buys, sales and reinvestments
+        inside an investment account are left out. Unambiguous pairs and ambiguous
         groups (every option listed) are reported, never linked: only the owner confirms a
         transfer, with the CLI."""
         return _run(lambda conn: transfer_candidates(conn, window_days))

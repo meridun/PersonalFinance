@@ -337,15 +337,18 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
 - **Candidates** (`pf transfer candidates [--window-days N]`, MCP `transfer_candidates`): an out
   leg and an in leg, neither linked, with `amount_minor` summing to zero (out negative; zero
   never pairs), the same currency, different accounts, and posting dates at most N days apart
-  (default 3, 0..31). Cross-owner pairs are candidates too, flagged `cross_owner`.
+  (default 3, 0..31). Cross-owner pairs are candidates too, flagged `cross_owner`. A row with
+  `txn_investment.internal = 1` (a buy, a sale, a reinvestment) only moves money between cash and
+  holdings inside one account, so it is left out before components are formed: it is neither
+  offered nor able to make another pair ambiguous.
 - **Ambiguity is reported, never guessed.** Candidate pairs form a bipartite graph; a component
   with exactly one pair is unambiguous, any other is reported whole as an ambiguous group with
   every leg and every possible pair. `pf transfer confirm --all-unambiguous` links only
   unambiguous pairs, recomputed inside its own write transaction; an ambiguous leg is linked only
   by an explicit `pf transfer confirm --txn A --txn B`.
 - **Explicit confirm ignores the window**, which only filters suggestions; it refuses a missing
-  or already-linked transaction, the same account on both legs, differing currencies, and
-  amounts that are not opposite.
+  or already-linked transaction, the same account on both legs, differing currencies,
+  amounts that are not opposite, and an internal investment row on either leg.
 - **Parts and links exclude each other.** A transaction with parts is never linked: an explicit
   `pf transfer confirm --txn A --txn B` refuses it (unsplit it first: `pf txn unsplit --txn N`)
   and links nothing, and `--all-unambiguous` skips such a pair and reports the count as
@@ -358,19 +361,23 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
   `pf transfer unlink --txn ID` (either leg) deletes it, which restores the prior state exactly.
   Triggers refuse invalid or duplicate links (including `REPLACE` and upserts), any update of a
   link, and changing the account, amount or currency of a linked transaction; `posted_on` stays
-  editable. `pf transfer list` lists the links.
+  editable. `pf transfer list` lists the links; `pf transfer list --non-cash` (CLI only) lists
+  only those with a leg whose investment action is not `cash`, with each leg's action, so the
+  owner can find links made by coincidence. A link already on an internal row is kept until the
+  owner unlinks it, and unlinking it is final: `confirm` refuses to make it again.
 - **Dismissing a pair that is not a transfer** (`pf transfer dismiss --txn A --txn B`, migration
   `013_transfer_dismissal`): a coincidence (a card charge and an unrelated deposit of the same
   amount) is recorded once as one `transfer_dismissal` row, whichever order the ids are given;
-  repeating it is a no-op. It is validated like an explicit confirm (the window does not apply)
-  and changes no transaction, category, tag or link. Candidates leave dismissed pairs out of the
-  graph before components are formed, so a dismissed pair is gone from unambiguous pairs and
-  ambiguous groups alike, and a group it shrinks to one pair is unambiguous (also for
+  repeating it is a no-op. It is validated like an explicit confirm (the window does not apply),
+  except that it accepts a leg with parts or an internal investment row, and changes no
+  transaction, category, tag or link. Candidates leave dismissed pairs out of the graph before
+  components are formed, so a dismissed pair is gone from unambiguous pairs and ambiguous groups
+  alike, and a group it shrinks to one pair is unambiguous (also for
   `confirm --all-unambiguous`). `pf transfer undismiss --txn A --txn B` deletes the row (the pair
-  is suggested again when within the window; undismissing a pair that is not dismissed is an
-  error); `pf transfer list --dismissed` lists dismissals, newest first. An explicit
-  `pf transfer confirm --txn A --txn B` still links a dismissed pair: the owner's override; the
-  dismissal stays, inert while the pair is linked.
+  is suggested again when it still meets the candidate rule; undismissing a pair that is not
+  dismissed is an error); `pf transfer list --dismissed` lists dismissals, newest first. An explicit
+  `pf transfer confirm --txn A --txn B` still links a dismissed pair unless a leg is internal:
+  the owner's override; the dismissal stays, inert while the pair is linked.
 - **Transfer writes are CLI-only**, like owner writes (`pf transfer confirm|unlink|dismiss|
   undismiss`): the MCP surface only lists (`transfer_candidates`, `transfer_list`; the latter
   lists links only).
@@ -970,9 +977,11 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
   `override`; `cash_fund_positions`, the detected cash-fund positions), printed by the CLI as
   a "balance parts" line; other results carry it as null. No schema change: the rule only
   decides the snapshot amount.
-- **Known limitations.** An internal buy can still appear as a transfer candidate against an
-  unrelated equal inflow elsewhere; a plan that reports payroll contributions only as `BUY*`
-  entries shows internal buys and no contribution income. An `INCOME` and its `REINVEST` in two
+- **Known limitations.** A plan that reports payroll contributions only as `BUY*` entries shows
+  internal buys and no contribution income. An income or fee row of an investment account can
+  still pair with an unrelated equal amount elsewhere: dismiss such a pair. Find one already
+  linked with `pf transfer list --non-cash`; unlink it and then dismiss the pair, or it is
+  offered again. An `INCOME` and its `REINVEST` in two
   different files are both counted: the import warns and `pf txn list-doubled-income` shows them,
   unless the two files name the security differently. A reversal `REINVEST` is stored like a
   normal one, since files disagree on the sign. Reverting a batch can remove the only income row

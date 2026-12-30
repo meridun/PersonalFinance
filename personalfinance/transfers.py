@@ -21,7 +21,8 @@ Each pair carries ``cross_owner``: whether the legs' derived owners (``txn_owner
 **Dismissals (013_transfer_dismissal).** A pair the owner dismissed as not a transfer is left
 out of the candidate graph before components are formed, so it is gone from unambiguous pairs
 and ambiguous groups alike, and a group it shrinks to one pair is unambiguous. An explicit link
-of a dismissed pair still succeeds; the dismissal stays, inert while the pair is linked.
+of a dismissed pair still succeeds unless a leg is internal (below); the dismissal stays, inert
+while the pair is linked.
 Dismiss and undismiss are CLI-only owner verbs, like link and unlink, and never change a
 transaction row.
 
@@ -29,6 +30,12 @@ transaction row.
 with parts on either leg is refused (unsplit it first), and the bulk confirm skips such a pair
 and counts it as ``parts_skipped``. Candidates still list it, and a dismissal is unaffected. The
 other direction (a confirmed leg is never split) is :func:`ledger.split_txn`'s.
+
+**Internal investment rows (009_investment).** A row with ``txn_investment.internal = 1`` (a buy,
+a sale, a reinvestment) only moves money between cash and holdings inside one account, so it is
+never a transfer leg: candidates leave it out before components are formed, and an explicit link
+with one on either leg is refused. Links and dismissals already on such rows are kept, and
+unlink, dismiss and undismiss accept them.
 """
 
 from __future__ import annotations
@@ -51,7 +58,11 @@ _CANDIDATES_SQL = (
     "AND i.txn_id NOT IN (SELECT out_txn_id FROM transfer_link UNION ALL "
     "SELECT in_txn_id FROM transfer_link) "
     "AND NOT EXISTS (SELECT 1 FROM transfer_dismissal d "
-    "WHERE d.low_txn_id = min(o.txn_id, i.txn_id) AND d.high_txn_id = max(o.txn_id, i.txn_id))"
+    "WHERE d.low_txn_id = min(o.txn_id, i.txn_id) AND d.high_txn_id = max(o.txn_id, i.txn_id)) "
+    "AND NOT EXISTS (SELECT 1 FROM txn_investment v "
+    "WHERE v.txn_id = o.txn_id AND v.internal = 1) "
+    "AND NOT EXISTS (SELECT 1 FROM txn_investment v "
+    "WHERE v.txn_id = i.txn_id AND v.internal = 1)"
 )
 
 
@@ -73,6 +84,19 @@ def _owner_ids(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, int | 
                 f"SELECT txn_id, owner_id FROM txn_owner WHERE txn_id IN ({marks})", chunk):
             owners[row["txn_id"]] = row["owner_id"]
     return owners
+
+
+def _investment_rows(conn: sqlite3.Connection, txn_ids: list[int]) -> dict[int, sqlite3.Row]:
+    """``action`` and ``internal`` by txn id, for the ids that have a ``txn_investment`` row."""
+    ids = list(dict.fromkeys(txn_ids))
+    found: dict[int, sqlite3.Row] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        for row in conn.execute("SELECT txn_id, action, internal FROM txn_investment "
+                                f"WHERE txn_id IN ({marks})", chunk):
+            found[row["txn_id"]] = row
+    return found
 
 
 def _sort_key(row: dict) -> tuple[str, int]:
@@ -215,8 +239,9 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     """Link exactly two transactions (ids in any order) as the two legs of one transfer.
 
     Refused: a missing or already-linked transaction, both legs in the same account, differing
-    currencies, amounts that are not opposite (or zero), and a leg with parts (checked inside
-    the same write transaction as the link). The window does not apply. Returns
+    currencies, amounts that are not opposite (or zero), an internal investment row (a buy, a
+    sale, a reinvestment) on either leg, and a leg with parts (the last two checked inside the
+    same write transaction as the link). The window does not apply. Returns
     the link: ``{"transfer_link_id", "created_at", "out": row, "in": row, "days_apart",
     "cross_owner"}``.
     """
@@ -225,6 +250,12 @@ def link_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     conn.execute("BEGIN IMMEDIATE")
     try:
         out_id, in_id = _check_pair(conn, ids)
+        investment = _investment_rows(conn, [out_id, in_id])
+        internal = sorted(t for t, row in investment.items() if row["internal"] == 1)
+        if internal:
+            raise ValueError(f"transaction #{internal[0]} ({investment[internal[0]]['action']}) "
+                             "only moves money between cash and holdings inside its account, so "
+                             "it is never a transfer leg; nothing linked")
         split = sorted(ledger.txn_ids_with_parts(conn, [out_id, in_id]))
         if split:
             raise ValueError(f"transaction #{split[0]} has parts - `pf txn unsplit --txn "
@@ -273,7 +304,9 @@ def link_unambiguous(conn: sqlite3.Connection, *,
 def unlink(conn: sqlite3.Connection, *, txn_id: int) -> dict:
     """Remove the link either leg ``txn_id`` belongs to; returns the removed link.
 
-    Only the link row is deleted, so every transaction is exactly as it was before linking.
+    Only the link row is deleted, so every transaction is exactly as it was before linking. A
+    link with an internal investment row on either leg cannot be made again: :func:`link_pair`
+    refuses it.
     """
     db.require_migrated(conn)
     txn_id = ledger._bounded_int(txn_id, "txn id", 1, ledger.MAX_SQLITE_INT)
@@ -328,7 +361,8 @@ def dismiss_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     """Record two transactions (ids in any order) as a pair that is not a transfer.
 
     A dismissed pair is left out of the candidates, as an unambiguous pair and inside an
-    ambiguous group. Validated as :func:`link_pair` is (the window does not apply); idempotent.
+    ambiguous group. It shares :func:`link_pair`'s pair checks only, not its refusals of parts
+    and internal investment rows (the window does not apply); idempotent.
     Only the dismissal row is written. Returns ``{"transfer_dismissal_id", "created_at", "out":
     row, "in": row, "days_apart", "cross_owner", "already_dismissed"}``.
     """
@@ -352,7 +386,8 @@ def dismiss_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
 
 def undismiss_pair(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     """Delete the dismissal of two transactions (ids in any order); returns the removed
-    dismissal. The pair is a candidate again when it is within the window."""
+    dismissal. The pair is a candidate again only if it still meets the candidate rule (see the
+    module docstring)."""
     db.require_migrated(conn)
     ids = _pair_ids(txn_ids)
     conn.execute("BEGIN IMMEDIATE")
@@ -378,11 +413,26 @@ def list_dismissals(conn: sqlite3.Connection) -> list[dict]:
         _DISMISSAL_SELECT + " ORDER BY created_at DESC, transfer_dismissal_id DESC").fetchall())
 
 
-def list_links(conn: sqlite3.Connection) -> list[dict]:
-    """Every confirmed link, newest out leg first (``posted_on``, then link id, descending)."""
+def list_links(conn: sqlite3.Connection, *, non_cash: bool = False) -> list[dict]:
+    """Every confirmed link, newest out leg first (``posted_on``, then link id, descending).
+
+    ``non_cash`` keeps only links with a leg whose investment action is not ``cash`` (a buy, a
+    sale, a reinvestment, income or a fee), for the owner to review; each link then also has
+    ``out_action`` and ``in_action``, the stored action or None without a ``txn_investment`` row.
+    """
     db.require_migrated(conn)
+    where = ("WHERE EXISTS (SELECT 1 FROM txn_investment v WHERE v.txn_id IN "
+             "(l.out_txn_id, l.in_txn_id) AND v.action <> 'cash') " if non_cash else "")
     links = conn.execute(
         "SELECT l.transfer_link_id, l.out_txn_id, l.in_txn_id, l.created_at "
         "FROM transfer_link l JOIN txn o ON o.txn_id = l.out_txn_id "
-        "ORDER BY o.posted_on DESC, l.transfer_link_id DESC").fetchall()
-    return _link_dicts(conn, links)
+        f"{where}ORDER BY o.posted_on DESC, l.transfer_link_id DESC").fetchall()
+    result = _link_dicts(conn, links)
+    if non_cash:
+        investment = _investment_rows(
+            conn, [link[leg]["txn_id"] for link in result for leg in ("out", "in")])
+        for link in result:
+            for leg in ("out", "in"):
+                row = investment.get(link[leg]["txn_id"])
+                link[f"{leg}_action"] = None if row is None else row["action"]
+    return result
