@@ -423,8 +423,10 @@ nothing recorded. One purchase is one charge in whichever state, never two.
   its account when it has one (else every account), posted from 3 days before to 14 days after the
   charge date, within 25% of its amount. When the row was imported does not matter. Matched rows,
   confirmed transfer legs and internal investment rows are left out. These limits only filter
-  suggestions; the owner can match a row outside them. Nothing matches without the owner, not even a
-  single candidate, and no import path calls this module.
+  suggestions; the owner can match a row outside them. Nothing matches without the owner, not even
+  a single candidate, and no import path calls this module. A charge with no candidates gets
+  `opposite_sign_count` when rows would fit if its sign were reversed, since it may have been
+  entered the wrong way round; opposite signs still never match.
 - **Matching** (`pf charge match`, MCP `charge_match`) is one-to-one. Another currency, sign or known
   account, an internal investment row and a side already matched are always refused, by the engine
   and by `charge_match_insert_guard`. It copies the details to the transaction, whose date, amount,
@@ -440,7 +442,8 @@ nothing recorded. One purchase is one charge in whichever state, never two.
   An unanswered conflict refuses the match; the owner answers each with `--keep-category`,
   `--keep-note`, `--keep-parts` or `--keep-document-notes` (`transaction` or `charge`), and a choice
   with no conflict is refused. `--dry-run` shows the difference, what is carried, every conflict and
-  why a real run would refuse.
+  why a real run would refuse. A category carried to a transaction that was already split is stored
+  but changes no figure, because reports use the parts; `category_unused` and the CLI say so.
 - **A different amount** is shown, never fitted. Parts must sum to the posted amount before they are
   carried: the owner settles that on the charge with `pf charge split --amount`. Parts are refused on
   a confirmed transfer leg and an investment row, as for `pf txn split`.

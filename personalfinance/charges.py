@@ -629,15 +629,16 @@ def list_charges(conn: sqlite3.Connection, *, state: str = "unsettled",
 
 # --- candidates -----------------------------------------------------------------------------
 
-_CANDIDATES = (
-    "SELECT c.charge_id, t.txn_id, t.amount_minor - c.amount_minor AS difference, "
+_FITS = (  # {sign}: '' for candidates, '-' for rows that fit with the charge's sign reversed
+    "SELECT c.charge_id, t.txn_id, t.amount_minor - ({sign}c.amount_minor) AS difference, "
     "CAST(julianday(t.posted_on) - julianday(c.charged_on) AS INTEGER) AS days "
     "FROM charge c JOIN txn t ON t.currency = c.currency "
-    "AND (t.amount_minor < 0) = (c.amount_minor < 0) AND t.amount_minor <> 0 "
+    "AND (t.amount_minor < 0) = ({sign}c.amount_minor < 0) AND t.amount_minor <> 0 "
     "AND (c.account_id IS NULL OR t.account_id = c.account_id) "
     f"AND t.posted_on BETWEEN date(c.charged_on, '-{DAYS_BEFORE} days') "
     f"AND date(c.charged_on, '+{DAYS_AFTER} days') "
-    f"AND abs(t.amount_minor - c.amount_minor) * {AMOUNT_DIVISOR} <= abs(c.amount_minor) "
+    "AND abs(t.amount_minor - ({sign}c.amount_minor)) "
+    f"* {AMOUNT_DIVISOR} <= abs(c.amount_minor) "
     "WHERE NOT EXISTS (SELECT 1 FROM charge_match m "
     "WHERE m.charge_id = c.charge_id OR m.txn_id = t.txn_id) "
     "AND NOT EXISTS (SELECT 1 FROM transfer_link l "
@@ -668,7 +669,8 @@ def find_candidates(conn: sqlite3.Connection, *, charge_id: int | None = None) -
     date; at most :data:`MAX_CANDIDATES`) and ``candidates_truncated`` (how many more there
     are). A candidate is the transaction row plus ``amount_difference_minor`` (posted minus
     recorded), ``days_after`` (signed) and ``also_candidate_for`` (the other recorded charges it
-    fits).
+    fits). A charge with no candidates also has ``opposite_sign_count`` when rows would fit if its
+    sign were reversed: how many. They are never candidates.
     """
     db.require_migrated(conn)
     where, params = _UNSETTLED, []
@@ -679,7 +681,7 @@ def find_candidates(conn: sqlite3.Connection, *, charge_id: int | None = None) -
     charges = _rows(conn, where, params)
     fits: dict[int, list[sqlite3.Row]] = {}
     fitted: dict[int, list[int]] = {}
-    for r in conn.execute(_CANDIDATES + " ORDER BY c.charge_id"):
+    for r in conn.execute(_FITS.format(sign="") + " ORDER BY c.charge_id"):
         fits.setdefault(r["charge_id"], []).append(r)
         fitted.setdefault(r["txn_id"], []).append(r["charge_id"])
     for charge in charges:
@@ -693,6 +695,12 @@ def find_candidates(conn: sqlite3.Connection, *, charge_id: int | None = None) -
              "also_candidate_for": [i for i in fitted[r["txn_id"]] if i != charge["charge_id"]]}
             for r in shown]
         charge["candidates_truncated"] = len(found) - len(shown)
+        if not found:
+            reversed_fits = conn.execute(
+                f"SELECT COUNT(*) FROM ({_FITS.format(sign='-')} AND c.charge_id = ?)",
+                (charge["charge_id"],)).fetchone()[0]
+            if reversed_fits:
+                charge["opposite_sign_count"] = reversed_fits
     return {"charges": charges}
 
 
@@ -814,7 +822,8 @@ def _match_plan(conn: sqlite3.Connection, charge_id: int, txn_id: int,
         "amount_difference_minor": txn["amount_minor"] - stored["amount_minor"],
         "days_after": (date.fromisoformat(txn["posted_on"])
                        - date.fromisoformat(stored["charged_on"])).days,
-        "carried": carried, "replaced_category": replaced_category, "conflicts": conflicts,
+        "carried": carried, "replaced_category": replaced_category,
+        "category_unused": "category" in carried and "parts" in row, "conflicts": conflicts,
         "kept_on_transaction": [c["detail"] for c in conflicts if c["keep"] == "transaction"],
         "refusal": "; ".join(reasons) or None,
     }
@@ -871,11 +880,13 @@ def match_charge(conn: sqlite3.Connection, *, charge_id: int, txn_id: int,
 
     Returns ``status`` (``dry_run`` | ``matched``), ``charge``, ``transaction``,
     ``amount_difference_minor`` (posted minus recorded), ``days_after``, ``carried`` (detail to
-    value), ``replaced_category`` (``category`` and ``rule``, or None), ``conflicts``
-    (``detail``, both values and the choice ``keep``), ``kept_on_transaction`` and, on a dry run
-    only, ``refusal`` (why a real run would refuse, or None). A pair that can never match
-    (unknown, already matched, or another currency, sign or account, or an internal investment
-    row) raises ``ValueError`` on a dry run too. The plan is recomputed inside the write.
+    value), ``replaced_category`` (``category`` and ``rule``, or None), ``category_unused`` (True
+    when a category is carried to a transaction that was already split: reports use its parts, so
+    it changes no figure), ``conflicts`` (``detail``, both values and the choice ``keep``),
+    ``kept_on_transaction`` and, on a dry run only, ``refusal`` (why a real run would refuse, or
+    None). A pair that can never match (unknown, already matched, or another currency, sign or
+    account, or an internal investment row) raises ``ValueError`` on a dry run too. The plan is
+    recomputed inside the write.
     """
     db.require_migrated(conn)
     nothing = " - nothing changed"

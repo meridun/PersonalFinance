@@ -483,6 +483,28 @@ def test_candidate_accounts_exclusions_and_order(books):
     assert (len(entry["candidates"]), entry["candidates_truncated"]) == (20, 6)
 
 
+def test_a_reversed_sign_is_counted_only_without_candidates(books):
+    store_txn(books, -8400, "2030-06-02", "a")
+    store_txn(books, -8400, "2030-07-30", "late")
+    store_txn(books, -8400, "2030-06-02", "elsewhere", account_id=2)
+    wrong = rec(books, "84.00")["charge_id"]
+    unlike = rec(books, "20.00")["charge_id"]
+    right = rec(books)["charge_id"]
+    before = dump(books)
+
+    def entry(cid):
+        return charges.find_candidates(books, charge_id=cid)["charges"][0]
+    assert entry(wrong)["candidates"] == [] and entry(wrong).get("opposite_sign_count") == 1
+    assert "opposite_sign_count" not in entry(unlike)  # nothing fits either way
+    assert "opposite_sign_count" not in entry(right)
+    listed = {c["charge_id"]: c.get("opposite_sign_count")
+              for c in charges.find_candidates(books)["charges"]}
+    assert listed == {wrong: 1, unlike: None, right: None}
+    assert dump(books) == before
+    store_txn(books, 8400, "2030-06-02", "refund")  # a candidate, so no hint
+    assert len(entry(wrong)["candidates"]) == 1 and "opposite_sign_count" not in entry(wrong)
+
+
 def test_an_import_matches_nothing(books, write_ofx):
     cid = rec(books)["charge_id"]
     key = importer.key_path_for(books.execute("PRAGMA database_list").fetchone()["file"])
@@ -623,6 +645,42 @@ def test_a_rule_category_is_replaced_and_named(books, tmp_path):
     rows = ledger.transaction_rows(books, [tid, other])
     assert [(rows[i]["category"], rows[i]["category_source"]) for i in (tid, other)] == [
         ("Household", "manual"), ("Travel", "rule")]
+
+
+def test_a_rule_tag_becomes_manual_and_survives_the_rules(books, tmp_path):
+    path = tmp_path / "rules.toml"
+    path.write_text(_toml({"label": "store", "match": "exmpl", "tags": ["gift"]}),
+                    encoding="utf-8")
+    cid, tid = rec(books, tags=["gift"])["charge_id"], store_txn(books)
+    rules.categorize(books, rules_file=path)
+
+    def tag_rows():
+        return [(g["name"], g["source"]) for g in
+                ledger.get_transaction(books, txn_id=tid)["tags"]]
+    assert tag_rows() == [("gift", "rule")]
+    assert charges.match_charge(books, charge_id=cid, txn_id=tid)["carried"] == {
+        "tags": ["gift"]}
+    path.write_text(_toml({"label": "other", "match": "nothing", "category": "Travel"}),
+                    encoding="utf-8")
+    rules.categorize(books, rules_file=path)
+    assert tag_rows() == [("gift", "manual")]
+
+
+def test_a_category_on_a_split_transaction_is_flagged(books):
+    plain, cid = store_txn(books, key="t0"), rec(books, category="Household")["charge_id"]
+    tid = store_txn(books)
+    ledger.split_txn(books, txn_id=tid, submission=SPLIT)
+
+    def flag(charge_id, txn_id, **kw):
+        return charges.match_charge(books, charge_id=charge_id, txn_id=txn_id,
+                                    **kw).get("category_unused")
+    assert flag(cid, plain, dry_run=True) is False  # not split
+    bare = rec(books)["charge_id"]
+    assert flag(bare, tid, dry_run=True) is False  # no category carried
+    assert flag(cid, tid, dry_run=True) is True
+    assert flag(cid, tid) is True
+    whole = full(books)  # its own parts are carried: the transaction was not split before
+    assert flag(whole, plain) is False
 
 
 def test_parts_that_do_not_sum_wait_for_the_owner(books):
@@ -904,6 +962,26 @@ def test_cli_match_shows_conflicts_and_a_rule_replacement(pf):
         assert "replaces the category [Travel] set by rule store" in out
 
 
+def test_cli_says_the_sign_may_be_wrong(pf):
+    store_txn(pf.conn)
+    wrong = rec(pf.conn, "84.00")["charge_id"]
+    out = pf("charge", "candidates", "--charge", wrong)[1]
+    assert "no candidates" in out and "1 transaction(s) would fit with the opposite sign" in out
+    assert "the charge's sign may be wrong" in out
+    right = rec(pf.conn)["charge_id"]
+    assert "sign" not in pf("charge", "candidates", "--charge", right)[1]
+
+
+def test_cli_says_a_category_changes_no_figure_on_a_split_transaction(pf):
+    text = "is already split, so reports use its parts: the category changes no figure"
+    cid, tid = rec(pf.conn, category="Household")["charge_id"], store_txn(pf.conn)
+    match = ("charge", "match", "--charge", cid, "--txn", tid)
+    assert text not in pf(*match, "--dry-run")[1]
+    ledger.split_txn(pf.conn, txn_id=tid, submission=SPLIT)
+    for extra in (("--dry-run",), ()):
+        assert f"txn #{tid} {text}" in pf(*match, *extra)[1]
+
+
 # --- docs -----------------------------------------------------------------------------------
 
 def _section(name, heading):
@@ -924,7 +1002,8 @@ def test_architecture_describes_the_states_and_the_room_for_pending():
 def test_agents_procedure_asks_the_owner_before_matching():
     body = _section("AGENTS.md", "## Recording an unsettled charge")
     for text in ("charge_record(", "charge_candidates(", "charge_match(", "dry_run=true",
-                 "charge_split(", "charge_list", "on your own initiative", "pf charge unmatch"):
+                 "charge_split(", "charge_list", "on your own initiative", "pf charge unmatch",
+                 "`opposite_sign_count`", "`category_unused`"):
         assert text in body, text
     assert "charge_candidates" in _section("AGENTS.md", "## Import procedure")
     assert "charge_candidates" in _section("AGENTS.md", "## Extraction procedure")

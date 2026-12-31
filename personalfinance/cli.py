@@ -1615,14 +1615,20 @@ def _print_reconcile(result: dict) -> None:
             ("balances", "balance references",
              lambda r: f"balance {r['balance_snapshot_id']}  {r['as_of']}  {r['source']}"),
             ("transactions", "transaction references",
-             lambda r: f"txn {r['txn_id']}  {r['posted_on']}")):
-        group = result[key]
+             lambda r: f"txn {r['txn_id']}  {r['posted_on']}"),
+            ("charges", "charge references",
+             lambda r: f"charge {r['charge_id']}  {r['charged_on']}"
+                       + (f"  matched to txn {r['txn_id']}" if r["txn_id"] else ""))):
+        group = result.get(key)
+        if group is None:  # no charge has a receipt
+            continue
         print(f"{title} checked {group['checked']}, no live path {len(group['no_live_path'])}, "
               f"not in manifest {len(group['not_in_manifest'])}")
         for case, reason in (("no_live_path", "no live path"),
                              ("not_in_manifest", "not in manifest")):
             for r in group[case]:
-                print(f"  {label(r)}  {sanitize_text(r['account'])}  {r['sha256']}  "
+                account = sanitize_text(r["account"]) if r["account"] else "no account"
+                print(f"  {label(r)}  {account}  {r['sha256']}  "
                       f"{reason}{_merged_into(r)}")
 
 
@@ -2096,6 +2102,10 @@ def _cmd_charge_candidates(args: argparse.Namespace) -> int:
                   f"{t['days_after']:+d} days{also})")
         if not c["candidates"]:
             print("    no candidates")
+        if c.get("opposite_sign_count"):
+            print(f"    {c['opposite_sign_count']} transaction(s) would fit with the opposite "
+                  "sign: the charge's sign may be wrong (money out is negative; correct it with "
+                  "`pf charge update --amount`, or `pf charge split --amount` if it has parts)")
         if c["candidates_truncated"]:
             print(f"    {c['candidates_truncated']} more candidate(s) not shown")
     return 0
@@ -2147,6 +2157,9 @@ def _cmd_charge_match(args: argparse.Namespace) -> int:
         old = result["replaced_category"]
         print(sanitize_text(f"  replaces the category [{old['category']}] set by rule "
                             f"{old['rule']}"))
+    if result["category_unused"]:
+        print(f"  txn #{t['txn_id']} is already split, so reports use its parts: the category "
+              "changes no figure")
     for x in result["conflicts"]:
         kept = f"keeps the {x['keep']}'s" if x["keep"] else "not chosen"
         print(f"  conflict {x['detail']} ({_KEEP_FLAGS[x['detail']]}): {kept}")

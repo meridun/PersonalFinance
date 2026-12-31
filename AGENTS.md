@@ -53,13 +53,13 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `txn_record_filed` | write | record a FilingCabinet document (by `sha256`, with an optional `note` of at most 200 characters, no run of 9 or more digits), such as a receipt, against one transaction, only for a transaction, document and note the owner approved; the transaction never changes; idempotent, and a different note than the stored one is refused; never reads, moves or deletes a file; removal is CLI-only, with `pf txn detach-filed` (`pf txn record-filed`) |
 | `txn_record_order` | write | record a retailer order against one transaction, only for a transaction and order the owner approved: `source` is the owner's own short name for the retailer (at most 32 letters, digits, `.`, `_` or `-`, stored in lower case, no run of 9 or more digits) and `order` the retailer's order id as text (at most 64 characters, case kept, no run of 13 or more digits); no order contents are stored; the transaction never changes; idempotent; removal is CLI-only, with `pf txn detach-order` (`pf txn record-order`) |
 | `charge_list` | read | unsettled charges: purchases the owner recorded before their transaction was imported, newest first, each with its `state` (`recorded`, or `posted` once matched), `age_days` and details; `state` filters by `unsettled` (default), `recorded`, `posted` or `all`; `unsettled_totals` gives a count and total per currency with the share that has no account; they are not transactions, so no report, balance or `txn_list` includes them; an `account` or `owner` filter leaves out charges with no account and counts them in `no_account_left_out` (`pf charge list`) |
-| `charge_candidates` | read | for one recorded charge or all of them, the imported transactions that may be it (same currency, sign and known account, posted 3 days before to 14 days after, within 25% of the amount), each with `amount_difference_minor`, `days_after` and `also_candidate_for`; never matches anything (`pf charge candidates`) |
+| `charge_candidates` | read | for one recorded charge or all of them, the imported transactions that may be it (same currency, sign and known account, posted 3 days before to 14 days after, within 25% of the amount), each with `amount_difference_minor`, `days_after` and `also_candidate_for`; a charge with none has `opposite_sign_count` when rows would fit with its sign reversed; never matches anything (`pf charge candidates`) |
 | `charge_record` | write | record one purchase or refund not imported yet: date, `amount` as decimal text, description and, all optional, `account`, category, tags and note; `currency` is required without an account; adds no transaction; `possible_duplicates` names unsettled charges with the same date, amount and currency (`pf charge record`) |
 | `charge_update` | write | correct a recorded charge or name its account; `clear` empties `account`, `category` or `note`; a posted charge is frozen (`pf charge update`) |
 | `charge_split` | write | set or replace all parts of a recorded charge, as `txn_split` does for a transaction; `amount` also changes the charge's amount in the same write, which settles a different posted amount; `dry_run` writes nothing; removal is CLI-only, with `pf charge unsplit` (`pf charge split`) |
 | `charge_record_filed` | write | record a FilingCabinet document against a recorded charge, under the rules of `txn_record_filed`; removal is CLI-only, with `pf charge detach-filed` (`pf charge record-filed`) |
 | `charge_record_order` | write | record a retailer order against a recorded charge, under the rules of `txn_record_order`; removal is CLI-only, with `pf charge detach-order` (`pf charge record-order`) |
-| `charge_match` | write | match a recorded charge to the one transaction the owner confirmed and carry its details over; the transaction's date, amount, description and owner never change; a category a rule set is replaced and named; each conflict with the transaction's own category, note, parts or document note is refused until the owner chooses (`keep_*`: `transaction` or `charge`); `dry_run` shows all of it and writes nothing; undoing is CLI-only, with `pf charge unmatch` (`pf charge match`) |
+| `charge_match` | write | match a recorded charge to the one transaction the owner confirmed and carry its details over; the transaction's date, amount, description and owner never change; a category a rule set is replaced and named; `category_unused` is true when the category goes to a transaction already split, where it changes no figure; each conflict with the transaction's own category, note, parts or document note is refused until the owner chooses (`keep_*`: `transaction` or `charge`); `dry_run` shows all of it and writes nothing; undoing is CLI-only, with `pf charge unmatch` (`pf charge match`) |
 
 An agent sets a note only for text the owner approved (`txn_set_note`), never one it composed
 or copied from statement text on its own initiative.
@@ -284,17 +284,17 @@ the document is filed again.
 
 For a backlog whose documents are already in the store, or to check later that recorded documents
 are still there, use `pf batch reconcile-filed --manifest FILE` (CLI-only). It compares every
-recorded reference with a FilingCabinet export manifest, and records the batches whose document
-has a live path. Use a fresh full export: run a full `ingest` of the store first (not
-`ingest --inbox`, which looks for missing files in the inbox only, so a path elsewhere can be
-stale), then `export` without `--since`. Show the owner the dry run with its live paths, and only
-after they approve run it again with `--apply --plan ID`, the id that dry run printed. A refused id
-means the batches changed: show the new dry run. A live path is what the store's index held when
-the manifest was made, not a check of the file. This command does not replace step 3 and never
-licenses removing an inbox file: a batch whose file is still in PersonalFinance's inbox is filed by
-the steps above. So is a batch whose only live path is PersonalFinance's own inbox copy; it is not
-filed, so if the dry run lists one, do not apply that plan. A reference reported absent is the
-owner's to detach.
+recorded reference, an unsettled charge's receipts included, with a FilingCabinet export manifest,
+and records the batches whose document has a live path. Use a fresh full export: run a full
+`ingest` of the store first (not `ingest --inbox`, which looks for missing files in the inbox only,
+so a path elsewhere can be stale), then `export` without `--since`. Show the owner the dry run with
+its live paths, and only after they approve run it again with `--apply --plan ID`, the id that dry
+run printed. A refused id means the batches changed: show the new dry run. A live path is what the
+store's index held when the manifest was made, not a check of the file. This command does not
+replace step 3 and never licenses removing an inbox file: a batch whose file is still in
+PersonalFinance's inbox is filed by the steps above. So is a batch whose only live path is
+PersonalFinance's own inbox copy; it is not filed, so if the dry run lists one, do not apply that
+plan. A reference reported absent is the owner's to detach.
 
 ## Documenting a hand-entered balance
 
@@ -378,12 +378,16 @@ Never record or match one on your own initiative.
 4. After an import, call `charge_candidates(charge_id)` and show the owner every candidate with its
    amount and date difference, and the other charges it also fits. Ask which one it is, even when
    there is only one: nothing in the engine can detect a wrong pair. The owner may name a row that
-   is not suggested.
+   is not suggested. When a charge has no candidates but an `opposite_sign_count`, rows would fit if
+   its sign were reversed: ask the owner whether it was entered the wrong way round (money out is
+   negative), and correct it only with their answer (`charge_update(amount=...)`, or
+   `charge_split(..., amount=...)` when it has parts).
 5. Run `charge_match(charge_id, txn_id, dry_run=true)` and show the owner the difference, what is
    carried over, a rule's category that would be replaced (`replaced_category`), every conflict
-   with both values, and the `refusal`. The owner chooses `transaction` or `charge` for each
-   conflict; pass the choices as `keep_category`, `keep_note`, `keep_parts` and
-   `keep_document_notes`, and show the dry run again.
+   with both values, and the `refusal`. When `category_unused` is true, say that the transaction is
+   already split, so reports use its parts and the category changes no figure. The owner chooses
+   `transaction` or `charge` for each conflict; pass the choices as `keep_category`, `keep_note`,
+   `keep_parts` and `keep_document_notes`, and show the dry run again.
 6. Parts must sum to the posted amount. When the amount differs (a tip, for example), ask the owner
    how the difference is divided and resubmit the full parts with
    `charge_split(charge_id, parts, amount=<posted amount>)`. Never invent or adjust a part.

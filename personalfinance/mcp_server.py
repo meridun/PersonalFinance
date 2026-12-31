@@ -1160,7 +1160,9 @@ def build_server():
         """Imported transactions that may be a recorded charge (one, or all of them): same
         currency, sign and known account, posted 3 days before to 14 days after, within 25% of
         the amount. Each shows amount_difference_minor (posted minus recorded), days_after and
-        also_candidate_for. Suggestions only: show them to the owner, who confirms each pair."""
+        also_candidate_for. A charge with none has opposite_sign_count when rows would fit with
+        its sign reversed: ask the owner whether the sign is wrong. Suggestions only: show them
+        to the owner, who confirms each pair."""
         return _run(lambda conn: charge_candidates(conn, charge_id))
 
     adds = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False}
@@ -1231,14 +1233,15 @@ def build_server():
                           keep_parts: StrictStr | None = None,
                           keep_document_notes: StrictStr | None = None,
                           dry_run: StrictBool = False) -> dict:
-        """Match a recorded charge to its imported transaction and carry its details over. Only
-        for a pair the owner confirmed, even when there is only one candidate: nothing here can
-        detect a wrong pair. Run with dry_run=true first and show the owner the difference, what
-        is carried, replaced_category (a rule's category the charge's replaces), every conflict
-        and the refusal. Each conflict needs the owner's choice, transaction or charge, in
-        keep_category, keep_note, keep_parts or keep_document_notes. The transaction's date,
-        amount, description and owner never change. Undoing a match is the owner's, with the CLI
-        (`pf charge unmatch`)."""
+        """Match a recorded charge to its imported transaction and carry its details over. Only for
+        a pair the owner confirmed, even when there is only one candidate: nothing here can detect
+        a wrong pair. Run with dry_run=true first and show the owner the difference, what is
+        carried, replaced_category (a rule's category the charge's replaces), category_unused
+        (true: the transaction is already split, so reports use its parts and the category changes
+        no figure), every conflict and the refusal. Each conflict needs the owner's choice,
+        transaction or charge, in keep_category, keep_note, keep_parts or keep_document_notes. The
+        transaction's date, amount, description and owner never change. Undoing a match is the
+        owner's, with the CLI (`pf charge unmatch`)."""
         return charge_match(charge_id, txn_id, keep_category, keep_note, keep_parts,
                             keep_document_notes, dry_run)
 

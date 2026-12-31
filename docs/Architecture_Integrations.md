@@ -86,10 +86,12 @@ Status: **built for import batches, balance snapshots and transactions**.
   which is what FilingCabinet's index held when the manifest was made, not a check of the file.
   Batches with a live path and no reference are shown with their live paths, and `--apply` records
   them as `record-filed` would. It needs the plan id the dry run printed and is refused when the
-  batches to record have changed. Recorded batch, balance and transaction references that are
-  absent or have no live path are only reported (`missing_recorded` in `--json` counts them; the
-  exit status stays 0). No reference is removed. It is not a receipt check: it does not replace the
-  confirmation below and never licenses removing an inbox file.
+  batches to record have changed. Recorded batch, balance, transaction and charge references that
+  are absent or have no live path are only reported (`missing_recorded` in `--json` counts them;
+  the exit status stays 0). Charge references appear, under `charges`, only when a charge has a
+  receipt; a matched charge's copy and its transaction's are two references. No reference is
+  removed. It is not a receipt check: it does not replace the confirmation below and never licenses
+  removing an inbox file.
 - **Detach:** `pf batch detach --batch N --sha256 HEX` (CLI-only), for a document that has left
   the store. It removes only that batch's reference; the batch, its rows and other batches'
   references stay, and a reference the batch does not hold is refused. No file is touched and no
