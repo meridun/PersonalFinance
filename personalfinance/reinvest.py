@@ -279,7 +279,8 @@ def plan_drop(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
     not count as income: a non-income category, on the row or a part, or a transfer link; also
     those of equal reinvestments nearby that are already single) and
     ``kept_uncategorized`` (``INCOME`` rows that stay without a category although the row to
-    remove has one).
+    remove has one). ``charges`` (:func:`ledger.charge_matches`) is present only when a row to
+    remove is matched to an unsettled charge, which the removal returns to recorded.
 
     Raises ``ValueError`` when an id is not a stored OFX reinvestment, or is one whose
     synthesized row is its only stored income.
@@ -327,7 +328,9 @@ def plan_drop(conn: sqlite3.Connection, *, txn_ids: list[int]) -> dict:
                 s.id for s in map(_stored_entry, spent[account_of[i]])
                 if (s.key, s.amount_minor) == (entry.key, entry.amount_minor)
                 and abs(s.day - entry.day) <= 3 * PAIR_DAYS)
+    charges = ledger.charge_matches(conn, gone)
     return {
+        **({"charges": charges} if charges else {}),
         "status": "planned" if drops else "nothing_to_drop",
         "pairs": pairs,
         "removed": _merged(ledger.TXN_TABLES, [ledger.txn_removal(conn, i) for i in gone]),
@@ -380,6 +383,8 @@ def drop_refusal(plan: dict, *, force: bool = False) -> str | None:
                for which, blockers in (("row to remove", plan["blockers"]),
                                        ("row that stays", plan["kept_blockers"]))
                if any(blockers.values())]
+    if plan.get("charges"):
+        reasons.append("row to remove: " + "; ".join(ledger.charge_reasons(plan["charges"])))
     if not reasons:
         return None
     return (f"the owner edited or paired these income rows - {', '.join(reasons)} - check that "

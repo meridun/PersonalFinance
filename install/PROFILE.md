@@ -48,9 +48,9 @@ or the skill, and it never loosens either. Two places differ from what they say:
       downloads (statement PDFs, tax forms, notices, agreements) may be approved as one clearly
       stated batch, as `AGENTS.md` allows.
     - Copying a statement document into the inbox for an extraction.
-    - Handing a file to FilingCabinet (an imported statement, or the document behind a balance or a
-      transaction), and removing an imported file from the inbox. The plan names each with the
-      import, balance or transaction it belongs to. The order, and the checks between the steps, are
+    - Handing a file to FilingCabinet (an imported statement, or the document behind a balance, a
+      transaction or an unsettled charge), and removing an imported file from the inbox. The plan names each with the
+      import, balance, transaction or charge it belongs to. The order, and the checks between the steps, are
       those of the matching `AGENTS.md` section: `## Filing imported statement files`,
       `## Documenting a hand-entered balance` or `## Documenting a transaction`.
     - Committing the install repository, with one exception: a commit whose staged files are all
@@ -86,6 +86,8 @@ What the agent cannot undo, per kind of effect. Every `pf` verb in the last colu
 | Filing reference on a balance | The reference and its note | `pf balance detach`, then attach again |
 | Filing reference on a transaction | The reference and its note | `pf txn detach-filed`, then record again |
 | Order reference on a transaction | The reference | `pf txn detach-order`, then record again |
+| Unsettled charge recorded, or its details changed | The charge, its parts and its references; the previous value of a changed field is not kept: record it on the item before writing | Approve a write of the recorded value; `pf charge unsplit`, `pf charge detach-filed` or `pf charge detach-order` for one detail; `pf charge remove` for the whole charge |
+| Unsettled charge matched to a transaction | The match, what it carried to the transaction, and any value there the owner chose to replace | `pf charge unmatch --dry-run`, then without it; it lists what stays on the transaction, to correct with `pf txn set-category`, `pf txn set-note`, `pf txn set-tags`, `pf txn unsplit`, `pf txn detach-filed` or `pf txn detach-order` |
 | Hand-off to FilingCabinet | The stored document; PersonalFinance has no command that removes it | Remove it with FilingCabinet's own tools |
 | Commit of the install repository | Nothing, while it is not pushed | Revert or amend the commit |
 | Push of the install repository | Anything private once pushed: a later commit or a history rewrite does not recall copies already made | Treat it as disclosed: remove it from the remote's history and replace any exposed secret. The file list before the push is the only real protection |

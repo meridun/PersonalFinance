@@ -40,6 +40,7 @@ from . import __version__, config, csvfile, db, importer
 from . import accounts as _accounts
 from . import balances as _balances
 from . import categories as _categories
+from . import charges as _charges
 from . import ledger as _ledger
 from . import reports as _reports
 from . import rules as _rules
@@ -51,10 +52,13 @@ READ_ONLY_TOOLS = (
     "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
     "tag_list", "report_net_worth", "balance_lookup", "txn_lookup",
+    "charge_list", "charge_candidates",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
                "import_batch_record_filed", "txn_set_tags", "balance_record_filed",
-               "txn_set_note", "txn_split", "txn_record_filed", "txn_record_order")
+               "txn_set_note", "txn_split", "txn_record_filed", "txn_record_order",
+               "charge_record", "charge_update", "charge_split", "charge_record_filed",
+               "charge_record_order", "charge_match")
 TOOL_NAMES = READ_ONLY_TOOLS + WRITE_TOOLS
 
 
@@ -624,6 +628,98 @@ def txn_record_order(txn_id: int, source: str, order: str) -> dict[str, Any]:
         conn.close()
 
 
+def charge_list(conn: sqlite3.Connection, state: str = "unsettled", account: str | None = None,
+                owner: str | None = None, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+    """[read] Unsettled charges with their state and age, and what is unsettled per currency.
+    Mirrors ``pf charge list --json``."""
+    try:
+        return _charges.list_charges(conn, state=state, account=account, owner=owner,
+                                     limit=limit, offset=offset)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def charge_candidates(conn: sqlite3.Connection, charge_id: int | None = None) -> dict[str, Any]:
+    """[read] Imported transactions that may be a recorded charge; matches nothing. Mirrors
+    ``pf charge candidates --json``."""
+    try:
+        return _charges.find_candidates(conn, charge_id=charge_id)
+    except (ValueError, db.DbError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _charge_write(fn, *, readonly: bool = False, **kwargs) -> dict[str, Any]:
+    """Call one charge function on its own connection (read-only for a dry run)."""
+    conn = _connect(readonly=readonly)
+    try:
+        return fn(conn, **kwargs)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+    finally:
+        conn.close()
+
+
+def charge_record(charged_on: str, amount: str, description: str, currency: str | None = None,
+                  account: str | None = None, category: str | None = None,
+                  tags: list[str] | None = None, note: str | None = None) -> dict[str, Any]:
+    """[write] Record one purchase that is not imported yet; adds no transaction. Mirrors
+    ``pf charge record --json``."""
+    return _charge_write(_charges.record_charge, charged_on=charged_on, amount=amount,
+                         description=description, currency=currency, account=account,
+                         category=category, tags=tags, note=note)
+
+
+def charge_update(charge_id: int, charged_on: str | None = None, amount: str | None = None,
+                  currency: str | None = None, description: str | None = None,
+                  account: str | None = None, category: str | None = None,
+                  note: str | None = None, add_tags: list[str] | None = None,
+                  remove_tags: list[str] | None = None,
+                  clear: list[str] | None = None) -> dict[str, Any]:
+    """[write] Correct a recorded charge, or set its account. Mirrors
+    ``pf charge update --json``."""
+    return _charge_write(_charges.update_charge, charge_id=charge_id, charged_on=charged_on,
+                         amount=amount, currency=currency, description=description,
+                         account=account, category=category, note=note, add_tags=add_tags,
+                         remove_tags=remove_tags, clear=clear)
+
+
+def charge_split(charge_id: int, parts: list, amount: str | None = None,
+                 dry_run: bool = False) -> dict[str, Any]:
+    """[write] Set or replace every part of a recorded charge, all or nothing. Mirrors
+    ``pf charge split --json``; removing parts (``pf charge unsplit``) stays CLI-only."""
+    dry_run = _flag(dry_run, "dry_run")
+    return _charge_write(_charges.split_charge, readonly=dry_run, charge_id=charge_id,
+                         submission={"parts": parts}, amount=amount, dry_run=dry_run)
+
+
+def charge_record_filed(charge_id: int, sha256: str, note: str | None = None) -> dict[str, Any]:
+    """[write] Record a FilingCabinet document (by sha256), such as a receipt, against a
+    recorded charge. Idempotent. Mirrors ``pf charge record-filed --json``."""
+    return _charge_write(_charges.record_charge_document, charge_id=charge_id, sha256=sha256,
+                         note=note)
+
+
+def charge_record_order(charge_id: int, source: str, order: str) -> dict[str, Any]:
+    """[write] Record a retailer order against a recorded charge. Idempotent. Mirrors
+    ``pf charge record-order --json``."""
+    return _charge_write(_charges.record_charge_order, charge_id=charge_id, source=source,
+                         order=order)
+
+
+def charge_match(charge_id: int, txn_id: int, keep_category: str | None = None,
+                 keep_note: str | None = None, keep_parts: str | None = None,
+                 keep_document_notes: str | None = None,
+                 dry_run: bool = False) -> dict[str, Any]:
+    """[write] Match a recorded charge to the transaction the owner confirmed and carry its
+    details over. Mirrors ``pf charge match --json``; undoing it (``pf charge unmatch``) stays
+    CLI-only."""
+    dry_run = _flag(dry_run, "dry_run")
+    return _charge_write(_charges.match_charge, readonly=dry_run, charge_id=charge_id,
+                         txn_id=txn_id, keep_category=keep_category, keep_note=keep_note,
+                         keep_parts=keep_parts, keep_document_notes=keep_document_notes,
+                         dry_run=dry_run)
+
+
 def build_server():
     """The FastMCP server with every tool registered under its public name."""
     try:
@@ -1043,6 +1139,105 @@ def build_server():
         recording the same order again is a no-op. Removing a reference is the owner's, with
         the CLI (`pf txn detach-order`)."""
         return txn_record_order(txn_id, source, order)
+
+    @server.tool(name="charge_list", annotations=ro)
+    def charge_list_tool(state: StrictStr = "unsettled", account: str | None = None,
+                         owner: str | None = None, limit: StrictInt = 100,
+                         offset: StrictInt = 0) -> dict:
+        """Charges the owner recorded before their transaction was imported, newest first, with
+        their state (recorded, or posted once matched), age_days and details. state is
+        unsettled (default), recorded, posted or all. unsettled_totals gives a count and total
+        per currency, with the share that has no account. They are not transactions: no report,
+        balance or txn_list total includes them. An account or owner filter leaves out charges
+        with no account (no_account_left_out counts them); such a charge has no owner."""
+        return _run(lambda conn: charge_list(conn, state, account, owner, limit, offset))
+
+    @server.tool(name="charge_candidates", annotations=ro)
+    def charge_candidates_tool(charge_id: StrictInt | None = None) -> dict:
+        """Imported transactions that may be a recorded charge (one, or all of them): same
+        currency, sign and known account, posted 3 days before to 14 days after, within 25% of
+        the amount. Each shows amount_difference_minor (posted minus recorded), days_after and
+        also_candidate_for. Suggestions only: show them to the owner, who confirms each pair."""
+        return _run(lambda conn: charge_candidates(conn, charge_id))
+
+    adds = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False}
+    adds_once = {**adds, "idempotentHint": True}
+    replaces = {**adds, "destructiveHint": True}
+
+    @server.tool(name="charge_record", annotations=adds)
+    def charge_record_tool(charged_on: StrictStr, amount: StrictStr, description: StrictStr,
+                           currency: StrictStr | None = None, account: StrictStr | None = None,
+                           category: StrictStr | None = None, tags: list[StrictStr] | None = None,
+                           note: StrictStr | None = None) -> dict:
+        """Record one purchase or refund that is not imported yet, with only values the owner
+        approved. It adds no transaction. charged_on is YYYY-MM-DD, not in the future; amount is
+        decimal text, negative = money out. Leave account out when it is not known (currency is
+        then required). category and tags must exist. description and note: at most 200
+        characters, no control or format characters, no run of 9 or more digits.
+        possible_duplicates lists unsettled charges with the same date, amount and currency."""
+        return charge_record(charged_on, amount, description, currency, account, category, tags,
+                             note)
+
+    @server.tool(name="charge_update", annotations=replaces)
+    def charge_update_tool(charge_id: StrictInt, charged_on: StrictStr | None = None,
+                           amount: StrictStr | None = None, currency: StrictStr | None = None,
+                           description: StrictStr | None = None,
+                           account: StrictStr | None = None, category: StrictStr | None = None,
+                           note: StrictStr | None = None,
+                           add_tags: list[StrictStr] | None = None,
+                           remove_tags: list[StrictStr] | None = None,
+                           clear: list[StrictStr] | None = None) -> dict:
+        """Correct a recorded charge, for example to name its account once known. A field left
+        out stays; clear empties any of account, category and note. With parts, change the
+        amount through charge_split. A posted charge is frozen. Only for changes the owner
+        approved."""
+        return charge_update(charge_id, charged_on, amount, currency, description, account,
+                             category, note, add_tags, remove_tags, clear)
+
+    @server.tool(name="charge_split", annotations=replaces)
+    def charge_split_tool(charge_id: StrictInt, parts: list[dict],
+                          amount: StrictStr | None = None, dry_run: StrictBool = False) -> dict:
+        """Itemize a recorded charge, setting or replacing all of its parts at once; a part is
+        as in txn_split. The amounts must sum to the charge's amount, or to amount when given,
+        which then becomes the charge's amount: use that to settle a different posted amount the
+        way the owner says. Run with dry_run=true first and write only parts the owner approved.
+        Removing parts is the owner's, with the CLI (`pf charge unsplit`)."""
+        return charge_split(charge_id, parts, amount, dry_run)
+
+    @server.tool(name="charge_record_filed", annotations=adds_once)
+    def charge_record_filed_tool(charge_id: StrictInt, sha256: StrictStr,
+                                 note: StrictStr | None = None) -> dict:
+        """Record that a FilingCabinet document, such as a receipt, belongs to a recorded
+        charge, under the rules of txn_record_filed: only after FilingCabinet confirms it holds
+        this exact sha256, and only for a charge, document and note the owner approved. A match
+        carries it to the transaction. It never reads, moves or deletes a file."""
+        return charge_record_filed(charge_id, sha256, note)
+
+    @server.tool(name="charge_record_order", annotations=adds_once)
+    def charge_record_order_tool(charge_id: StrictInt, source: StrictStr,
+                                 order: StrictStr) -> dict:
+        """Record that a recorded charge paid for a retailer order, under the rules of
+        txn_record_order (source is the owner's own short name for the retailer, order its id as
+        text), only for a charge and order the owner approved. A match carries it over."""
+        return charge_record_order(charge_id, source, order)
+
+    @server.tool(name="charge_match", annotations=replaces)
+    def charge_match_tool(charge_id: StrictInt, txn_id: StrictInt,
+                          keep_category: StrictStr | None = None,
+                          keep_note: StrictStr | None = None,
+                          keep_parts: StrictStr | None = None,
+                          keep_document_notes: StrictStr | None = None,
+                          dry_run: StrictBool = False) -> dict:
+        """Match a recorded charge to its imported transaction and carry its details over. Only
+        for a pair the owner confirmed, even when there is only one candidate: nothing here can
+        detect a wrong pair. Run with dry_run=true first and show the owner the difference, what
+        is carried, replaced_category (a rule's category the charge's replaces), every conflict
+        and the refusal. Each conflict needs the owner's choice, transaction or charge, in
+        keep_category, keep_note, keep_parts or keep_document_notes. The transaction's date,
+        amount, description and owner never change. Undoing a match is the owner's, with the CLI
+        (`pf charge unmatch`)."""
+        return charge_match(charge_id, txn_id, keep_category, keep_note, keep_parts,
+                            keep_document_notes, dry_run)
 
     return server
 

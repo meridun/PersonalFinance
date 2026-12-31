@@ -318,12 +318,15 @@ def test_tool_registry_canonical_pin():
         "status", "owner_list", "account_list", "account_owner_history", "category_list",
         "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
         "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
-        "tag_list", "report_net_worth", "balance_lookup", "txn_lookup"}
+        "tag_list", "report_net_worth", "balance_lookup", "txn_lookup", "charge_list",
+        "charge_candidates"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
                                       "txn_set_tags", "balance_record_filed",
                                       "txn_set_note", "txn_split", "txn_record_filed",
-                                      "txn_record_order")
+                                      "txn_record_order", "charge_record", "charge_update",
+                                      "charge_split", "charge_record_filed",
+                                      "charge_record_order", "charge_match")
     assert mcp_server.TOOL_NAMES == mcp_server.READ_ONLY_TOOLS + mcp_server.WRITE_TOOLS
     assert len(set(mcp_server.TOOL_NAMES)) == len(mcp_server.TOOL_NAMES)
 

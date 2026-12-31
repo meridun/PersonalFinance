@@ -1,8 +1,8 @@
 # Architecture — Integrations
 
 How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches, on hand-entered or backfilled balances and on transactions, and the retailer
-order references on transactions, are built; this page records the seam and the facts it was
+import batches, on hand-entered or backfilled balances, on transactions and on unsettled charges,
+and the retailer order references on transactions and unsettled charges, are built; this page records the seam and the facts it was
 designed against (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
@@ -109,6 +109,13 @@ Status: **built for import batches, balance snapshots and transactions**.
   belongs to the transaction. Order: the owner confirms the transaction and the document, file
   the document, confirm the hash with FilingCabinet, record the reference, then check with the
   lookup ([AGENTS.md](../AGENTS.md#documenting-a-transaction)).
+- **Unsettled charges (018).** A charge recorded before its transaction is imported holds receipts
+  and retailer orders the same way (`entity_type='charge'`, the same `system`, `ref_kind` and
+  `ref_value`, a document's note in `charge_document_note`). Record with `pf charge record-filed`
+  and `pf charge record-order` (MCP `charge_record_filed`, `charge_record_order`); correct with the
+  CLI-only `pf charge detach-filed` and `pf charge detach-order`. A match copies them to the
+  transaction and the charge keeps its own. `pf txn lookup` finds transactions only
+  ([Architecture.md](Architecture.md#unsettled-charges)).
 
 ## pemr (medical records)
 

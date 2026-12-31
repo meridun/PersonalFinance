@@ -7,7 +7,8 @@ list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|de
 record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income,
 transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
 list|lookup|record-filed|detach|revert, balance add|remove|list|backfill|record-filed|detach|
-lookup, report spending|cashflow|owner-ledger|net-worth.
+lookup, charge record|update|split|unsplit|record-filed|detach-filed|record-order|detach-order|
+list|candidates|match|unmatch|remove, report spending|cashflow|owner-ledger|net-worth.
 DB path resolution: --db flag > PF_DB env var > config.toml [paths].data_dir +
 /personalfinance.db. Backup directory: --backup-dir flag > PF_BACKUP_DIR env var > config.toml
 [paths].backup_dir. Inbox (downloaded statements): --inbox-dir flag > PF_INBOX_DIR env var >
@@ -49,6 +50,7 @@ from . import (
     backup,
     balances,
     categories,
+    charges,
     config,
     csvfile,
     db,
@@ -1010,6 +1012,7 @@ def _print_drop(result: dict) -> None:
                   f"{money.format_minor(p['amount_minor'], p['currency'])} {p['currency']}; "
                   f"income row #{p['income_txn_id']} stays")
     _print_removed(result["removed"])
+    _print_returned_charges(result, done)
     for txn_id in result["kept_uncategorized"]:
         print(f"  note: the income row that stays, #{txn_id}, is uncategorized, but the row "
               f"{'removed' if done else 'to remove'} has a category - set one with "
@@ -1600,6 +1603,7 @@ def _print_revert(result: dict, verb: str) -> None:
           f"{result['imported_at']}, {account})"
           + (" - nothing written" if verb == "dry run:" else ""))
     _print_removed(result["removed"])
+    _print_returned_charges(result, verb != "dry run:")
 
 
 def _print_removed(removed: dict[str, list]) -> None:
@@ -1611,6 +1615,13 @@ def _print_removed(removed: dict[str, list]) -> None:
                  if table in ("txn_tag", "txn_part_tag")
                  else ", ".join(f"#{i}" for i in ids))
         print(f"  {table} {len(ids)}: {shown}")
+
+
+def _print_returned_charges(result: dict, done: bool) -> None:
+    """One line per unsettled charge whose matched transaction goes."""
+    for c in result.get("charges", []):
+        print(f"  charge #{c['charge_id']} (matched to txn #{c['txn_id']}) "
+              f"{'returned' if done else 'would return'} to recorded")
 
 
 def _snapshot_before_delete(args: argparse.Namespace, db_path: Path,
@@ -1651,6 +1662,8 @@ def _cmd_batch_revert(args: argparse.Namespace) -> int:
                 if ids:
                     print(f"    {ledger.REVERT_BLOCKERS[key]}: "
                           f"{', '.join(f'#{i}' for i in ids)}")
+            for reason in ledger.charge_reasons(plan.get("charges", [])):
+                print(f"    {reason}")
         return 0
     if refusal is not None and not args.force:
         raise CliError(refusal)
@@ -1823,6 +1836,274 @@ def _cmd_balance_list(args: argparse.Namespace) -> int:
         return 0
     for s in rows:
         _print_balance(s)
+    return 0
+
+
+def _minor(amount_minor: int, currency: str) -> str:
+    return f"{money.format_minor(amount_minor, currency)} {currency}"
+
+
+def _charge_line(c: dict) -> str:
+    """One `pf charge list` line, without the parts and references."""
+    if c["state"] == "posted":
+        state = f"posted as txn #{c['posted']['txn_id']} on {c['posted']['posted_on']}"
+    else:
+        state = f"{c['state']}, {c['age_days']} days"
+    names = ", ".join(c["tags"])
+    return sanitize_text(
+        f"#{c['charge_id']}  {c['charged_on']}  {_minor(c['amount_minor'], c['currency'])}  "
+        f"{c['account'] or 'no account'}  {c['description']}  ({state})"
+        + (f"  [{c['category']}]" if c["category"] else "")
+        + (f"  {{{names}}}" if names else "")
+        + (f"  note: {c['note']}" if c["note"] else ""))
+
+
+def _print_charge(c: dict, prefix: str = "") -> None:
+    print(prefix + _charge_line(c))
+    for p in c.get("parts", []):
+        print("  " + _part_line(p, c["currency"]))
+    _print_documents(c.get("documents", []), "    ")
+    _print_orders(c.get("orders", []), "    ")
+
+
+def _run_charge(args: argparse.Namespace, fn, *, readonly: bool = False, **kwargs) -> dict:
+    """Call one :mod:`charges` function on the database and return its result."""
+    conn = db.open_existing(_db_path(args), readonly=readonly)
+    try:
+        return fn(conn, **kwargs)
+    finally:
+        conn.close()
+
+
+def _cmd_charge_record(args: argparse.Namespace) -> int:
+    c = _run_charge(args, charges.record_charge, charged_on=args.date, amount=args.amount,
+                    description=args.description, currency=args.currency, account=args.account,
+                    category=args.category, tags=args.tag, note=args.note)
+    if args.json:
+        print(json.dumps(c, indent=2))
+        return 0
+    _print_charge(c, "recorded charge ")
+    if c["possible_duplicates"]:
+        print("note: the same date, amount and currency as unsettled charge "
+              + ", ".join(f"#{i}" for i in c["possible_duplicates"]))
+    return 0
+
+
+def _cmd_charge_update(args: argparse.Namespace) -> int:
+    c = _run_charge(args, charges.update_charge, charge_id=args.charge, charged_on=args.date,
+                    amount=args.amount, currency=args.currency, description=args.description,
+                    account=args.account, category=args.category, note=args.note,
+                    add_tags=args.add_tag, remove_tags=args.remove_tag, clear=args.clear)
+    if args.json:
+        print(json.dumps(c, indent=2))
+        return 0
+    _print_charge(c, "updated charge ")
+    return 0
+
+
+def _cmd_charge_split(args: argparse.Namespace) -> int:
+    submission = extraction.load_submission_file(args.submission)
+    result = _run_charge(args, charges.split_charge, readonly=args.dry_run,
+                         charge_id=args.charge, submission=submission, amount=args.amount,
+                         dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    cur, k = result["currency"], len(result["parts"])
+    if result["status"] == "dry_run":
+        print(f"dry run: charge #{result['charge_id']} {_minor(result['amount_minor'], cur)}: "
+              f"{k} part(s) sum {_minor(result['parts_sum_minor'], cur)} - nothing written")
+    else:
+        replaced = f", replaced {result['replaced']}" if result["replaced"] else ""
+        print(f"charge #{result['charge_id']}: {k} part(s) set{replaced}")
+    if result["amount_minor"] != result["previous_amount_minor"]:
+        print(f"  charge amount {_minor(result['previous_amount_minor'], cur)} -> "
+              f"{_minor(result['amount_minor'], cur)}")
+    for p in result["parts"]:
+        print(_part_line(p, cur))
+    return 0
+
+
+def _cmd_charge_unsplit(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.unsplit_charge, charge_id=args.charge)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"charge #{result['charge_id']}: {result['removed']} part(s) removed")
+    return 0
+
+
+def _cmd_charge_record_filed(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.record_charge_document, charge_id=args.charge,
+                         sha256=args.sha256, note=args.note)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = {"recorded": "recorded", "unchanged": "already recorded:",
+            "note_added": "note added:"}[result["status"]]
+    print(f"{verb} charge #{result['charge_id']} filed {result['sha256']}")
+    return 0
+
+
+def _cmd_charge_detach_filed(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.detach_charge_document, charge_id=args.charge,
+                         sha256=args.sha256)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {result['sha256']} from charge #{result['charge_id']}")
+    return 0
+
+
+def _cmd_charge_record_order(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.record_charge_order, charge_id=args.charge,
+                         source=args.source, order=args.order)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    verb = "recorded" if result["status"] == "recorded" else "already recorded:"
+    print(f"{verb} charge #{result['charge_id']} {_order_text(result)}")
+    return 0
+
+
+def _cmd_charge_detach_order(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.detach_charge_order, charge_id=args.charge,
+                         source=args.source, order=args.order)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    print(f"detached {_order_text(result)} from charge #{result['charge_id']}")
+    return 0
+
+
+def _cmd_charge_list(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.list_charges, readonly=True, state=args.state,
+                         account=args.account, owner=args.owner, limit=args.limit,
+                         offset=args.offset)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    shown, total = len(result["charges"]), result["total"]
+    for c in result["charges"]:
+        _print_charge(c)
+    if not total:
+        print("no charges")
+    elif shown < total:
+        first = f"{args.offset + 1}-{args.offset + shown}" if shown else "none"
+        print(f"showing {first} of {total} (truncated; use --limit/--offset)")
+    for t in result["unsettled_totals"]:
+        cur = t["currency"]
+        none = (f" ({t['no_account_count']} with no account, "
+                f"{_minor(t['no_account_total_minor'], cur)})" if t["no_account_count"] else "")
+        print(f"unsettled: {t['count']} charge(s), {_minor(t['total_minor'], cur)}{none}")
+    if result["no_account_left_out"]:
+        print(f"{result['no_account_left_out']} unsettled charge(s) with no account left out")
+    return 0
+
+
+def _cmd_charge_candidates(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.find_candidates, readonly=True, charge_id=args.charge)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    if not result["charges"]:
+        print("no recorded charges")
+    for c in result["charges"]:
+        print(_charge_line(c))
+        for t in c["candidates"]:
+            also = "".join(f"; also fits charge #{i}" for i in t["also_candidate_for"])
+            print(f"    {sanitize_text(_txn_line(t))}  (difference "
+                  f"{_minor(t['amount_difference_minor'], t['currency'])}, "
+                  f"{t['days_after']:+d} days{also})")
+        if not c["candidates"]:
+            print("    no candidates")
+        if c["candidates_truncated"]:
+            print(f"    {c['candidates_truncated']} more candidate(s) not shown")
+    return 0
+
+
+def _detail_text(value: object, currency: str) -> str:
+    """One detail of a match on one line: text, tag names, parts, documents or orders."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    out = []
+    for v in value or []:
+        if isinstance(v, str):
+            out.append(sanitize_text(v))
+        elif "position" in v:
+            out.append(_part_line(v, currency).strip())
+        elif "sha256" in v:
+            out.append(sanitize_text(f"filed {v['sha256']}"
+                                     + (f"  {v['note']}" if v["note"] else "")))
+        else:
+            out.append(_order_text(v))
+    return "; ".join(out)
+
+
+_KEEP_FLAGS = {"category": "--keep-category", "note": "--keep-note", "parts": "--keep-parts",
+               "document_note": "--keep-document-notes"}
+
+
+def _cmd_charge_match(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.match_charge, readonly=args.dry_run,
+                         charge_id=args.charge, txn_id=args.txn,
+                         keep_category=args.keep_category, keep_note=args.keep_note,
+                         keep_parts=args.keep_parts,
+                         keep_document_notes=args.keep_document_notes, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    c, t = result["charge"], result["transaction"]
+    cur = t["currency"]
+    pair = f"charge #{c['charge_id']} to txn #{t['txn_id']}"
+    print(f"dry run: match {pair} - nothing written" if args.dry_run else f"matched {pair}")
+    print("  " + _charge_line(c))
+    print("  " + sanitize_text(_txn_line(t)))
+    print(f"  difference {_minor(result['amount_difference_minor'], cur)}, "
+          f"{result['days_after']:+d} days")
+    for detail, value in result["carried"].items():
+        print(f"  {'carries' if args.dry_run else 'carried'} {detail}: "
+              f"{_detail_text(value, cur)}")
+    if result["replaced_category"]:
+        old = result["replaced_category"]
+        print(sanitize_text(f"  replaces the category [{old['category']}] set by rule "
+                            f"{old['rule']}"))
+    for x in result["conflicts"]:
+        kept = f"keeps the {x['keep']}'s" if x["keep"] else "not chosen"
+        print(f"  conflict {x['detail']} ({_KEEP_FLAGS[x['detail']]}): {kept}")
+        print(f"    transaction: {_detail_text(x['transaction'], cur)}")
+        print(f"    charge: {_detail_text(x['charge'], cur)}")
+    if result.get("refusal"):
+        print(f"  a real run is refused: {result['refusal']}")
+    return 0
+
+
+def _cmd_charge_unmatch(args: argparse.Namespace) -> int:
+    result = _run_charge(args, charges.unmatch_charge, readonly=args.dry_run,
+                         charge_id=args.charge, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    c, txn_id = result["charge"], result["txn_id"]
+    if args.dry_run:
+        print(f"dry run: charge #{c['charge_id']} would return to recorded, unmatched from "
+              f"txn #{txn_id} - nothing written")
+    else:
+        print(f"charge #{c['charge_id']} unmatched from txn #{txn_id}; it is recorded again")
+    for detail, value in result["still_on_transaction"].items():
+        print(f"  still on txn #{txn_id}: {detail}: {_detail_text(value, c['currency'])}")
+    if result["still_on_transaction"]:
+        print("  some of these may have been there before the match; remove the wrong ones with "
+              "the `pf txn` verbs")
+    return 0
+
+
+def _cmd_charge_remove(args: argparse.Namespace) -> int:
+    c = _run_charge(args, charges.remove_charge, charge_id=args.charge)
+    if args.json:
+        print(json.dumps(c, indent=2))
+        return 0
+    _print_charge(c, "removed charge ")
     return 0
 
 
@@ -2247,7 +2528,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="also when either income row carries owner edits (manual category, note, "
                         "owner override, manual tag, parts) or a transfer dismissal, or the "
-                        "removed row is in a transfer link")
+                        "removed row is in a transfer link or matched to a charge")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_txn_drop_doubled_income)
     p = txn_sub.add_parser(
@@ -2344,7 +2625,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="list what would be removed and any refusals; write nothing")
     p.add_argument("--force", action="store_true",
                    help="also remove transactions with owner edits (manual category, note, "
-                        "owner override, manual tag) and their transfer links and dismissals")
+                        "owner override, manual tag) and their transfer links and dismissals; a "
+                        "matched charge returns to recorded")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_batch_revert)
 
@@ -2412,6 +2694,99 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sha256", required=True, help="a FilingCabinet document's sha256")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_balance_lookup)
+
+    p_charge = sub.add_parser("charge", help="unsettled charges: purchases recorded before their "
+                              "transaction is imported, and matched to it later")
+    charge_sub = p_charge.add_subparsers(dest="charge_command", required=True)
+    note_help = ("at most 200 characters, no control characters, no run of 9 or more digits (an "
+                 "account or card number)")
+
+    def charge_verb(verb: str, func, help_text: str, *,
+                    needs_id: bool = True) -> argparse.ArgumentParser:
+        p = charge_sub.add_parser(verb, help=help_text)
+        if needs_id:
+            p.add_argument("--charge", required=True, type=int, metavar="N",
+                           help="charge id (see `pf charge list`)")
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+        p.set_defaults(func=func)
+        return p
+
+    p = charge_verb("record", _cmd_charge_record, "record one charge not imported yet; adds no "
+                    "transaction", needs_id=False)
+    p.add_argument("--date", required=True, metavar="YYYY-MM-DD", help="when it was charged")
+    p.add_argument("--amount", required=True, help="decimal amount, negative = money out")
+    p.add_argument("--description", required=True, metavar="TEXT", help=note_help)
+    p.add_argument("--account", help="the account it was paid from (name), when known")
+    p.add_argument("--currency", help="default the account's; required without --account")
+    p.add_argument("--category", help="an existing category path")
+    p.add_argument("--tag", action="append", help="an existing tag; repeat for several")
+    p.add_argument("--note", metavar="TEXT", help=note_help)
+    p = charge_verb("update", _cmd_charge_update, "correct a recorded charge, or set its account")
+    p.add_argument("--date", metavar="YYYY-MM-DD", help="when it was charged")
+    p.add_argument("--amount", help="decimal amount (with parts: use `pf charge split`)")
+    p.add_argument("--currency", help="needs --amount too")
+    p.add_argument("--description", metavar="TEXT", help=note_help)
+    p.add_argument("--account", help="the account it was paid from (name)")
+    p.add_argument("--category", help="an existing category path")
+    p.add_argument("--note", metavar="TEXT", help=note_help)
+    p.add_argument("--clear", action="append", choices=charges.CLEARABLE, metavar="FIELD",
+                   help="empty a field: account, category or note; repeat for several")
+    p.add_argument("--add-tag", action="append", metavar="TAG", help="repeat for several")
+    p.add_argument("--remove-tag", action="append", metavar="TAG", help="repeat for several")
+    p = charge_verb("split", _cmd_charge_split, "set or replace every part of a recorded charge, "
+                    "all or nothing")
+    p.add_argument("--submission", required=True, metavar="PATH",
+                   help="JSON file with the parts, as for `pf txn split`; amounts sum exactly to "
+                   "the charge's amount")
+    p.add_argument("--amount", help="also make this the charge's amount, to settle a different "
+                   "posted amount")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show the parts and their sum; write nothing")
+    charge_verb("unsplit", _cmd_charge_unsplit, "remove every part of a recorded charge")
+    p = charge_verb("record-filed", _cmd_charge_record_filed, "record a FilingCabinet document "
+                    "(by sha256), such as a receipt, against a recorded charge")
+    p.add_argument("--sha256", required=True,
+                   help="the document's sha256 as FilingCabinet reports it")
+    p.add_argument("--note", metavar="TEXT", help=note_help)
+    p = charge_verb("detach-filed", _cmd_charge_detach_filed, "remove one FilingCabinet document "
+                    "(and its note) from a recorded charge")
+    p.add_argument("--sha256", required=True, help="the recorded document's sha256")
+    p = charge_verb("record-order", _cmd_charge_record_order, "record a retailer order against a "
+                    "recorded charge")
+    p.add_argument("--source", required=True, metavar="NAME",
+                   help="your own short name for the retailer, as for `pf txn record-order`")
+    p.add_argument("--order", required=True, metavar="ID", help="the retailer's order id")
+    p = charge_verb("detach-order", _cmd_charge_detach_order, "remove one retailer order from a "
+                    "recorded charge")
+    p.add_argument("--source", required=True, metavar="NAME", help="the recorded source name")
+    p.add_argument("--order", required=True, metavar="ID", help="the recorded order id")
+    p = charge_verb("list", _cmd_charge_list, "charges with their state and age, newest first, "
+                    "and what is unsettled per currency", needs_id=False)
+    p.add_argument("--state", choices=charges.STATES, default="unsettled",
+                   help="default unsettled (everything not posted)")
+    p.add_argument("--account", help="only this account (name); leaves out charges with none")
+    p.add_argument("--owner", help="only this owner (name); leaves out charges with no account")
+    p.add_argument("--limit", type=int, default=100, help="1..1000, default 100")
+    p.add_argument("--offset", type=int, default=0, help="skip this many")
+    p = charge_verb("candidates", _cmd_charge_candidates, "imported transactions that may be a "
+                    "recorded charge; matches nothing", needs_id=False)
+    p.add_argument("--charge", type=int, metavar="N", help="only this charge (default: all)")
+    p = charge_verb("match", _cmd_charge_match, "match a charge to the transaction you confirmed "
+                    "and carry its details over")
+    p.add_argument("--txn", required=True, type=int, metavar="M", help="transaction id")
+    for flag, what in (("--keep-category", "category set by hand"), ("--keep-note", "note"),
+                       ("--keep-parts", "parts"),
+                       ("--keep-document-notes", "note on a shared document")):
+        p.add_argument(flag, choices=charges.KEEP,
+                       help=f"which {what} to keep when both have a different one")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show the difference, what is carried and every conflict; write nothing")
+    p = charge_verb("unmatch", _cmd_charge_unmatch, "undo a wrong match: the charge is recorded "
+                    "again; the transaction keeps what was carried to it")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show what would stay on the transaction; write nothing")
+    charge_verb("remove", _cmd_charge_remove, "delete a recorded charge and print everything it "
+                "held (no snapshot)")
 
     p_report = sub.add_parser("report", help="read-only reports (amounts per currency)")
     report_sub = p_report.add_subparsers(dest="report_command", required=True)

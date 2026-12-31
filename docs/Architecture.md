@@ -42,6 +42,7 @@ personalfinance/        Python package (the engine)
   importer.py           statement import engine: guards, account binding, dedup, one transaction
   reinvest.py           a REINVEST and the INCOME entry that pays for it: pairing at import;
                         list, drop and restore of income rows stored twice
+  charges.py            unsettled charges: record, details, list, candidates, match, unmatch
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories;
                         transaction documents and orders
@@ -55,6 +56,8 @@ personalfinance/        Python package (the engine)
                         | txn list-doubled-income|drop-doubled-income|restore-reinvest-income
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
                         | batch list|lookup|record-filed|detach|revert
+                        | charge record|update|split|unsplit|record-filed|detach-filed
+                        | charge record-order|detach-order|list|candidates|match|unmatch|remove
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
                         imported lazily (optional extra)
 AGENTS.md               the contract for any agent operating the app
@@ -136,7 +139,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 `migrations/008_balance.sql`, `migrations/009_investment.sql`,
 `migrations/010_account_group.sql`, `migrations/011_balance_document.sql`,
 `migrations/012_import_batch_account.sql`, `migrations/013_transfer_dismissal.sql`,
-`migrations/016_txn_part.sql`, `migrations/017_txn_document.sql`:
+`migrations/016_txn_part.sql`, `migrations/017_txn_document.sql`,
+`migrations/018_unsettled_charge.sql`:
 
 | Table | Purpose |
 |---|---|
@@ -159,8 +163,12 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 | `balance_snapshot` | what an account held at the end of a date, stored and never derived (see "Balance snapshots"): `account_id`, `as_of` (ISO date), `balance_minor` (INTEGER, ledger sign: a card balance owed is negative), `source` (`statement`, `manual`, `backfill`), `import_batch_id` (set for `statement` rows); `UNIQUE(account_id, as_of, source)`; not counted by `status`. A `manual` or `backfill` row's FilingCabinet documents are `external_ref` rows (`entity_type='balance_snapshot'`, see "Balance snapshots") |
 | `balance_document_note` | the optional note on one balance document reference (011): `external_ref_id` (unique; a `balance_snapshot` reference), `note` (non-blank), `created_at`; never updated; deleted with its reference or its balance; not counted by `status` |
 | `txn_investment` | what an investment-statement transaction was (see "Ingest", investment statements), one row per such `txn` and none for any other: `txn_id` (primary key), `action` (`buy`, `sell`, `reinvest`, `income`, `expense`, `cash`; checked in Python), `internal` (1 for buys, sells and reinvestments, which reports exclude), `units_text` and `unit_price_text` (the file's or the extraction submission's decimal text, never REAL and never used in arithmetic), `created_at`; never updated; not counted by `status` |
+| `charge` | one purchase recorded before its transaction is imported (018; see "Unsettled charges"): `account_id` (NULL when not known), `charged_on`, `amount_minor` (INTEGER, non-zero, ledger sign), `currency`, `description` (required, at most 200 characters), `category_id`, `note`, `created_at`; no state column; its receipts and orders are `external_ref` rows (`entity_type='charge'`); not counted by `status` |
+| `charge_tag`, `charge_part`, `charge_part_tag`, `charge_document_note` | a charge's tags, parts, part tags and document notes, shaped as `txn_tag` (without `source` / `rule`), `txn_part`, `txn_part_tag` and `txn_document_note`; not counted by `status` |
+| `charge_match` | one confirmed match: `charge_id` (primary key), `txn_id` (unique), `created_at`; never updated; its presence is what makes a charge `posted`; not counted by `status` |
 | `schema_migrations` | applied migration filenames and when |
 | `txn_owner` (view) | each transaction's derived owner and whether it is overridden (see "Owners") |
+| `charge_owner` (view) | each charge's owner: its account's owner on `charged_on`, NULL with no account |
 | `category_path` (view) | each category's `path` (`Food:Groceries`), depth and tree sort key (see "Categories and rules") |
 
 Deliberately absent for now: securities, positions, holdings/lots, budgets. Each arrives as a new migration when a need is discovered. Categorization rules are
@@ -380,6 +388,80 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
 - **Transfer writes are CLI-only**, like owner writes (`pf transfer confirm|unlink|dismiss|
   undismiss`): the MCP surface only lists (`transfer_candidates`, `transfer_list`; the latter
   lists links only).
+
+## Unsettled charges
+
+A purchase the owner knows about before its transaction is imported (`charges.py`, migration 018).
+It has one of three states, and **unsettled** covers the first two:
+
+| State | Where it comes from | Account | How it ends |
+|---|---|---|---|
+| **Recorded** | the owner writes it down | optional | it is matched, or the owner removes it |
+| **Pending** (not built) | the bank lists it, not posted yet | always known | it posts, or it disappears |
+| **Posted** | an imported transaction | always known | it does not |
+
+States can be skipped: a recorded charge goes straight to posted, and a pending item can exist with
+nothing recorded. One purchase is one charge in whichever state, never two.
+
+- **Never a `txn` row.** Charges have their own tables, and no report, balance, reconciliation,
+  dedup or `txn` query reads them: posted figures are the same with or without them. `pf charge list`
+  (MCP `charge_list`) shows them apart, with their state, age and a count and total per currency.
+- **The state is derived, never stored** (`charges._state`): a charge with a `charge_match` row is
+  `posted`, any other is `recorded`. Nothing creates or accepts `pending`.
+- **Recording.** A date (not in the future), a non-zero amount, a currency, a description and, all
+  optional, an account, category, tags, note, parts, receipts and orders, under the rules a
+  transaction's follow. With an account the currency is the account's; without one it must be given.
+  A charge with no account has no owner, never the default one, and an account or owner filter
+  leaves it out and says so. The same date, amount and currency as another unsettled charge is
+  reported, not refused.
+- **Candidates** (`pf charge candidates`, MCP `charge_candidates`): the charge's currency and sign,
+  its account when it has one (else every account), posted from 3 days before to 14 days after the
+  charge date, within 25% of its amount. When the row was imported does not matter. Matched rows,
+  confirmed transfer legs and internal investment rows are left out. These limits only filter
+  suggestions; the owner can match a row outside them. Nothing matches without the owner, not even a
+  single candidate, and no import path calls this module.
+- **Matching** (`pf charge match`, MCP `charge_match`) is one-to-one. Another currency, sign or known
+  account, an internal investment row and a side already matched are always refused, by the engine
+  and by `charge_match_insert_guard`. It copies the details to the transaction, whose date, amount,
+  currency, description, payee, dedup key and owner are never written:
+
+  | Detail | Result |
+  |---|---|
+  | Category | set as manual when the transaction has none or a rule set it (the replaced one is named); another one set by hand is a conflict |
+  | Note, parts | set when the transaction has none; different ones are a conflict |
+  | Tags, orders | added; none is removed |
+  | Documents | added with their note; a different note on the same document is a conflict |
+
+  An unanswered conflict refuses the match; the owner answers each with `--keep-category`,
+  `--keep-note`, `--keep-parts` or `--keep-document-notes` (`transaction` or `charge`), and a choice
+  with no conflict is refused. `--dry-run` shows the difference, what is carried, every conflict and
+  why a real run would refuse.
+- **A different amount** is shown, never fitted. Parts must sum to the posted amount before they are
+  carried: the owner settles that on the charge with `pf charge split --amount`. Parts are refused on
+  a confirmed transfer leg and an investment row, as for `pf txn split`.
+- **A posted charge is frozen** and keeps its own copy of the details, so undoing the match returns it
+  to recorded complete. Later edits on the transaction are not copied back. `pf charge unmatch`
+  (CLI-only) undoes a wrong match: it deletes only the match, and lists what is still on the
+  transaction, without knowing which of it was there before. A rule's category that the match
+  replaced is not put back. `pf batch revert --force` and `pf txn drop-doubled-income --force` undo it
+  as they delete the transaction; any other delete of a matched transaction fails its foreign key.
+- **Removing** (`pf charge remove`, CLI-only) deletes a recorded charge, takes no snapshot and prints
+  everything it held. A charge never posts or expires by itself.
+
+**Room for pending.** Importing the bank's pending items is a later change that only adds to the
+schema: a table `pending_item` with its account (NOT NULL), date, current amount, currency,
+description and a nullable unique `charge_id`. No charge is rewritten.
+
+- *Linked*: an unsettled charge with a linked item shows as `pending`. It is one purchase, counted
+  once, and the charge row is not written.
+- *Standing alone*: an item with no charge is its own row in the list, with a null `charge_id`.
+- *Amount changes*: only the item is updated; the recorded amount stays on the charge.
+- *Posts*: a linked item's charge gets a `charge_match` row and the item is deleted, so a later revert
+  returns the charge to `recorded`, not to a hold that no longer exists. An item standing alone is
+  deleted when its posted row is identified, and the transaction is then the only one counted.
+- *Disappears*: the item is deleted, and its charge is `recorded` again exactly as it was.
+
+Which amount an unsettled total uses for a linked item is left to that change.
 
 ## Reports
 
@@ -1205,6 +1287,10 @@ intact, so recovering from a wrong import no longer means restoring a whole snap
   when a batch transaction carries an owner edit (a manual category, a note, an owner
   override, a manual tag, parts) or is in a transfer link or dismissal. `--force` removes them with
   the batch; the other leg of a transfer, in another batch, stays and is simply unlinked.
+- **Matched charges.** A batch transaction matched to an unsettled charge is a refusal reason too,
+  even when only a receipt or an order was carried over. The dry run names the charge (JSON key
+  `charges`, present only when there is one). `--force` deletes the match, and the charge is
+  recorded again with its own copy of the details (see "Unsettled charges").
 - **Dry run.** `--dry-run` lists, per table, the count and ids that would go, plus the
   refusals, and writes nothing (no snapshot either). It is what a real revert then removes.
 - **Snapshot first.** A real revert needs the backup directory: it snapshots the database
@@ -1243,7 +1329,9 @@ reinvestment by its own txn id, which none of them changes.
   `already_single`, so a second run does nothing, takes no snapshot and exits 0. An id that is not
   an OFX reinvestment, or whose `#income` row is its only income, refuses the whole run.
 - **Refusals.** Owner edits and transfer pairing, the same list as `pf batch revert`, on the row to
-  remove or on the `INCOME` row that stays refuse without `--force`. When the row that stays does
+  remove or on the `INCOME` row that stays refuse without `--force`. So does an unsettled charge
+  matched to the row to remove, which `--force` returns to recorded; one matched to the row that
+  stays is unaffected. When the row that stays does
   not count as income (a category that is not an income one, on it or on a part, or a transfer
   link), the run refuses even with `--force`, because the income would be counted zero times:
   correct that row first. The same check covers the `INCOME` rows of equal distributions of the
@@ -1269,7 +1357,7 @@ lets any local row reference a record in another app (`system` = `filingcabinet`
 `ref_kind` = `sha256`, `document_id`, ...) without a schema change per app. It is polymorphic,
 so it has no foreign key. FilingCabinet references sit on import batches (the statement file),
 on `manual` / `backfill` balance snapshots (the document a balance was read from; see
-"Balance snapshots") and on transactions (a receipt). Retailer orders on transactions use the
-same table with `system='order'`, which is not an app (see "Categories and rules", transaction
+"Balance snapshots"), on transactions (a receipt) and on unsettled charges. Retailer orders on
+transactions and unsettled charges use the same table with `system='order'`, which is not an app (see "Categories and rules", transaction
 orders). Details and the verified facts about each sibling:
 [Architecture_Integrations.md](Architecture_Integrations.md).
