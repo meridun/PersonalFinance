@@ -12,7 +12,9 @@ owner (the ``txn_owner`` view: its override, else the account's owner on ``poste
 ``tag`` names an existing tag (any case) and keeps only the transactions carrying it.
 
 **Linked transfers** (both legs of a ``transfer_link``) are excluded from spending and cash
-flow. An unlinked one-sided transfer stays an ordinary row.
+flow. An unlinked one-sided transfer is read by its category like any other row: in a
+transfer-kind category it is in no income, expense or spending figure, and cash flow shows it
+separately; uncategorized, it counts by sign until it is given a transfer-kind category.
 
 **Internal investment movements** (``txn_investment.internal = 1``: buys, sells and
 reinvestments an investment statement imported, which only move money between cash and holdings
@@ -23,19 +25,19 @@ investment account's contributions, withdrawals, income and fees stay ordinary r
 expense-kind categories (every sign, so a refund reduces its category's spend) plus the
 uncategorized outflows, shown as an explicit ``(uncategorized)`` row. Excluded: income-kind
 categories (even an outflow, such as a reversed paycheck), transfer-kind categories (an
-unlinked one-sided transfer categorized as a transfer is not spending; it stays in cash flow)
-and uncategorized inflows (they count as cash-flow income). Each row is its exact category
-path, with no roll-up to parents; ``spend_minor`` is the negated sum, so it may be zero or
-negative when refunds exceed outflows.
+unlinked one-sided transfer categorized as a transfer is not spending; cash flow shows it
+separately, as a transfer in or out) and uncategorized inflows (they count as cash-flow
+income). Each row is its exact category path, with no roll-up to parents; ``spend_minor`` is
+the negated sum, so it may be zero or negative when refunds exceed outflows.
 
 **Itemized transactions** (``txn_part``) are read by their parts. Spending and cash flow work
 on lines: a transaction without parts is one line (its own category, amount and tags); a
 transaction with parts is one line per part (the part's category and amount, and the part's
 tags plus the transaction's). Spending applies its category-kind rules to each line, cash flow
-classifies each line by sign, and the ``tag`` filter keeps the lines carrying the tag. Period,
-owner and the linked-transfer and internal-movement exclusions still apply to the transaction,
-so every part goes with it. A row's ``txn_count`` counts transactions, each once. The notes say
-so only when a part was read.
+splits off the transfer-kind lines and classifies the others by sign, and the ``tag`` filter
+keeps the lines carrying the tag. Period, owner and the linked-transfer and internal-movement
+exclusions still apply to the transaction, so every part goes with it. A row's ``txn_count``
+counts transactions, each once. The notes say so only when a part was read.
 
 **Grouping by tag** (spending and cash flow, ``by="tag"``) applies the same inclusion rules and
 gives one row per tag, plus ``(untagged)`` last. It is non-additive: a line (a part, or an
@@ -43,9 +45,13 @@ unitemized transaction) with several tags is in each of their rows, so the rows 
 than the total, which is always the de-duplicated total of the ungrouped report with the same
 filters.
 
-**Cash flow** covers every unlinked transaction in the period, of every category kind: per
-currency and month, income (the positive amounts), expenses (the negative amounts, kept signed)
-and net.
+**Cash flow** gives, per currency and month, income (the positive amounts), expenses (the
+negative amounts, kept signed) and net over the lines that are uncategorized or in an income-
+or expense-kind category. Lines in transfer-kind categories are in none of the three: they are
+summed apart as transfers in and transfers out (kept signed) and counted in
+``transfer_line_count``, so that one categorized as a transfer by mistake still shows.
+``net_minor + transfers_in_minor + transfers_out_minor`` is the sum of every line, which this
+report gave as net before it separated them.
 
 **Owner ledger** lists the linked transfers whose two legs have different derived owners,
 dated by the out leg, one row per link: ``from_owner`` (the out leg's owner) paid
@@ -97,12 +103,19 @@ _NOT_INTERNAL = ("NOT EXISTS (SELECT 1 FROM txn_investment v "
 _NOTE_INTERNAL = ("buys, sells and reinvestments inside an investment account are internal "
                   "movements between cash and holdings and are excluded")
 _NOTE_LINKED = ("linked transfers (both legs) are excluded; an unlinked one-sided transfer "
-                "remains an ordinary transaction")
+                "is read by its category like any other transaction")
 _NOTE_TAG_GROUPING = ("grouping by tag is non-additive: a transaction with several tags is in "
                       "each of their rows, so the rows may sum to more than the total, which "
                       "counts every transaction once; (untagged) holds the rest")
 _NOTE_CARRIED_FLOWS = ("the carried balance at an owner change is a balance, not a flow, so it "
                        "is not a row here; the owner ledger reports it")
+_NOTE_FLOW_KINDS = ("income, expenses and net count the income-kind, expense-kind and "
+                    "uncategorized lines, by sign; transfer-kind lines are only in "
+                    "transfers_in_minor and transfers_out_minor, outside the net")
+_NOTE_FLOW_TRANSFERS = ("net_minor + transfers_in_minor + transfers_out_minor is what this report "
+                        "gave as net before it separated transfer-kind lines; those lines are in "
+                        "no income or expense figure of any report, and transfer_line_count says "
+                        "how many there are")
 _NOTE_PARTS = ("an itemized transaction is read by its parts: each part counts with its own "
                "amount under its own category and its own tags plus the transaction's tags")
 
@@ -167,6 +180,16 @@ _LINE_AMOUNT = "COALESCE(p.amount_minor, t.amount_minor)"
 _LINE_TAG_JOIN = ("LEFT JOIN tag g ON g.tag_id IN (SELECT tag_id FROM txn_tag "
                   "WHERE txn_id = t.txn_id UNION SELECT tag_id FROM txn_part_tag "
                   "WHERE txn_part_id = p.txn_part_id) ")
+
+# The figures of every cash-flow row (month, tag, totals), in order.
+_FLOW_KEYS = ("income_minor", "expenses_minor", "net_minor", "transfers_in_minor",
+              "transfers_out_minor", "transfer_line_count")
+
+
+def _flow_figures(row: sqlite3.Row) -> dict[str, int]:
+    """The :data:`_FLOW_KEYS` of one cash-flow query row, with the net computed."""
+    net = row["income_minor"] + row["expenses_minor"]
+    return {key: net if key == "net_minor" else row[key] for key in _FLOW_KEYS}
 
 
 def _tag_sort(name: str | None) -> tuple:
@@ -240,7 +263,8 @@ def spending(conn: sqlite3.Connection, *, by: str = "category", month: str | Non
         _NOTE_LINKED,
         _NOTE_INTERNAL,
         "income-kind categories are excluded, even an outflow in one",
-        "transfer-kind categories are excluded (they stay in cash flow)",
+        "transfer-kind categories are excluded (cash flow shows them separately, as transfers "
+        "in and out)",
         "uncategorized inflows are excluded (they count as cash-flow income); "
         "uncategorized outflows are shown as (uncategorized)",
         "refunds (positive amounts) in an expense category reduce that category's spend",
@@ -263,12 +287,15 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     """Income, expenses and net per currency and month, or per tag (see the module docstring).
 
     Returns ``{"report": "cashflow", "by", "period", "owner", "tag", "currencies":
-    [{"currency", "months": [{"month", "income_minor", "expenses_minor", "net_minor"}],
-    "totals": {"income_minor", "expenses_minor", "net_minor"}}], "notes"}``.
-    ``expenses_minor`` is signed (<= 0); only months with transactions are listed, ascending.
-    With ``by="tag"`` each currency has ``tags`` (``[{"tag", "income_minor",
-    "expenses_minor", "net_minor", "txn_count"}]`` by name, ``(untagged)`` last) instead of
-    ``months``, and ``totals`` stays the ungrouped total.
+    [{"currency", "months": [{"month", *figures}], "totals": {*figures}}], "notes"}``, where
+    the figures are ``income_minor``, ``expenses_minor``, ``net_minor``,
+    ``transfers_in_minor``, ``transfers_out_minor`` and ``transfer_line_count``.
+    ``expenses_minor`` and ``transfers_out_minor`` are signed (<= 0); ``net_minor`` is income
+    plus expenses, without the transfer-kind lines, which only the last three figures count.
+    Only months with transactions are listed (one with only transfer-kind lines too),
+    ascending. With ``by="tag"`` each currency has ``tags`` (``[{"tag", *figures,
+    "txn_count"}]`` by name, ``(untagged)`` last) instead of ``months``, and ``totals`` stays
+    the ungrouped total.
     """
     db.require_migrated(conn)
     if by not in ("month", "tag"):
@@ -278,11 +305,16 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     where, params = _where(period, oid)
     tag_name = _tag(conn, tag, where, params)
     where += [_NOT_LINKED, _NOT_INTERNAL]
-    sums = (f"SUM(CASE WHEN {_LINE_AMOUNT} > 0 THEN {_LINE_AMOUNT} ELSE 0 END) "
-            "AS income_minor, "
-            f"SUM(CASE WHEN {_LINE_AMOUNT} < 0 THEN {_LINE_AMOUNT} ELSE 0 END) "
-            "AS expenses_minor ")
-    base = "FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _PART_JOIN
+    # IS / IS NOT: an uncategorized line has a NULL kind and is not a transfer.
+    sums = ", ".join(
+        f"SUM(CASE WHEN c.kind {test} 'transfer' AND {_LINE_AMOUNT} {sign} 0 "
+        f"THEN {_LINE_AMOUNT} ELSE 0 END) AS {key}"
+        for key, test, sign in (("income_minor", "IS NOT", ">"), ("expenses_minor", "IS NOT", "<"),
+                                ("transfers_in_minor", "IS", ">"),
+                                ("transfers_out_minor", "IS", "<")))
+    sums += ", SUM(CASE WHEN c.kind IS 'transfer' THEN 1 ELSE 0 END) AS transfer_line_count "
+    base = ("FROM txn t JOIN txn_owner tw ON tw.txn_id = t.txn_id " + _PART_JOIN +
+            f"LEFT JOIN category c ON c.category_id = {_LINE_CATEGORY} ")
     sql = ("SELECT t.currency, substr(t.posted_on, 1, 7) AS month, "
            "COUNT(p.txn_part_id) AS part_lines, " + sums + base +
            "WHERE " + " AND ".join(where) + " GROUP BY t.currency, month "
@@ -292,9 +324,7 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
     for row in conn.execute(sql, params):
         part_lines += row["part_lines"]
         groups.setdefault(row["currency"], []).append({
-            "month": row["month"], "income_minor": row["income_minor"],
-            "expenses_minor": row["expenses_minor"],
-            "net_minor": row["income_minor"] + row["expenses_minor"],
+            "month": row["month"], **_flow_figures(row),
         })
     by_tag: dict[str, list[dict]] = {}
     if by == "tag":
@@ -304,16 +334,12 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
             " GROUP BY t.currency, g.tag_id", params,
         ):
             by_tag.setdefault(row["currency"], []).append({
-                "tag": row["name"], "income_minor": row["income_minor"],
-                "expenses_minor": row["expenses_minor"],
-                "net_minor": row["income_minor"] + row["expenses_minor"],
-                "txn_count": row["txn_count"],
+                "tag": row["name"], **_flow_figures(row), "txn_count": row["txn_count"],
             })
     currencies = []
     for currency in sorted(groups):
         months = groups[currency]
-        totals = {key: sum(m[key] for m in months)
-                  for key in ("income_minor", "expenses_minor", "net_minor")}
+        totals = {key: sum(m[key] for m in months) for key in _FLOW_KEYS}
         if by == "tag":
             rows = sorted(by_tag.get(currency, []), key=lambda r: _tag_sort(r["tag"]))
             for r in rows:
@@ -321,8 +347,8 @@ def cashflow(conn: sqlite3.Connection, *, month: str | None = None,
             currencies.append({"currency": currency, "tags": rows, "totals": totals})
         else:
             currencies.append({"currency": currency, "months": months, "totals": totals})
-    notes = [_NOTE_LINKED, _NOTE_INTERNAL,
-             "every category kind counts, and uncategorized rows too", _NOTE_CARRIED_FLOWS]
+    notes = [_NOTE_LINKED, _NOTE_INTERNAL, _NOTE_FLOW_KINDS, _NOTE_FLOW_TRANSFERS,
+             _NOTE_CARRIED_FLOWS]
     if part_lines:
         notes.append(_NOTE_PARTS)
     if by == "tag":

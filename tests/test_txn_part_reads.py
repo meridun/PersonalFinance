@@ -117,6 +117,19 @@ def test_cashflow_net_unchanged_by_itemizing_and_classified_by_part_sign(books):
     assert (feb["income_minor"], feb["expenses_minor"]) == (500, -2500)
 
 
+def test_cashflow_counts_transfer_kind_parts_only_in_the_transfer_figures(books):
+    def january():
+        (month,) = _usd(reports.cashflow(books, month="2026-01"))["months"]
+        return tuple(month.get(key) for key in (
+            "income_minor", "expenses_minor", "net_minor", "transfers_in_minor",
+            "transfers_out_minor", "transfer_line_count"))
+
+    income, expenses, net, *_ = january()
+    ledger.set_txn_category(books, txn_ids=[2], category="Food")
+    _split(books, 2, ("-42.00", "Food:Groceries"), ("-10.00", "Moves"), ("2.00", "Moves"))
+    assert january() == (income, expenses + 800, net + 800, 200, -1000, 2)
+
+
 # --- tags -----------------------------------------------------------------------------------
 
 def test_by_tag_counts_part_amount_under_effective_tags(books):
@@ -144,7 +157,9 @@ def test_report_tag_filter_reads_part_tags(books):
     rows, total = _spend(books, tag="gift")
     assert rows == {"Food:Coffee": (800, 1)} and total == 800
     flow = _usd(reports.cashflow(books, tag="gift"))
-    assert flow["totals"] == {"income_minor": 0, "expenses_minor": -800, "net_minor": -800}
+    assert flow["totals"] == {"income_minor": 0, "expenses_minor": -800, "net_minor": -800,
+                              "transfers_in_minor": 0, "transfers_out_minor": 0,
+                              "transfer_line_count": 0}
     ledger.set_txn_tags(books, txn_ids=[2], add=["trip"])
     rows, total = _spend(books, tag="trip")
     assert rows == {"Food:Groceries": (4200, 1), "Food:Coffee": (800, 1)} and total == 5000

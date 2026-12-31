@@ -517,7 +517,8 @@ def test_internal_rows_are_left_out_of_spending_and_cash_flow(invest):
     assert reports.spending(invest)["currencies"] == []
     flow = reports.cashflow(invest)["currencies"]
     assert flow[0]["totals"] == {"income_minor": 8000, "expenses_minor": 0,
-                                 "net_minor": 8000}
+                                 "net_minor": 8000, "transfers_in_minor": 0,
+                                 "transfers_out_minor": 0, "transfer_line_count": 0}
 
 
 def test_market_value_records_the_statement_snapshot(invest):

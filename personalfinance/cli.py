@@ -1400,6 +1400,13 @@ def _cmd_report_spending(args: argparse.Namespace) -> int:
     return 0
 
 
+def _flow_columns(row: dict, cur: str) -> str:
+    amounts = "  ".join(f"{money.format_minor(row[key], cur):>13}" for key in (
+        "income_minor", "expenses_minor", "net_minor", "transfers_in_minor",
+        "transfers_out_minor"))
+    return f"{amounts}  {row['transfer_line_count']:>14}"
+
+
 def _cmd_report_cashflow(args: argparse.Namespace) -> int:
     result = _run_report(args, reports.cashflow, by=args.by, tag=args.tag)
     if args.json:
@@ -1408,22 +1415,19 @@ def _cmd_report_cashflow(args: argparse.Namespace) -> int:
     print(f"cash flow: {_report_head(result)}")
     if not result["currencies"]:
         print("no transactions in the period")
+    columns = (f"{'income':>13}  {'expenses':>13}  {'net':>13}  {'transfers in':>13}  "
+               f"{'transfers out':>13}  {'transfer lines':>14}")
     for g in result["currencies"]:
         cur = g["currency"]
         if result["by"] == "tag":
-            print(f"{cur}  {'income':>12}  {'expenses':>12}  {'net':>12}  tag")
+            print(f"{cur}  {columns}  tag")
             for r in [*g["tags"], {"tag": "total", **g["totals"]}]:
                 count = f"  ({r['txn_count']} txn(s))" if "txn_count" in r else ""
-                print(f"     {money.format_minor(r['income_minor'], cur):>12}  "
-                      f"{money.format_minor(r['expenses_minor'], cur):>12}  "
-                      f"{money.format_minor(r['net_minor'], cur):>12}  "
-                      f"{sanitize_text(r['tag'])}{count}")
+                print(f"     {_flow_columns(r, cur)}  {sanitize_text(r['tag'])}{count}")
             continue
-        print(f"{cur}  {'month':<7}  {'income':>12}  {'expenses':>12}  {'net':>12}")
+        print(f"{cur}  {'month':<7}  {columns}")
         for m in [*g["months"], {"month": "total", **g["totals"]}]:
-            print(f"     {m['month']:<7}  {money.format_minor(m['income_minor'], cur):>12}  "
-                  f"{money.format_minor(m['expenses_minor'], cur):>12}  "
-                  f"{money.format_minor(m['net_minor'], cur):>12}")
+            print(f"     {m['month']:<7}  {_flow_columns(m, cur)}")
     _print_notes(result)
     return 0
 
@@ -2431,7 +2435,7 @@ def build_parser() -> argparse.ArgumentParser:
     period_options(p)
     p.set_defaults(func=_cmd_report_spending)
     p = report_sub.add_parser("cashflow", help="income, expenses and net per month; linked "
-                              "transfers excluded")
+                              "transfers excluded, transfer-kind categories shown separately")
     p.add_argument("--by", choices=["month", "tag"], default="month",
                    help="grouping (default month; by tag is non-additive)")
     p.add_argument("--tag", help="only transactions with this tag (name, any case)")
