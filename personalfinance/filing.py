@@ -6,10 +6,10 @@ runs its CLI, opens its database or opens a path the manifest names.
 
 :func:`load_manifest` reads and validates the file with no database access. :func:`reconcile`
 compares it with the ledger in one transaction: import batches whose document has a live path and
-no reference yet can be recorded, and every recorded batch, balance and transaction reference that
-is absent or has no live path is reported. A *live* path is one the index did not hold as missing
-when the manifest was made, not a check of the file, so it never licenses removing an inbox file
-(``AGENTS.md``, "Filing imported statement files").
+no reference yet can be recorded, and every recorded batch, balance, transaction and unsettled
+charge reference that is absent or has no live path is reported. A *live* path is one the index did
+not hold as missing when the manifest was made, not a check of the file, so it never licenses
+removing an inbox file (``AGENTS.md``, "Filing imported statement files").
 """
 
 from __future__ import annotations
@@ -212,6 +212,15 @@ _TXN_REFS = (
     "JOIN account a ON a.account_id = t.account_id "
     "WHERE r.entity_type = 'txn' AND r.system = ? AND r.ref_kind = ? "
     "ORDER BY t.txn_id, r.external_ref_id")
+# A matched charge keeps its own copy of the references it carried to ``txn_id``.
+_CHARGE_REFS = (
+    "SELECT c.charge_id, a.name AS account, c.charged_on, m.txn_id, r.ref_value AS sha256 "
+    "FROM external_ref r JOIN charge c ON c.charge_id = r.entity_id "
+    "LEFT JOIN charge_match m ON m.charge_id = c.charge_id "
+    "LEFT JOIN txn t ON t.txn_id = m.txn_id "
+    "LEFT JOIN account a ON a.account_id = COALESCE(t.account_id, c.account_id) "
+    "WHERE r.entity_type = 'charge' AND r.system = ? AND r.ref_kind = ? "
+    "ORDER BY c.charge_id, r.external_ref_id")
 
 
 def _references(conn: sqlite3.Connection, sql: str, documents: dict[str, Document]) -> dict:
@@ -234,8 +243,9 @@ def reconcile(conn: sqlite3.Connection, path: str | Path, *, apply: bool = False
     Every import batch gets one case. ``newly_confirmable`` (a live path, no reference) is what
     ``apply`` records, all or nothing and exactly as :func:`ledger.record_filed` would; the others
     are ``already_recorded``, ``no_live_path`` and ``not_in_manifest``, the last two whether or not
-    a reference is ``recorded``. Balance and transaction references are only checked for presence.
-    No reference is ever removed.
+    a reference is ``recorded``. Balance, transaction and unsettled charge references are only
+    checked for presence; ``charges`` is in the result only when a charge has one. No reference is
+    ever removed.
 
     ``plan`` in the result identifies the ``newly_confirmable`` batches. ``apply`` needs the dry
     run's: the batches are classified again under the write lock, and a different id is a
@@ -253,6 +263,7 @@ def reconcile(conn: sqlite3.Connection, path: str | Path, *, apply: bool = False
         batches = _batches(conn, documents)
         snapshots = _references(conn, _BALANCE_REFS, documents)
         txns = _references(conn, _TXN_REFS, documents)
+        charges = _references(conn, _CHARGE_REFS, documents)
         confirmable = batches["newly_confirmable"]
         current = _plan_id(confirmable)
         if apply:
@@ -271,9 +282,10 @@ def reconcile(conn: sqlite3.Connection, path: str | Path, *, apply: bool = False
         raise
     missing = sum(b["recorded"] for case in ("no_live_path", "not_in_manifest")
                   for b in batches[case])
-    missing += sum(len(group[case]) for group in (snapshots, txns)
+    missing += sum(len(group[case]) for group in (snapshots, txns, charges)
                    for case in ("no_live_path", "not_in_manifest"))
     return {"manifest": sanitize_text(str(path)), "manifest_version": manifest.version,
             "generated_at": manifest.generated_at, "documents": len(documents),
             "applied": bool(apply), "plan": current, "missing_recorded": missing,
-            "batches": batches, "balances": snapshots, "transactions": txns}
+            "batches": batches, "balances": snapshots, "transactions": txns,
+            **({"charges": charges} if charges["checked"] else {})}

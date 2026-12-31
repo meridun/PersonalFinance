@@ -59,21 +59,25 @@ over many sessions, follow
 `004_category_source`, `005_transfer_link`, `006_account_rebind`, `007_tag`, `008_balance`,
 `009_investment`, `010_account_group`, `011_balance_document`, `012_import_batch_account`,
 `013_transfer_dismissal`, `014_txn_note`, `015_batch_revert`, `016_txn_part`,
-`017_txn_document`), config
+`017_txn_document`, `018_unsettled_charge`), config
 resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income`, `pf batch list|lookup|record-filed|reconcile-filed|detach|revert`,
-`pf transfer candidates|confirm|unlink|dismiss|undismiss|list`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
+`pf transfer candidates|confirm|unlink|dismiss|undismiss|list`,
+`pf charge record|update|split|unsplit|record-filed|detach-filed|record-order|detach-order|list|candidates|match|unmatch|remove`,
+`pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
 `txn_count`, `import_batch_list`, `import_batch_lookup`, `transfer_candidates`, `transfer_list`,
 `report_spending`, `report_cashflow`, `report_owner_ledger`, `paths`, `tag_list`,
-`report_net_worth`, `balance_lookup`, `txn_lookup` and write tools `import_file` (inbox-confined),
+`report_net_worth`, `balance_lookup`, `txn_lookup`, `charge_list`, `charge_candidates` and write tools
+`import_file` (inbox-confined),
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
-`txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split`, `txn_record_filed` and
-`txn_record_order`; the
+`txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split`, `txn_record_filed`,
+`txn_record_order`, `charge_record`, `charge_update`, `charge_split`, `charge_record_filed`,
+`charge_record_order` and `charge_match`; the
 `pf-fetch-records` agent skill for owner-directed statement downloads and the
 `pf-file-statements` skill for filing many imported statement files;
 pytest suite, CI. Not built yet: budgeting and all
@@ -146,6 +150,12 @@ pf txn list --has-receipt
 pf txn record-order --txn 12 --source example-shop --order "EX-1001"
 pf txn lookup --source example-shop --order "EX-1001"
 pf txn list --has-order
+# a purchase not imported yet: record it, then match it to its row after the import
+pf charge record --date 2026-05-30 --amount -84.00 --description "Example Store" --account "Everyday checking"
+pf charge list
+pf charge candidates --charge 1
+pf charge match --charge 1 --txn 12 --dry-run
+pf charge match --charge 1 --txn 12
 # balance snapshots: statement imports record one; add or remove hand entries
 pf balance add --account "Everyday checking" --date 2026-01-31 --amount 1234.56
 pf balance list

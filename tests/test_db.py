@@ -16,7 +16,8 @@ ALL_MIGRATIONS = ["001_init.sql", "002_owner.sql", "003_owner_period.sql",
                   "011_balance_document.sql",
                   "012_import_batch_account.sql", "013_transfer_dismissal.sql",
                   "014_txn_note.sql", "015_batch_revert.sql",
-                  "016_txn_part.sql", "017_txn_document.sql"]
+                  "016_txn_part.sql", "017_txn_document.sql",
+                  "018_unsettled_charge.sql"]
 
 
 def test_migrations_dir_matches_canonical_pin():
@@ -90,7 +91,7 @@ def test_failed_migration_rolls_back_whole_file(tmp_path, db_path):
 def test_status_reports_version_and_counts(conn):
     result = db.status(conn)
     assert result["schema_version"] == ALL_MIGRATIONS[-1]
-    assert result["migrations_applied"] == 17  # canonical migration-count pin
+    assert result["migrations_applied"] == 18  # canonical migration-count pin
     # 002_owner creates the default owner; every other core table starts empty.
     assert result["counts"] == {t: 1 if t == "owner" else 0 for t in db.CORE_TABLES}
 

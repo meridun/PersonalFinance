@@ -13,7 +13,7 @@ import pytest
 from test_category import NOW, _setup, run
 from test_docs_drift import _section
 
-from personalfinance import balances, db, filing, ledger
+from personalfinance import balances, charges, db, filing, ledger
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "zz-content-marker-zz"
@@ -426,6 +426,61 @@ def test_balance_and_transaction_references_are_presence_checked_only(documented
     assert result["missing_recorded"] == 4
     filing.reconcile(conn, path, apply=True, plan=result["plan"])
     assert refs(conn) == before
+
+
+@pytest.fixture()
+def charged(books, write):
+    """Three charges, each with a receipt: live, without a live path (no account), and absent
+    (matched, so the transaction holds a copy)."""
+    for n, account in ((1, "Checking"), (2, None), (3, "Checking")):
+        charges.record_charge(books, charged_on=f"2026-01-0{n}", amount="-12.00",
+                              description="Example Store", account=account,
+                              currency=None if account else "USD")
+        charges.record_charge_document(books, charge_id=n, sha256=h(n))
+    txn_id = books.execute(
+        "INSERT INTO txn (account_id, posted_on, amount_minor, currency, dedup_key, created_at) "
+        "VALUES ((SELECT account_id FROM account WHERE name = 'Checking'), '2026-01-04', -1200, "
+        "'USD', 'charged', ?)", (NOW,)).lastrowid
+    books.commit()
+    charges.match_charge(books, charge_id=3, txn_id=txn_id)
+    return books, write(manifest(doc(h(1), live()), doc(h(2), gone(), superseded_by=h(9)))), txn_id
+
+
+def test_charge_receipts_are_presence_checked_recorded_or_matched(charged):
+    conn, path, txn_id = charged
+    before = refs(conn)
+    result = filing.reconcile(conn, path)
+    assert result.get("charges") == {
+        "checked": 3,
+        "no_live_path": [{"charge_id": 2, "account": None, "charged_on": "2026-01-02",
+                          "txn_id": None, "sha256": h(2), "superseded_by": h(9)}],
+        "not_in_manifest": [{"charge_id": 3, "account": "Checking", "charged_on": "2026-01-03",
+                             "txn_id": txn_id, "sha256": h(3), "superseded_by": None}]}
+    # The matched charge's copy and the transaction's are two references.
+    assert [r["txn_id"] for r in result["transactions"]["not_in_manifest"]] == [txn_id]
+    assert result["missing_recorded"] == 3
+    filing.reconcile(conn, path, apply=True, plan=result["plan"])
+    assert refs(conn) == before
+
+
+def test_cli_shows_charge_receipts_only_when_there_are_some(charged, capsys, db_path):
+    conn, path, txn_id = charged
+    argv = ("--db", db_path, "batch", "reconcile-filed", "--manifest", path)
+    lines = run(capsys, *argv)[1].splitlines()
+    assert "charge references checked 3, no live path 1, not in manifest 1" in lines
+    assert f"  charge 2  2026-01-02  no account  {h(2)}  no live path  merged into {h(9)}" in lines
+    assert (f"  charge 3  2026-01-03  matched to txn {txn_id}  Checking  {h(3)}  not in manifest"
+            in lines)
+
+
+def test_no_charge_receipt_leaves_the_output_unchanged(books, write, capsys, db_path):
+    charges.record_charge(books, charged_on="2026-01-01", amount="-12.00",
+                          description="Example Store", account="Checking")
+    charges.record_charge_order(books, charge_id=1, source="example-shop", order="EX-1")
+    path = write(manifest())
+    assert "charges" not in filing.reconcile(books, path)
+    out = run(capsys, "--db", db_path, "batch", "reconcile-filed", "--manifest", path)[1]
+    assert "transaction references checked 0" in out and "charge references" not in out
 
 
 # --- pf batch reconcile-filed -------------------------------------------------------------

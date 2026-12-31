@@ -1,9 +1,9 @@
 # Architecture — Integrations
 
-How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches, on hand-entered or backfilled balances and on transactions, and the retailer
-order references on transactions, are built; this page records the seam and the facts it was
-designed against (verified against the sibling repos on 2026-12-03).
+How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on import
+batches, on hand-entered or backfilled balances, on transactions and on unsettled charges, and the
+retailer order references on transactions and unsettled charges, are built; this page records the
+seam and the facts it was designed against (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
 
@@ -86,10 +86,12 @@ Status: **built for import batches, balance snapshots and transactions**.
   which is what FilingCabinet's index held when the manifest was made, not a check of the file.
   Batches with a live path and no reference are shown with their live paths, and `--apply` records
   them as `record-filed` would. It needs the plan id the dry run printed and is refused when the
-  batches to record have changed. Recorded batch, balance and transaction references that are
-  absent or have no live path are only reported (`missing_recorded` in `--json` counts them; the
-  exit status stays 0). No reference is removed. It is not a receipt check: it does not replace the
-  confirmation below and never licenses removing an inbox file.
+  batches to record have changed. Recorded batch, balance, transaction and charge references that
+  are absent or have no live path are only reported (`missing_recorded` in `--json` counts them;
+  the exit status stays 0). Charge references appear, under `charges`, only when a charge has a
+  receipt; a matched charge's copy and its transaction's are two references. No reference is
+  removed. It is not a receipt check: it does not replace the confirmation below and never licenses
+  removing an inbox file.
 - **Detach:** `pf batch detach --batch N --sha256 HEX` (CLI-only), for a document that has left
   the store. It removes only that batch's reference; the batch, its rows and other batches'
   references stay, and a reference the batch does not hold is refused. No file is touched and no
@@ -122,6 +124,13 @@ Status: **built for import batches, balance snapshots and transactions**.
   the document belongs to the transaction. Order: the owner confirms the transaction and the
   document, file the document, confirm the hash with FilingCabinet, record the reference, then
   check with the lookup ([AGENTS.md](../AGENTS.md#documenting-a-transaction)).
+- **Unsettled charges (018).** A charge recorded before its transaction is imported holds receipts
+  and retailer orders the same way (`entity_type='charge'`, the same `system`, `ref_kind` and
+  `ref_value`, a document's note in `charge_document_note`). Record with `pf charge record-filed`
+  and `pf charge record-order` (MCP `charge_record_filed`, `charge_record_order`); correct with the
+  CLI-only `pf charge detach-filed` and `pf charge detach-order`. A match copies them to the
+  transaction and the charge keeps its own. `pf txn lookup` finds transactions only
+  ([Architecture.md](Architecture.md#unsettled-charges)).
 
 ## pemr (medical records)
 

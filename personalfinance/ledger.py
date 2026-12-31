@@ -618,10 +618,12 @@ def _unknown_keys(data: dict, allowed: frozenset, where: str) -> None:
                          f"{', '.join(sorted(allowed))}")
 
 
-def _validate_parts(conn: sqlite3.Connection, submission: object, currency: str) -> list[dict]:
+def _validate_parts(conn: sqlite3.Connection, submission: object, currency: str, *,
+                    unsplit: str = "pf txn unsplit") -> list[dict]:
     """The parts of a split submission, validated (see :func:`split_txn`); one dict per part
     in submission order: ``position``, ``amount_minor``, ``category`` (canonical path),
-    ``category_id``, ``label``, ``tags`` (canonical names, by name) and ``tag_ids``."""
+    ``category_id``, ``label``, ``tags`` (canonical names, by name) and ``tag_ids``.
+    ``unsplit`` is the verb the empty-list refusal names."""
     if not isinstance(submission, dict):
         raise ValueError("a split submission must be a JSON object with a parts list")
     _unknown_keys(submission, SPLIT_KEYS, "the split submission")
@@ -629,7 +631,7 @@ def _validate_parts(conn: sqlite3.Connection, submission: object, currency: str)
     if isinstance(parts, (str, bytes)) or not isinstance(parts, (list, tuple)):
         raise ValueError("a split submission needs parts: a list of part objects")
     if not parts:
-        raise ValueError("parts must hold at least one part (use `pf txn unsplit` to remove "
+        raise ValueError(f"parts must hold at least one part (use `{unsplit}` to remove "
                          "parts)")
     if len(parts) > MAX_TXN_PARTS:
         raise ValueError(f"at most {MAX_TXN_PARTS} parts per transaction, got {len(parts)}")
@@ -1314,6 +1316,27 @@ def _ids(conn: sqlite3.Connection, sql: str, scope_id: int) -> list[int]:
     return sorted(row[0] for row in conn.execute(sql, {"b": scope_id}))
 
 
+def charge_matches(conn: sqlite3.Connection, txn_ids: list[int]) -> list[dict]:
+    """The unsettled charges (018) matched to ``txn_ids``, by charge id: ``charge_id``,
+    ``txn_id``, ``charged_on``, ``amount_minor``, ``currency`` and ``description``. Deleting such
+    a transaction returns its charge to recorded. One query per 500 ids."""
+    ids = list(dict.fromkeys(txn_ids))
+    found: list[dict] = []
+    for start in range(0, len(ids), 500):  # stay under SQLite's bound-parameter limit
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        found += [dict(r) for r in conn.execute(
+            "SELECT m.charge_id, m.txn_id, c.charged_on, c.amount_minor, c.currency, "
+            "c.description FROM charge_match m JOIN charge c ON c.charge_id = m.charge_id "
+            f"WHERE m.txn_id IN ({marks})", chunk)]
+    return sorted(found, key=lambda c: c["charge_id"])
+
+
+def charge_reasons(charges: list[dict]) -> list[str]:
+    """The refusal reason of each :func:`charge_matches` entry."""
+    return [f"matched charge #{c['charge_id']} on transaction #{c['txn_id']}" for c in charges]
+
+
 def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
     row = conn.execute(
         "SELECT b.import_batch_id, b.format, b.original_filename, b.imported_at, "
@@ -1348,13 +1371,18 @@ def _revert_plan(conn: sqlite3.Connection, batch_id: int) -> dict:
         "import_batch": [batch_id],
     }
     blockers = {key: _ids(conn, sql, batch_id) for key, sql in _BLOCKER_SQL.items()}
-    return {**dict(row), "removed": removed, "blockers": blockers}
+    plan = {**dict(row), "removed": removed, "blockers": blockers}
+    charges = charge_matches(conn, removed["txn"])
+    if charges:  # absent otherwise, so output without charges is unchanged
+        plan["charges"] = charges
+    return plan
 
 
 def revert_refusal(plan: dict) -> str | None:
     """The refusal message for a plan with blockers (revert without ``force``), else None."""
     parts = [f"{REVERT_BLOCKERS[key]} {', '.join(f'#{i}' for i in ids)}"
              for key, ids in plan["blockers"].items() if ids]
+    parts += charge_reasons(plan.get("charges", []))
     if not parts:
         return None
     return (f"batch #{plan['import_batch_id']} has transactions the owner edited or paired: "
@@ -1370,6 +1398,8 @@ def plan_batch_revert(conn: sqlite3.Connection, *, batch_id: int) -> dict:
     sorted ids it would lose; ``txn_tag`` as ``[txn_id, tag_id]`` pairs and ``txn_part_tag`` as
     ``[txn_part_id, tag_id]`` pairs) and ``blockers``
     (every key of :data:`REVERT_BLOCKERS` mapped to the sorted batch txn ids it applies to).
+    ``charges`` (:func:`charge_matches`) is present only when a batch transaction is matched to
+    an unsettled charge: the revert returns each to recorded.
     An unknown batch id, which includes one already reverted, raises ``ValueError``.
     """
     db.require_migrated(conn)
@@ -1382,7 +1412,9 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
     one transaction; returns :func:`plan_batch_revert`'s plan with ``status`` ``reverted``.
 
     Without ``force``, any blocker (an owner edit, parts included, or a transfer link or
-    dismissal on one of the batch's transactions) refuses with nothing written. The plan is
+    dismissal on one of the batch's transactions) or matched charge refuses with nothing
+    written. A forced revert deletes only the match, so the charge is recorded again with its
+    own copy of the details. The plan is
     recomputed inside ``BEGIN IMMEDIATE``, so a concurrent edit cannot slip past the refusal.
     The batch row is deleted, so its source file can be imported again and a second revert is
     unknown. A FilingCabinet document or a retailer order on a batch transaction is not a blocker:
@@ -1402,6 +1434,7 @@ def revert_import_batch(conn: sqlite3.Connection, *, batch_id: int,
         if refusal is not None and not force:
             raise ValueError(refusal)
         params = {"b": batch_id}
+        conn.execute(f"DELETE FROM charge_match WHERE txn_id IN ({_BATCH_TXNS})", params)
         conn.execute(f"DELETE FROM transfer_link WHERE out_txn_id IN ({_BATCH_TXNS}) "
                      f"OR in_txn_id IN ({_BATCH_TXNS})", params)
         conn.execute(f"DELETE FROM transfer_dismissal WHERE low_txn_id IN ({_BATCH_TXNS}) "
@@ -1468,6 +1501,8 @@ def txn_removal(conn: sqlite3.Connection, txn_id: int) -> dict[str, list]:
 
 def delete_txn(conn: sqlite3.Connection, txn_id: int) -> None:
     """Delete one transaction and every row hanging off it, inside the caller's transaction.
-    Its import batch and the account's balances stay. The caller checks :func:`txn_blockers`."""
+    Its import batch and the account's balances stay, and a charge matched to it is recorded
+    again. The caller checks :func:`txn_blockers` and :func:`charge_matches`."""
+    conn.execute("DELETE FROM charge_match WHERE txn_id = ?", (txn_id,))
     for table, _, where in _TXN_REMOVAL:
         conn.execute(f"DELETE FROM {table} WHERE {where}", {"b": txn_id})
