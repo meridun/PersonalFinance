@@ -49,10 +49,11 @@ or the skill, and it never loosens either. Two places differ from what they say:
       stated batch, as `AGENTS.md` allows.
     - Copying a statement document into the inbox for an extraction.
     - Handing a file to FilingCabinet (an imported statement, or the document behind a balance, a
-      transaction or an unsettled charge), and removing an imported file from the inbox. The plan names each with the
-      import, balance, transaction or charge it belongs to. The order, and the checks between the steps, are
-      those of the matching `AGENTS.md` section: `## Filing imported statement files`,
-      `## Documenting a hand-entered balance` or `## Documenting a transaction`.
+      transaction or an unsettled charge), and removing an imported file from the inbox. The plan
+      names each with the import, balance, transaction or charge it belongs to. The order, and the
+      checks between the steps, are those of the matching `AGENTS.md` section:
+      `## Filing imported statement files`, `## Documenting a hand-entered balance` or
+      `## Documenting a transaction`.
     - Committing the install repository, with one exception: a commit whose staged files are all
       item files (`items/*.md`) is part of Record and Close and needs no approval. The agent checks
       the staged list first. For any other commit the agent lists the files and waits for approval.

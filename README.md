@@ -66,12 +66,14 @@ resolution, CLI `pf migrate`, `pf status`,
 `pf restore`, `pf import`
 (OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income`, `pf batch list|lookup|record-filed|reconcile-filed|detach|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`,
-`pf charge record|update|split|unsplit|record-filed|detach-filed|record-order|detach-order|list|candidates|match|unmatch|remove`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
+`pf charge record|update|split|unsplit|record-filed|detach-filed|record-order|detach-order|list|candidates|match|unmatch|remove`,
+`pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
 `status`, `owner_list`, `account_list`, `account_owner_history`, `category_list`, `txn_list`,
 `txn_count`, `import_batch_list`, `import_batch_lookup`, `transfer_candidates`, `transfer_list`,
 `report_spending`, `report_cashflow`, `report_owner_ledger`, `paths`, `tag_list`,
-`report_net_worth`, `balance_lookup`, `txn_lookup`, `charge_list`, `charge_candidates` and write tools `import_file` (inbox-confined),
+`report_net_worth`, `balance_lookup`, `txn_lookup`, `charge_list`, `charge_candidates` and write tools
+`import_file` (inbox-confined),
 `import_extraction`, `categorize`, `txn_set_category`, `import_batch_record_filed`,
 `txn_set_tags`, `balance_record_filed`, `txn_set_note`, `txn_split`, `txn_record_filed`,
 `txn_record_order`, `charge_record`, `charge_update`, `charge_split`, `charge_record_filed`,

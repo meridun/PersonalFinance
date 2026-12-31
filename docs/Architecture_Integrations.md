@@ -1,9 +1,9 @@
 # Architecture — Integrations
 
-How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on
-import batches, on hand-entered or backfilled balances, on transactions and on unsettled charges,
-and the retailer order references on transactions and unsettled charges, are built; this page records the seam and the facts it was
-designed against (verified against the sibling repos on 2026-12-03).
+How PersonalFinance relates to sibling local-first apps. Only the FilingCabinet references on import
+batches, on hand-entered or backfilled balances, on transactions and on unsettled charges, and the
+retailer order references on transactions and unsettled charges, are built; this page records the
+seam and the facts it was designed against (verified against the sibling repos on 2026-12-03).
 
 ## The seam: `external_ref`
 

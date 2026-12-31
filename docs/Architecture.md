@@ -409,8 +409,9 @@ States can be skipped: a recorded charge goes straight to posted, and a pending 
 nothing recorded. One purchase is one charge in whichever state, never two.
 
 - **Never a `txn` row.** Charges have their own tables, and no report, balance, reconciliation,
-  dedup or `txn` query reads them: posted figures are the same with or without them. `pf charge list`
-  (MCP `charge_list`) shows them apart, with their state, age and a count and total per currency.
+  dedup or `txn` query reads them: posted figures are the same with or without them.
+  `pf charge list` (MCP `charge_list`) shows them apart, with their state, age and a count and total
+  per currency.
 - **The state is derived, never stored** (`charges._state`): a charge with a `charge_match` row is
   `posted`, any other is `recorded`. Nothing creates or accepts `pending`.
 - **Recording.** A date (not in the future), a non-zero amount, a currency, a description and, all
@@ -427,10 +428,10 @@ nothing recorded. One purchase is one charge in whichever state, never two.
   a single candidate, and no import path calls this module. A charge with no candidates gets
   `opposite_sign_count` when rows would fit if its sign were reversed, since it may have been
   entered the wrong way round; opposite signs still never match.
-- **Matching** (`pf charge match`, MCP `charge_match`) is one-to-one. Another currency, sign or known
-  account, an internal investment row and a side already matched are always refused, by the engine
-  and by `charge_match_insert_guard`. It copies the details to the transaction, whose date, amount,
-  currency, description, payee, dedup key and owner are never written:
+- **Matching** (`pf charge match`, MCP `charge_match`) is one-to-one. Another currency, sign or
+  known account, an internal investment row and a side already matched are always refused, by the
+  engine and by `charge_match_insert_guard`. It copies the details to the transaction, whose date,
+  amount, currency, description, payee, dedup key and owner are never written:
 
   | Detail | Result |
   |---|---|
@@ -445,14 +446,15 @@ nothing recorded. One purchase is one charge in whichever state, never two.
   why a real run would refuse. A category carried to a transaction that was already split is stored
   but changes no figure, because reports use the parts; `category_unused` and the CLI say so.
 - **A different amount** is shown, never fitted. Parts must sum to the posted amount before they are
-  carried: the owner settles that on the charge with `pf charge split --amount`. Parts are refused on
-  a confirmed transfer leg and an investment row, as for `pf txn split`.
-- **A posted charge is frozen** and keeps its own copy of the details, so undoing the match returns it
-  to recorded complete. Later edits on the transaction are not copied back. `pf charge unmatch`
+  carried: the owner settles that on the charge with `pf charge split --amount`. Parts are refused
+  on a confirmed transfer leg and an investment row, as for `pf txn split`.
+- **A posted charge is frozen** and keeps its own copy of the details, so undoing the match returns
+  it to recorded complete. Later edits on the transaction are not copied back. `pf charge unmatch`
   (CLI-only) undoes a wrong match: it deletes only the match, and lists what is still on the
   transaction, without knowing which of it was there before. A rule's category that the match
-  replaced is not put back. `pf batch revert --force` and `pf txn drop-doubled-income --force` undo it
-  as they delete the transaction; any other delete of a matched transaction fails its foreign key.
+  replaced is not put back. `pf batch revert --force` and `pf txn drop-doubled-income --force` undo
+  it as they delete the transaction; any other delete of a matched transaction fails its foreign
+  key.
 - **Removing** (`pf charge remove`, CLI-only) deletes a recorded charge, takes no snapshot and prints
   everything it held. A charge never posts or expires by itself.
 
@@ -464,9 +466,10 @@ description and a nullable unique `charge_id`. No charge is rewritten.
   once, and the charge row is not written.
 - *Standing alone*: an item with no charge is its own row in the list, with a null `charge_id`.
 - *Amount changes*: only the item is updated; the recorded amount stays on the charge.
-- *Posts*: a linked item's charge gets a `charge_match` row and the item is deleted, so a later revert
-  returns the charge to `recorded`, not to a hold that no longer exists. An item standing alone is
-  deleted when its posted row is identified, and the transaction is then the only one counted.
+- *Posts*: a linked item's charge gets a `charge_match` row and the item is deleted, so a later
+  revert returns the charge to `recorded`, not to a hold that no longer exists. An item standing
+  alone is deleted when its posted row is identified, and the transaction is then the only one
+  counted.
 - *Disappears*: the item is deleted, and its charge is `recorded` again exactly as it was.
 
 Which amount an unsettled total uses for a linked item is left to that change.
@@ -1367,12 +1370,12 @@ batch pointing at them through `external_ref` (by sha256) rather than copying by
 
 ## Integrations
 
-`external_ref (entity_type, entity_id, system, ref_kind, ref_value)`, unique across all five,
-lets any local row reference a record in another app (`system` = `filingcabinet`, `pemr`, ...;
-`ref_kind` = `sha256`, `document_id`, ...) without a schema change per app. It is polymorphic,
-so it has no foreign key. FilingCabinet references sit on import batches (the statement file),
-on `manual` / `backfill` balance snapshots (the document a balance was read from; see
-"Balance snapshots"), on transactions (a receipt) and on unsettled charges. Retailer orders on
-transactions and unsettled charges use the same table with `system='order'`, which is not an app (see "Categories and rules", transaction
-orders). Details and the verified facts about each sibling:
+`external_ref (entity_type, entity_id, system, ref_kind, ref_value)`, unique across all five, lets
+any local row reference a record in another app (`system` = `filingcabinet`, `pemr`, ...; `ref_kind`
+= `sha256`, `document_id`, ...) without a schema change per app. It is polymorphic, so it has no
+foreign key. FilingCabinet references sit on import batches (the statement file), on `manual` /
+`backfill` balance snapshots (the document a balance was read from; see "Balance snapshots"), on
+transactions (a receipt) and on unsettled charges. Retailer orders on transactions and unsettled
+charges use the same table with `system='order'`, which is not an app (see "Categories and rules",
+transaction orders). Details and the verified facts about each sibling:
 [Architecture_Integrations.md](Architecture_Integrations.md).

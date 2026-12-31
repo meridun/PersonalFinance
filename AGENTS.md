@@ -285,16 +285,17 @@ the document is filed again.
 For a backlog whose documents are already in the store, or to check later that recorded documents
 are still there, use `pf batch reconcile-filed --manifest FILE` (CLI-only). It compares every
 recorded reference, an unsettled charge's receipts included, with a FilingCabinet export manifest,
-and records the batches whose document has a live path. Use a fresh full export: run a full
-`ingest` of the store first (not `ingest --inbox`, which looks for missing files in the inbox only,
-so a path elsewhere can be stale), then `export` without `--since`. Show the owner the dry run with
-its live paths, and only after they approve run it again with `--apply --plan ID`, the id that dry
-run printed. A refused id means the batches changed: show the new dry run. A live path is what the
+and records the batches whose document has a live path. Use a fresh full export: run a full `ingest`
+of the store first (not `ingest --inbox`, which looks for missing files in the inbox only, so a path
+elsewhere can be stale), then `export` without `--since`. Show the owner the dry run with its live
+paths, and only after they approve run it again with `--apply --plan ID`, the id that dry run
+printed. A refused id means the batches changed: show the new dry run. A live path is what the
 store's index held when the manifest was made, not a check of the file. This command does not
 replace step 3 and never licenses removing an inbox file: a batch whose file is still in
 PersonalFinance's inbox is filed by the steps above. So is a batch whose only live path is
 PersonalFinance's own inbox copy; it is not filed, so if the dry run lists one, do not apply that
-plan. A reference reported absent is the owner's to detach.
+plan. A reference reported absent is the owner's to detach. On a posted charge that takes
+`pf charge unmatch` first, also the owner's.
 
 ## Documenting a hand-entered balance
 
@@ -477,16 +478,16 @@ The CLI equivalent, for the owner: `pf import-extraction <document> --account <n
 submission it lacks; it is refused unless the submission reconciles against stated totals and
 holds every row the batch stored, records no statement balance, and a second run adds nothing.
 
-Recovery from a wrong import is `pf batch revert <id>`, run by the owner, with `--dry-run` first.
-It removes that batch and the rows it created, takes a snapshot first, and refuses when those rows
+Recovery from a wrong import is `pf batch revert <id>`, run by the owner, with `--dry-run` first. It
+removes that batch and the rows it created, takes a snapshot first, and refuses when those rows
 carry owner edits or transfer links, or are matched to an unsettled charge, unless `--force` is
-given. A matched charge then returns to recorded with its details, ready to be matched again. `pf restore` of a snapshot remains
-the fallback. Rows a reconciled statement did not store are recovered with `--add-missing`
-instead. A reinvestment's income stored twice needs no revert: the owner removes the extra row with
-`pf txn drop-doubled-income` (dry run, snapshot and `--force` as above), and
-`pf txn restore-reinvest-income` puts it back. An import that adds rows takes a snapshot
-automatically when a backup directory is configured; pass any `warnings` from the result on to
-the owner.
+given. A matched charge then returns to recorded with its details, ready to be matched again.
+`pf restore` of a snapshot remains the fallback. Rows a reconciled statement did not store are
+recovered with `--add-missing` instead. A reinvestment's income stored twice needs no revert: the
+owner removes the extra row with `pf txn drop-doubled-income` (dry run, snapshot and `--force` as
+above), and `pf txn restore-reinvest-income` puts it back. An import that adds rows takes a snapshot
+automatically when a backup directory is configured; pass any `warnings` from the result on to the
+owner.
 
 ## Categorizing
 

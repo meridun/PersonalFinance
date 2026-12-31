@@ -13,15 +13,15 @@ records), and later others whose costs or income it tracks.
 ## Main subsystems
 
 - **Engine** (`personalfinance/` Python package) — `cli.py` entry point, `config.py` (config and
-  database path resolution), `db.py` (connection, pragmas, forward-only migrations),
-  `accounts.py`, `categories.py` / `rules.py` (categories and the private categorization
-  rules), `ofx.py` / `csvfile.py` / `importer.py` (statement import), `ledger.py`, and `mcp_server.py` (read
-  tools plus an inbox-confined import tool, categorization tools and FilingCabinet
-  filing-reference tools; see
-  [AGENTS.md](../AGENTS.md)).
-- **Schema** (`migrations/*.sql`) — `owner`, `institution`, `account`,
-  `account_owner_period` (an account's owners over time), `category`, `import_batch`, `txn`,
-  and the `external_ref` integration seam. See [Architecture.md](Architecture.md#data-model).
+  database path resolution), `db.py` (connection, pragmas, forward-only migrations), `accounts.py`,
+  `categories.py` / `rules.py` (categories and the private categorization rules), `ofx.py` /
+  `csvfile.py` / `importer.py` (statement import), `ledger.py`, `charges.py` (unsettled charges),
+  and `mcp_server.py` (read tools plus an inbox-confined import tool, categorization tools and
+  FilingCabinet filing-reference tools; see [AGENTS.md](../AGENTS.md)).
+- **Schema** (`migrations/*.sql`) — `owner`, `institution`, `account`, `account_owner_period` (an
+  account's owners over time), `category`, `import_batch`, `txn`, `charge` (a purchase recorded
+  before its transaction is imported), and the `external_ref` integration seam. See
+  [Architecture.md](Architecture.md#data-model).
 - **Ingest** — statements the owner downloads are recorded per file in `import_batch` and
   deduplicated per transaction by `dedup_key`. OFX/QFX import and CSV import through the
   owner's private mapping profiles are built (see [Architecture.md](Architecture.md#ingest));
