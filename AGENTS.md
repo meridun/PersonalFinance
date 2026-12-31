@@ -35,7 +35,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `transfer_candidates` | read | suggested transfers between your own accounts (opposite amounts, same currency, different accounts, dates within `window_days`, default 3): `unambiguous` pairs and `ambiguous` groups with every option; never links anything, the owner confirms with `pf transfer confirm`; pairs the owner dismissed as not a transfer (`pf transfer dismiss`) are left out, and so are internal investment rows (a buy, a sale, a reinvestment), which `pf transfer confirm` also refuses (`pf transfer candidates`) |
 | `transfer_list` | read | confirmed transfer links, newest first, with both legs, `days_apart` and `cross_owner` (`pf transfer list`; its `--non-cash` filter, for links with a buy, sale, reinvestment, income or fee leg, is CLI-only) |
 | `report_spending` | read | spending per category path per currency for a period (`month`, or `from_date`/`to_date`), optionally one owner's or one `tag`'s, with an explicit `(uncategorized)` row; linked transfers, income-kind and transfer-kind categories are excluded; `by` is `category` or `tag` (non-additive: a transaction with several tags is in each row, `total_minor` counts it once) (`pf report spending`) |
-| `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's or one `tag`'s, excluding linked transfers; `by` is `month` or `tag` (non-additive; `totals` count each transaction once) (`pf report cashflow`) |
+| `report_cashflow` | read | income, expenses and net per month and currency for a period, optionally one owner's or one `tag`'s, excluding linked transfers; transfer-kind categories are outside the net, in `transfers_in_minor`, `transfers_out_minor` and `transfer_line_count`; `by` is `month` or `tag` (non-additive; `totals` count each transaction once) (`pf report cashflow`) |
 | `report_owner_ledger` | read | linked transfers between different derived owners (`kind: transfer`) and the balance carried at each owner change (`kind: carried`), with a running balance per owner pair and currency (`pf report owner-ledger`) |
 | `report_net_worth` | read | per account the latest recorded balance on or before `as_of` (default today), with that balance's own date, source and `age_days`; subtotals per account group and a total per currency (never summed across currencies; debts negative and summed signed; same date: statement, then manual, then backfill; closed accounts left out); a `series` at each month or quarter end (`every`, from `from_date`) or at each date with a balance; `owner` filters by the owner on each date, and `household` (owner names) makes up the total while other owners are shown separately; each account is flagged `stale` when its balance is more than `stale_days` (default 45) days old, and `reconciliation` lists pairs of consecutive balances that the transactions in between (linked transfers included) do not explain, skipping investment, retirement and valuation-only accounts; a pair whose difference equals rows dated within 3 days of one or both of its dates (one unique combination) carries `explained_by` naming them, a possible timing effect (`pf report net-worth`) |
 | `balance_lookup` | read | the stored balances a FilingCabinet document backs, by its `sha256`: account, date, source (`manual` or `backfill`), amount and each balance's `documents` (sha256 and note); an error when none does, naming an import batch that holds the reference instead (`pf balance lookup`) |
@@ -141,6 +141,7 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf transfer list` | `transfer_list` | read |
 | `pf batch list` | `import_batch_list` | read |
 | `pf batch record-filed` | `import_batch_record_filed` | gated write |
+| `pf batch reconcile-filed` | none | gated write |
 | `pf batch detach` | none | owner-only |
 | `pf batch lookup` | `import_batch_lookup` | read |
 | `pf batch revert` | none | owner-only |
@@ -281,6 +282,20 @@ the document is filed again.
 `import_batch_list(unfiled=true)` lists the batches still to file. To file many, follow the
 `pf-file-statements` skill (`.github/skills/pf-file-statements/SKILL.md`).
 
+For a backlog whose documents are already in the store, or to check later that recorded documents
+are still there, use `pf batch reconcile-filed --manifest FILE` (CLI-only). It compares every
+recorded reference with a FilingCabinet export manifest, and records the batches whose document
+has a live path. Use a fresh full export: run a full `ingest` of the store first (not
+`ingest --inbox`, which looks for missing files in the inbox only, so a path elsewhere can be
+stale), then `export` without `--since`. Show the owner the dry run with its live paths, and only
+after they approve run it again with `--apply --plan ID`, the id that dry run printed. A refused id
+means the batches changed: show the new dry run. A live path is what the store's index held when
+the manifest was made, not a check of the file. This command does not replace step 3 and never
+licenses removing an inbox file: a batch whose file is still in PersonalFinance's inbox is filed by
+the steps above. So is a batch whose only live path is PersonalFinance's own inbox copy; it is not
+filed, so if the dry run lists one, do not apply that plan. A reference reported absent is the
+owner's to detach.
+
 ## Documenting a hand-entered balance
 
 A `manual` or `backfill` balance (a house valuation, a vehicle, a loan with no download) is
@@ -290,8 +305,8 @@ statement. Record which one, in this order, each step only after the one before 
 1. File the document with FilingCabinet's own CLI or MCP tools.
 2. Confirm that the document store holds a document with exactly that sha256, with at least one
    path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
-   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
-   FilingCabinet.
+   occurrence whose `missing_since` is `null`). PersonalFinance does not check the hash
+   when it records it.
 3. The owner records the balance with the reference (`pf balance add --account <name> --date
    <YYYY-MM-DD> --amount <amount> --filed <sha256> [--note <text>]`), or, for a balance
    already stored, call `balance_record_filed(account, as_of, sha256, note=...)` (`source`
@@ -316,8 +331,8 @@ succeeded:
 2. File the document with FilingCabinet's own CLI or MCP tools.
 3. Confirm that the document store holds a document with exactly that sha256, with at least one
    path not marked missing (in FilingCabinet: `locate <sha256>` returns `found: true` and an
-   occurrence whose `missing_since` is `null`). PersonalFinance never checks the hash against
-   FilingCabinet.
+   occurrence whose `missing_since` is `null`). PersonalFinance does not check the hash
+   when it records it.
 4. Call `txn_record_filed(txn_id, sha256, note=...)` with exactly what the owner approved.
 5. Check with `txn_lookup(sha256)` that the transaction is listed.
 

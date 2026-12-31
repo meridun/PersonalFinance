@@ -12,7 +12,7 @@ import pytest
 from conftest import all_migrations, build_ofx, txn
 from test_category import COFFEE, NOW, _setup, _toml, _txn, run
 
-from personalfinance import db, ledger, mcp_server, reports, rules, tags
+from personalfinance import categories, db, ledger, mcp_server, reports, rules, tags
 
 
 @pytest.fixture()
@@ -401,7 +401,10 @@ def test_cashflow_tag_filter_and_grouping(report_books):
     filtered = reports.cashflow(report_books, tag="hsa")
     assert filtered["tag"] == "hsa" and filtered["by"] == "month"
     assert filtered["currencies"][0]["totals"] == {"income_minor": 0, "expenses_minor": -5999,
-                                                   "net_minor": -5999}
+                                                   "net_minor": -5999,
+                                                   "transfers_in_minor": 0,
+                                                   "transfers_out_minor": 0,
+                                                   "transfer_line_count": 0}
     plain = reports.cashflow(report_books)
     grouped = reports.cashflow(report_books, by="tag")
     g = grouped["currencies"][0]
@@ -411,6 +414,27 @@ def test_cashflow_tag_filter_and_grouping(report_books):
                                     (reports.UNTAGGED, 152000, -300, 151700, 3)]
     with pytest.raises(ValueError, match="month or tag"):
         reports.cashflow(report_books, by="category")
+
+
+def test_cashflow_by_tag_reports_transfer_kind_rows_separately(report_books):
+    """#2 (-5000, tagged trip and hsa) is a transfer: both tag rows show it, totals once."""
+    categories.add_category(report_books, name="Moves", kind="transfer")
+    ledger.set_txn_category(report_books, txn_ids=[2], category="Moves")
+
+    def flow(row):
+        return tuple(row.get(key) for key in (
+            "income_minor", "expenses_minor", "net_minor", "transfers_in_minor",
+            "transfers_out_minor", "transfer_line_count"))
+
+    group = reports.cashflow(report_books, by="tag")["currencies"][0]
+    assert [(r["tag"], flow(r), r["txn_count"]) for r in group["tags"]] == [
+        ("hsa", (0, -999, -999, 0, -5000, 1), 2),
+        ("trip", (0, -450, -450, 0, -5000, 1), 2),
+        (reports.UNTAGGED, (152000, -300, 151700, 0, 0, 0), 3)]
+    assert flow(group["totals"]) == (152000, -1749, 150251, 0, -5000, 1)
+    assert group["totals"] == reports.cashflow(report_books)["currencies"][0]["totals"]
+    filtered = reports.cashflow(report_books, tag="trip")["currencies"][0]
+    assert flow(filtered["totals"]) == (0, -450, -450, 0, -5000, 1)
 
 
 # --- CLI ------------------------------------------------------------------------------------

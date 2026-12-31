@@ -77,6 +77,19 @@ Status: **built for import batches, balance snapshots and transactions**.
   `filingcabinet_sha256`, null until recorded; `--unfiled` (`unfiled`) keeps only the batches
   with none. It judges each batch, not its document. The `pf-file-statements` skill
   ([SKILL.md](../.github/skills/pf-file-statements/SKILL.md)) files many of them.
+- **Reconcile:** `pf batch reconcile-filed --manifest FILE [--apply --plan ID] [--json]`
+  (CLI-only, `filing.py`) compares the recorded references with a FilingCabinet export manifest,
+  a dry run by default. The file is the only input: no path in it is opened. It must be a full
+  export (`since` null) with `manifest_version` 1; a higher, missing or non-integer version, a
+  filtered export and a malformed or over 32 MB file are refused with nothing written, and unknown
+  fields are ignored. A document has a *live* path when an occurrence's `missing_since` is null,
+  which is what FilingCabinet's index held when the manifest was made, not a check of the file.
+  Batches with a live path and no reference are shown with their live paths, and `--apply` records
+  them as `record-filed` would. It needs the plan id the dry run printed and is refused when the
+  batches to record have changed. Recorded batch, balance and transaction references that are
+  absent or have no live path are only reported (`missing_recorded` in `--json` counts them; the
+  exit status stays 0). No reference is removed. It is not a receipt check: it does not replace the
+  confirmation below and never licenses removing an inbox file.
 - **Detach:** `pf batch detach --batch N --sha256 HEX` (CLI-only), for a document that has left
   the store. It removes only that batch's reference; the batch, its rows and other batches'
   references stay, and a reference the batch does not hold is refused. No file is touched and no
@@ -87,7 +100,7 @@ Status: **built for import batches, balance snapshots and transactions**.
   ([meridun/FilingCabinet#40](https://github.com/meridun/FilingCabinet/issues/40)) are the
   supported ways to turn a stored sha256 into a document's current path. `found: true` from
   `locate` does not promise a file: every path can be marked missing. The agent runs them; the
-  engine calls neither.
+  engine calls neither, but it can read a manifest file it is given (Reconcile, above).
 - **Order:** confirm filed by hash in FilingCabinet, record the reference, and only then clear
   the file from the inbox ([AGENTS.md](../AGENTS.md#filing-imported-statement-files)). The app
   never reads, moves or deletes inbox files for this.
@@ -97,18 +110,18 @@ Status: **built for import batches, balance snapshots and transactions**.
   TEXT]`, `pf balance record-filed` (MCP `balance_record_filed`) or the `sha256` / `note` columns
   of `pf balance backfill`; look up with `pf balance lookup --sha256 HEX` (MCP
   `balance_lookup`); correct with the CLI-only `pf balance detach`. The hash is not checked
-  against FilingCabinet or any file. Order: file the document, confirm the hash with
-  FilingCabinet, then record the balance with the reference
+  against FilingCabinet or any file when it is recorded. Order: file the document, confirm the
+  hash with FilingCabinet, then record the balance with the reference
   ([AGENTS.md](../AGENTS.md#documenting-a-hand-entered-balance)). A `statement` balance takes
   none: its document is its import batch's.
 - **Transactions (017).** A transaction holds one `external_ref` per document, such as a receipt
   (`entity_type='txn'`), with an optional note in `txn_document_note`. Record with `pf txn
   record-filed --txn N --sha256 HEX [--note TEXT]` (MCP `txn_record_filed`); look up with `pf txn
   lookup --sha256 HEX` (MCP `txn_lookup`); correct with the CLI-only `pf txn detach-filed`. The
-  hash is not checked against FilingCabinet or any file, and nothing checks that the document
-  belongs to the transaction. Order: the owner confirms the transaction and the document, file
-  the document, confirm the hash with FilingCabinet, record the reference, then check with the
-  lookup ([AGENTS.md](../AGENTS.md#documenting-a-transaction)).
+  hash is not checked against FilingCabinet or any file when recorded, and nothing checks that
+  the document belongs to the transaction. Order: the owner confirms the transaction and the
+  document, file the document, confirm the hash with FilingCabinet, record the reference, then
+  check with the lookup ([AGENTS.md](../AGENTS.md#documenting-a-transaction)).
 - **Unsettled charges (018).** A charge recorded before its transaction is imported holds receipts
   and retailer orders the same way (`entity_type='charge'`, the same `system`, `ref_kind` and
   `ref_value`, a document's note in `charge_document_note`). Record with `pf charge record-filed`

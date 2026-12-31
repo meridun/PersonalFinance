@@ -27,6 +27,9 @@ re-inventing the logic on every request.
   statement file is recorded by sha256; each transaction carries a `dedup_key` unique per
   account, so overlapping downloads collapse. Imports are atomic, refuse the wrong currency,
   statement kind or account, and report conflicting rows instead of overwriting them.
+- **Reports** — spending, cash flow, money moved between owners, and net worth. Cash flow's
+  income, expenses and net leave out linked transfers and everything in a transfer-kind
+  category; the latter is shown beside them as transfers in and out, with a count.
 - **Link to sibling apps** — an `external_ref` table lets any row point at a record in
   FilingCabinet (documents), pemr (medical records), or later apps, without a schema change per
   app.
@@ -61,7 +64,7 @@ resolution, CLI `pf migrate`, `pf status`,
 `pf owner add|list|rename`, `pf account add|list|set-owner|set-group|rename|set-dates|owner-history|unset-owner-change`,
 `pf category add|list|rename`, `pf tag add|list|rename`, `pf balance add|remove|list|backfill`, `pf categorize`, `pf backup`,
 `pf restore`, `pf import`
-(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income`, `pf batch list|lookup|record-filed|detach|revert`,
+(OFX/QFX, CSV), `pf paths`, `pf txn list|count|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income`, `pf batch list|lookup|record-filed|reconcile-filed|detach|revert`,
 `pf transfer candidates|confirm|unlink|dismiss|undismiss|list`,
 `pf charge record|update|split|unsplit|record-filed|detach-filed|record-order|detach-order|list|candidates|match|unmatch|remove`, `pf report spending|cashflow|owner-ledger|net-worth`; MCP
 read tools
@@ -115,6 +118,9 @@ pf txn list --account "Everyday checking" --since 2026-01-01
 pf batch list
 # only the batches with no FilingCabinet reference yet
 pf batch list --unfiled
+# check references against a FilingCabinet export manifest; the dry run prints the plan id
+pf batch reconcile-filed --manifest export.json
+pf batch reconcile-filed --manifest export.json --apply --plan ID
 # categories (paths use ':'); a child inherits its parent's kind
 pf category add --name "Food" --kind expense
 pf category add --name "Coffee" --parent "Food"

@@ -46,6 +46,8 @@ personalfinance/        Python package (the engine)
   ledger.py             read queries: transactions (derived owner, category), import
                         batches; the per-transaction owner override; manual categories;
                         transaction documents and orders
+  filing.py             FilingCabinet export manifest: load + validate, reconcile with the
+                        recorded references (no FilingCabinet code, CLI or database)
   cli.py                argparse entry: pf migrate | status | owner add|list|rename
                         | account add|list|set-owner|set-group|rename|set-dates
                         | owner-history
@@ -55,7 +57,7 @@ personalfinance/        Python package (the engine)
                         | txn record-filed|detach-filed|record-order|detach-order|lookup
                         | txn list-doubled-income|drop-doubled-income|restore-reinvest-income
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
-                        | batch list|lookup|record-filed|detach|revert
+                        | batch list|lookup|record-filed|reconcile-filed|detach|revert
                         | charge record|update|split|unsplit|record-filed|detach-filed
                         | charge record-order|detach-order|list|candidates|match|unmatch|remove
   mcp_server.py         FastMCP wrapper (read tools + confined write tools); `mcp` SDK
@@ -123,7 +125,8 @@ rules.example.toml      the rules file format, with invented rules (the real fil
 - **Read paths cannot write.** Read commands and MCP read tools check the database on a
   read-only connection (URI `mode=ro`) and read through it; pointing them at the wrong file
   never converts or decorates it. Write commands and MCP write tools run the same checks
-  read-only first, and open read-write only after they pass. The exceptions: `pf migrate` and
+  read-only first, and open read-write only after they pass; the dry run of `pf batch
+  reconcile-filed` stays on the read-only connection. The exceptions: `pf migrate` and
   `pf restore` follow the first bullet; `pf paths` and its MCP tool open no database;
   `pf backup` reads the live database on a read-only connection and writes its snapshot to the
   backup directory. [Gate tiers](../AGENTS.md#gate-tiers) is the complete list of CLI verbs and
@@ -219,7 +222,7 @@ from transactions, and it never creates or changes one.
   `ref_kind='sha256'`, the lowercase hash) with an optional note in `balance_document_note`
   (trimmed, at most 200 characters, no control or format characters). Several documents may back
   one balance and one document several balances. The app never reads, moves or deletes a file
-  and never checks the hash against FilingCabinet (the agent confirms with FilingCabinet first,
+  and does not check the hash when it records it (the agent confirms with FilingCabinet first,
   `AGENTS.md`). `pf balance record-filed --account --date [--source manual|backfill] --sha256
   [--note]` (also the MCP write tool `balance_record_filed`) attaches one to a stored balance
   without changing it: attaching a stored reference again is a no-op, adding a note to one that
@@ -363,7 +366,9 @@ migration `005_transfer_link`); reports exclude linked transfers (see "Reports")
   transaction. A confirmed leg is never split. Candidates still list a pair with parts, and a
   dismissal is unaffected.
 - **One-sided transfers stay visible.** When the other account is not tracked there is no
-  candidate and no link; the transaction is an ordinary row in `pf txn list`.
+  candidate and no link; the transaction is an ordinary row in `pf txn list`. Reports read it
+  by its category: in a transfer-kind category it is not spending, income or an expense, and
+  `pf report cashflow` shows it as a transfer in or out; uncategorized, it counts by sign.
 - **Reversible; transactions are never changed.** A link is one `transfer_link` row;
   `pf transfer unlink --txn ID` (either leg) deletes it, which restores the prior state exactly.
   Triggers refuse invalid or duplicate links (including `REPLACE` and upserts), any update of a
@@ -476,7 +481,9 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   refused. `--owner NAME` filters by the derived owner (`txn_owner`, so owner periods and
   per-transaction overrides count) and needs an existing owner.
 - **Linked transfers are excluded** (both legs) from spending and cash flow. An unlinked
-  one-sided transfer stays an ordinary row.
+  one-sided transfer is read by its category. While it is uncategorized it counts by sign (an
+  outflow as spending and a cash-flow expense, an inflow as cash-flow income); giving it a
+  transfer-kind category moves it out of those figures.
 - **Internal investment movements are excluded** from spending and cash flow, whatever their
   category: the buys, sells and reinvestments an investment statement imported
   (`txn_investment.internal = 1`), which only move money between cash and holdings inside the
@@ -489,7 +496,12 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   explicit `(uncategorized)` row, with a share of the total. Excluded: income-kind categories
   (even an outflow), transfer-kind categories and uncategorized inflows (cash-flow income).
 - **`pf report cashflow`**: per currency and month, income (positive amounts), expenses
-  (negative, kept signed) and net, over every unlinked transaction of every category kind.
+  (negative, kept signed) and net, over the unlinked transactions that are uncategorized or in
+  an income-kind or expense-kind category. Those in transfer-kind categories are reported apart,
+  as `transfers_in_minor`, `transfers_out_minor` (kept signed) and `transfer_line_count`, and
+  `net_minor` does not include them: `net_minor + transfers_in_minor + transfers_out_minor` is
+  the figure the report gave as net before it separated them. They are in no income or expense
+  figure of any report, so the count is where a row categorized as a transfer by mistake shows.
 - **`--by tag`** (spending and cash flow): the same inclusion rules, one row per tag plus
   `(untagged)` last; cash flow then lists `tags` instead of `months`. Grouping by tag is
   **non-additive**: a transaction with several tags is in each of their rows, so the rows may
@@ -500,12 +512,12 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   cash flow; one without parts is read as before. Each part is a line with its own amount and
   category, and its tags are its own plus the transaction's. Spending applies the category-kind
   rules above to each part (a refund part reduces its category; income-kind and transfer-kind
-  parts are excluded), cash flow classifies each part by its sign, `--tag` keeps the parts
-  carrying the tag, and `--by tag` counts a part's amount, never the whole transaction's,
-  under each of its tags (where the bullets above say transaction, read part). A row's `txn_count`
-  counts each transaction once. Period, owner and the linked-transfer and internal-movement
-  exclusions apply to the transaction, so its parts go with it. The notes mention parts only
-  when a part was read into the result.
+  parts are excluded), cash flow puts a transfer-kind part in the transfer figures only and
+  classifies the others by sign, `--tag` keeps the parts carrying the tag, and `--by tag` counts
+  a part's amount, never the whole transaction's, under each of its tags (where the bullets
+  above say transaction, read part). A row's `txn_count` counts each transaction once. Period,
+  owner and the linked-transfer and internal-movement exclusions apply to the transaction, so its
+  parts go with it. The notes mention parts only when a part was read into the result.
 - **`pf report owner-ledger`**: linked transfers whose legs have different derived owners,
   dated by the out leg, one row each (from owner, to owner, amount), grouped by currency and
   owner pair (names sorted: first, second). The running balance starts at 0 at the start of the
@@ -720,7 +732,7 @@ currencies or converted. Each result carries `notes` stating what it excludes.
   `txn_document_note` (migration 017) under the transaction-note rules, including the refusal of
   a run of 9 or more digits. Several documents may back one transaction and one document several
   transactions; documents and parts are independent. The transaction itself never changes. The
-  app never reads, moves or deletes a file, never checks the hash against FilingCabinet, and
+  app never reads, moves or deletes a file, does not check the hash when it records it, and
   cannot tell whether a document belongs to a transaction, so the owner confirms each pairing
   first (`AGENTS.md`, "Documenting a transaction"). `pf txn record-filed --txn ID --sha256 HEX
   [--note TEXT]` (MCP `txn_record_filed`) records one: a stored reference again is a no-op
@@ -1034,7 +1046,7 @@ CLI and MCP alike); securities, positions and holdings are not stored yet.
   `INCOME DIV (reinvested)`), stable so rules files can match it. Contributions, withdrawals,
   income and fees categorize through the rules file as usual; a contribution's leg in a bank
   account pairs with it through the usual transfer candidates. Employer money with no bank leg
-  is ordinary positive income to the account.
+  is income in the reports unless it has a transfer-kind category.
 - **Market value.** The statement's total market value (each position's `MKTVAL` plus
   `INVBAL` `AVAILCASH`, 0 when absent, per the cash rule below) as of `DTASOF` is the import's
   `ledger_balance` (the CLI's "ledger balance" line) and is recorded as a `statement` balance

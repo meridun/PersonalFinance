@@ -13,6 +13,10 @@ import pytest
 from personalfinance import accounts, categories, cli, ledger, mcp_server, reports, transfers
 
 NOW = "2026-01-01T00:00:00+00:00"
+# The transfer figures of a cash-flow row with no transfer-kind lines.
+NO_TRANSFERS = {"transfers_in_minor": 0, "transfers_out_minor": 0, "transfer_line_count": 0}
+FLOW_KEYS = ("income_minor", "expenses_minor", "net_minor", "transfers_in_minor",
+             "transfers_out_minor", "transfer_line_count")
 
 
 def run(capsys, *argv):
@@ -165,34 +169,137 @@ def test_cashflow_reconciles_and_excludes_linked(books):
     assert result["report"] == "cashflow"
     usd = _group(result, "USD")
     assert usd["months"] == [
-        {"month": "2026-01", "income_minor": 301150, "expenses_minor": -19999,
-         "net_minor": 281151},
-        {"month": "2026-02", "income_minor": 0, "expenses_minor": -4000, "net_minor": -4000},
+        {"month": "2026-01", "income_minor": 301150, "expenses_minor": -9999,
+         "net_minor": 291151, "transfers_in_minor": 0, "transfers_out_minor": -10000,
+         "transfer_line_count": 1},
+        {"month": "2026-02", "income_minor": 0, "expenses_minor": -4000, "net_minor": -4000,
+         **NO_TRANSFERS},
     ]
-    assert usd["totals"] == {"income_minor": 301150, "expenses_minor": -23999,
-                             "net_minor": 277151}
+    assert usd["totals"] == {"income_minor": 301150, "expenses_minor": -13999,
+                             "net_minor": 287151, "transfers_in_minor": 0,
+                             "transfers_out_minor": -10000, "transfer_line_count": 1}
     # independent: every unlinked USD row, signed
     unlinked = conn.execute(
         "SELECT SUM(amount_minor) FROM txn t WHERE currency = 'USD' AND NOT EXISTS (SELECT 1 "
         "FROM transfer_link l WHERE l.out_txn_id = t.txn_id OR l.in_txn_id = t.txn_id)"
     ).fetchone()[0]
-    assert usd["totals"]["net_minor"] == unlinked
+    totals = usd["totals"]
+    assert (totals["net_minor"] + totals["transfers_in_minor"]
+            + totals["transfers_out_minor"]) == unlinked
     eur = _group(result, "EUR")
     assert eur["months"] == [
-        {"month": "2026-01", "income_minor": 0, "expenses_minor": -4000, "net_minor": -4000},
-        {"month": "2026-02", "income_minor": 1000, "expenses_minor": 0, "net_minor": 1000},
+        {"month": "2026-01", "income_minor": 0, "expenses_minor": -4000, "net_minor": -4000,
+         **NO_TRANSFERS},
+        {"month": "2026-02", "income_minor": 1000, "expenses_minor": 0, "net_minor": 1000,
+         **NO_TRANSFERS},
     ]
     notes = " ".join(result["notes"])
     assert "linked transfers" in notes and "one-sided" in notes
 
 
-def test_cashflow_includes_unlinked_one_sided_transfer(books):
+def test_cashflow_reports_unlinked_transfer_kind_rows_separately(books):
     conn, t = books
     one_day = reports.cashflow(conn, from_date="2026-01-12", to_date="2026-01-12")
     assert _group(one_day, "USD")["months"] == [
-        {"month": "2026-01", "income_minor": 0, "expenses_minor": -10000, "net_minor": -10000}]
+        {"month": "2026-01", "income_minor": 0, "expenses_minor": 0, "net_minor": 0,
+         "transfers_in_minor": 0, "transfers_out_minor": -10000, "transfer_line_count": 1}]
     both_legs = reports.cashflow(conn, from_date="2026-01-15", to_date="2026-01-15")
     assert both_legs["currencies"] == []
+
+
+def _flow(row):
+    """A cash-flow row's six figures, in FLOW_KEYS order."""
+    return tuple(row.get(key) for key in FLOW_KEYS)
+
+
+@pytest.fixture()
+def transfer_books(conn):
+    """The example of #130: a salary, groceries, and four unlinked transfer-kind rows (a
+    contribution with no other side, a reimbursable payment, an exchange in one account)."""
+    accounts.add_account(conn, name="Checking", type="checking")
+    accounts.add_account(conn, name="Retirement", type="retirement")
+    categories.add_category(conn, name="Income", kind="income")
+    categories.add_category(conn, name="Salary", parent="Income")
+    categories.add_category(conn, name="Food", kind="expense")
+    categories.add_category(conn, name="Groceries", parent="Food")
+    categories.add_category(conn, name="Transfer", kind="transfer")
+    categories.add_category(conn, name="Retirement", parent="Transfer")
+    categories.add_category(conn, name="Reimbursable", parent="Transfer")
+    _txn(conn, "Checking", "2026-03-02", 300000, "Income:Salary")
+    _txn(conn, "Checking", "2026-03-03", -40000, "Food:Groceries")
+    _txn(conn, "Retirement", "2026-03-04", 25000, "Transfer:Retirement")
+    _txn(conn, "Checking", "2026-03-05", -8000, "Transfer:Reimbursable")
+    _txn(conn, "Retirement", "2026-03-06", -50000, "Transfer:Retirement")
+    _txn(conn, "Retirement", "2026-03-06", 50000, "Transfer:Retirement")
+    return conn
+
+
+def test_cashflow_example_leaves_transfer_kind_lines_out_of_income_and_expenses(transfer_books):
+    usd = _group(reports.cashflow(transfer_books), "USD")
+    expected = (300000, -40000, 260000, 75000, -58000, 4)
+    assert [(m["month"], _flow(m)) for m in usd["months"]] == [("2026-03", expected)]
+    assert _flow(usd["totals"]) == expected
+    assert _group(reports.spending(transfer_books), "USD")["total_minor"] == 40000
+
+
+def test_cashflow_classifies_other_lines_by_sign(transfer_books):
+    conn = transfer_books
+    _txn(conn, "Checking", "2026-04-01", -700, "Income:Salary")
+    _txn(conn, "Checking", "2026-04-02", 300, "Food")
+    _txn(conn, "Checking", "2026-04-03", 50)
+    _txn(conn, "Checking", "2026-04-04", -9)
+    _txn(conn, "Checking", "2026-04-05", -11, "Transfer")
+    april = _group(reports.cashflow(conn, month="2026-04"), "USD")
+    assert _flow(april["totals"]) == (350, -709, -359, 0, -11, 1)
+
+
+def test_cashflow_expenses_agree_with_spending_on_expense_outflows(transfer_books):
+    conn = transfer_books
+    _txn(conn, "Checking", "2026-05-01", -1234, "Food")
+    _txn(conn, "Checking", "2026-05-02", -4321, "Food:Groceries")
+    flow = _group(reports.cashflow(conn, month="2026-05"), "USD")
+    spent = _group(reports.spending(conn, month="2026-05"), "USD")
+    assert -flow["totals"]["expenses_minor"] == spent["total_minor"] == 5555
+
+
+def test_cashflow_linked_and_internal_rows_are_in_no_figure(transfer_books):
+    conn = transfer_books
+    out = _txn(conn, "Checking", "2026-06-01", -600, "Transfer")
+    in_ = _txn(conn, "Retirement", "2026-06-01", 600, "Transfer")
+    transfers.link_pair(conn, txn_ids=[out, in_])
+    internal = _txn(conn, "Retirement", "2026-06-02", -900, "Transfer")
+    with conn:
+        conn.execute("INSERT INTO txn_investment (txn_id, action, internal, created_at) "
+                     "VALUES (?, 'buy', 1, ?)", (internal, NOW))
+    assert reports.cashflow(conn, month="2026-06")["currencies"] == []
+    _txn(conn, "Checking", "2026-06-03", -5, "Transfer")
+    june = _group(reports.cashflow(conn, month="2026-06"), "USD")
+    assert _flow(june["totals"]) == (0, 0, 0, 0, -5, 1)
+
+
+def test_cashflow_transfer_figures_follow_the_owner_filter(transfer_books):
+    conn = transfer_books
+    accounts.add_owner(conn, name="Alex")
+    ledger.set_txn_owner(conn, txn_id=_txn(conn, "Checking", "2026-03-09", -70, "Transfer"),
+                         owner="Alex")
+    alex = _group(reports.cashflow(conn, owner="Alex"), "USD")
+    assert _flow(alex["totals"]) == (0, 0, 0, 0, -70, 1)
+
+
+def test_cashflow_and_spending_notes_state_the_transfer_kind_rule(transfer_books):
+    flow = reports.cashflow(transfer_books)
+    notes = " ".join(flow["notes"])
+    assert "net_minor + transfers_in_minor + transfers_out_minor" in notes
+    assert "transfer_line_count" in notes
+    spending_notes = " ".join(reports.spending(transfer_books)["notes"])
+    assert "transfers in and out" in spending_notes
+    for text in (notes, spending_notes):
+        assert "stay in cash flow" not in text and "every category kind counts" not in text
+    # the figure the report gave as net before #130: every unlinked row, signed
+    totals = _group(flow, "USD")["totals"]
+    assert (totals["net_minor"] + totals["transfers_in_minor"]
+            + totals["transfers_out_minor"]) == transfer_books.execute(
+        "SELECT SUM(amount_minor) FROM txn").fetchone()[0]
 
 
 # --- filters --------------------------------------------------------------------------------
@@ -208,7 +315,8 @@ def test_owner_filter_uses_derived_owner(books):
     assert ("Rent", 3900, 3) in _rows(primary)
     assert primary["total_minor"] == _included_spend(conn, "USD", owner="Primary")
     flow = _group(reports.cashflow(conn, owner="Alex"), "USD")
-    assert flow["totals"] == {"income_minor": 0, "expenses_minor": -900, "net_minor": -900}
+    assert flow["totals"] == {"income_minor": 0, "expenses_minor": -900, "net_minor": -900,
+                              **NO_TRANSFERS}
     for fn in (reports.spending, reports.cashflow, reports.owner_ledger):
         with pytest.raises(ValueError, match="no owner named"):
             fn(conn, owner="Nobody")
@@ -505,6 +613,33 @@ def test_cli_report_text(books, db_path, capsys):
     assert exc.value.code == 2
 
 
+def test_cli_and_mcp_cashflow_show_the_transfer_figures(transfer_books, db_path, capsys,
+                                                       monkeypatch):
+    engine = reports.cashflow(transfer_books)
+    rc, out, _ = run(capsys, "--db", db_path, "report", "cashflow", "--json")
+    assert rc == 0 and json.loads(out) == engine
+    monkeypatch.setenv("PF_DB", str(db_path))
+    ro = mcp_server._connect()
+    try:
+        assert mcp_server.report_cashflow(ro) == engine
+    finally:
+        ro.close()
+    rc, out, _ = run(capsys, "--db", db_path, "report", "cashflow")
+    header, month, total = out.splitlines()[1:4]
+    assert rc == 0
+    assert header.split() == ["USD", "month", "income", "expenses", "net", "transfers", "in",
+                              "transfers", "out", "transfer", "lines"]
+    figures = ["3000.00", "-400.00", "2600.00", "750.00", "-580.00", "4"]
+    assert month.split() == ["2026-03", *figures] and total.split() == ["total", *figures]
+    rc, out, _ = run(capsys, "--db", db_path, "report", "cashflow", "--by", "tag")
+    header, untagged, total = out.splitlines()[1:4]
+    assert rc == 0
+    assert header.split() == ["USD", "income", "expenses", "net", "transfers", "in",
+                              "transfers", "out", "transfer", "lines", "tag"]
+    assert untagged.split() == [*figures, "(untagged)", "(6", "txn(s))"]
+    assert total.split() == [*figures, "total"]
+
+
 def test_cli_report_text_sanitizes_names(books, db_path, capsys):
     conn, _ = books
     conn.execute("UPDATE category SET name = 'Re‮nt' WHERE name = 'Rent'")
@@ -604,17 +739,18 @@ def test_spending_excludes_internal_investment_movements(invested):
 
 def test_cashflow_excludes_internal_investment_movements(invested):
     result = reports.cashflow(invested)
-    totals = {"income_minor": 52468, "expenses_minor": -500, "net_minor": 51968}
+    totals = {"income_minor": 52468, "expenses_minor": -500, "net_minor": 51968,
+              **NO_TRANSFERS}
     assert result["currencies"] == [{"currency": "USD", "months": [
         {"month": "2026-01", **totals}], "totals": totals}]
     by_tag = reports.cashflow(invested, by="tag")
     assert by_tag["currencies"] == [{"currency": "USD", "tags": [
         {"tag": "inv", "income_minor": 1234, "expenses_minor": -500, "net_minor": 734,
-         "txn_count": 2},
+         **NO_TRANSFERS, "txn_count": 2},
         {"tag": "(untagged)", "income_minor": 51234, "expenses_minor": 0,
-         "net_minor": 51234, "txn_count": 2}], "totals": totals}]
+         "net_minor": 51234, **NO_TRANSFERS, "txn_count": 2}], "totals": totals}]
     assert reports.cashflow(invested, tag="inv")["currencies"][0]["totals"] == {
-        "income_minor": 1234, "expenses_minor": -500, "net_minor": 734}
+        "income_minor": 1234, "expenses_minor": -500, "net_minor": 734, **NO_TRANSFERS}
     for found in (result, by_tag):
         assert any("internal movements" in n for n in found["notes"])
 
@@ -633,6 +769,7 @@ def test_bank_only_reports_unchanged_by_the_internal_exclusion(conn):
         {"category": "Food", "spend_minor": 5000, "txn_count": 1, "share_pct": 94.3},
         {"category": "(uncategorized)", "spend_minor": 300, "txn_count": 1,
          "share_pct": 5.7}]}]
-    totals = {"income_minor": 7000, "expenses_minor": -5300, "net_minor": 1700}
+    totals = {"income_minor": 7000, "expenses_minor": -5300, "net_minor": 1700,
+              **NO_TRANSFERS}
     assert reports.cashflow(conn)["currencies"] == [{"currency": "USD", "months": [
         {"month": "2026-01", **totals}], "totals": totals}]
