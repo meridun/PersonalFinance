@@ -52,7 +52,7 @@ READ_ONLY_TOOLS = (
     "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
     "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
     "tag_list", "report_net_worth", "balance_lookup", "txn_lookup",
-    "charge_list", "charge_candidates",
+    "charge_list", "charge_candidates", "check_extraction",
 )
 WRITE_TOOLS = ("import_file", "import_extraction", "categorize", "txn_set_category",
                "import_batch_record_filed", "txn_set_tags", "balance_record_filed",
@@ -403,6 +403,11 @@ def import_file(file: str, account: str, dry_run: bool = False,
     return result
 
 
+def _submission(rows: list, **fields: str | None) -> dict[str, Any]:
+    """The extraction submission made of a tool's arguments; null ones are left out."""
+    return {k: v for k, v in {"rows": rows, **fields}.items() if v is not None}
+
+
 def import_extraction(document: str, account: str, rows: list, dry_run: bool = False,
                       currency: str | None = None, period_start: str | None = None,
                       period_end: str | None = None, opening_balance: str | None = None,
@@ -428,11 +433,10 @@ def import_extraction(document: str, account: str, rows: list, dry_run: bool = F
     except config.ConfigError as exc:
         raise ToolError(str(exc)) from exc
     path = inbox_file(document, inbox_dir)
-    submission = {"rows": rows, "currency": currency, "period_start": period_start,
-                  "period_end": period_end, "opening_balance": opening_balance,
-                  "closing_balance": closing_balance, "period_total": period_total,
-                  "market_value": market_value}
-    submission = {k: v for k, v in submission.items() if v is not None}
+    submission = _submission(rows, currency=currency, period_start=period_start,
+                             period_end=period_end, opening_balance=opening_balance,
+                             closing_balance=closing_balance, period_total=period_total,
+                             market_value=market_value)
     rules_file = _rules_file(required=False)
     db_path = _db_path()
     conn = _connect(readonly=False)
@@ -450,6 +454,26 @@ def import_extraction(document: str, account: str, rows: list, dry_run: bool = F
     if result["binding"] == "unbound":
         result["warnings"].append(importer.unbound_notice(result["format"]))
     return result
+
+
+def check_extraction(conn: sqlite3.Connection, account: str, rows: list,
+                     currency: str | None = None, period_start: str | None = None,
+                     period_end: str | None = None, opening_balance: str | None = None,
+                     closing_balance: str | None = None, period_total: str | None = None,
+                     market_value: str | None = None) -> dict[str, Any]:
+    """[read] Which rows read from a statement the account lacks, by exact date and amount.
+    Mirrors ``pf check-extraction --json``.
+
+    The rows and optional totals are the submission ``import_extraction`` takes; no document is
+    needed and nothing is imported. ``near_date`` on a missing row is only a hint."""
+    submission = _submission(rows, currency=currency, period_start=period_start,
+                             period_end=period_end, opening_balance=opening_balance,
+                             closing_balance=closing_balance, period_total=period_total,
+                             market_value=market_value)
+    try:
+        return importer.check_extraction(conn, account=account, submission=submission)
+    except (ValueError, db.DbError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 _PROFILES_HINT = ("set PF_PROFILES_FILE, or [paths].profiles_file in the config.toml (see "
@@ -1023,6 +1047,28 @@ def build_server():
         return import_extraction(document, account, rows, dry_run, currency, period_start,
                                  period_end, opening_balance, closing_balance, period_total,
                                  market_value)
+
+    @server.tool(name="check_extraction", annotations=ro)
+    def check_extraction_tool(account: StrictStr, rows: list[dict],
+                              currency: StrictStr | None = None,
+                              period_start: StrictStr | None = None,
+                              period_end: StrictStr | None = None,
+                              opening_balance: StrictStr | None = None,
+                              closing_balance: StrictStr | None = None,
+                              period_total: StrictStr | None = None,
+                              market_value: StrictStr | None = None) -> dict:
+        """Check the rows you read from a statement against an account's transactions, to find
+        rows its download left out. Never imports anything. Rows and totals are as for
+        import_extraction: amount is decimal text, positive into the account and negative out;
+        posted_on is the posting date when the statement prints two dates (the trade date for
+        a buy or a sale). A row matches one transaction of the same date and amount, whatever
+        its description; missing lists the others. near_date on a missing row is the date of
+        an unmatched transaction of the same amount at most 5 days away: only a hint that it
+        may be the same one, and the row still counts as missing. Show the owner the missing
+        rows and every warning; add no row on the strength of the result."""
+        return _run(lambda conn: check_extraction(
+            conn, account, rows, currency, period_start, period_end, opening_balance,
+            closing_balance, period_total, market_value))
 
     @server.tool(name="categorize", annotations={"readOnlyHint": False,
                                                  "destructiveHint": False,

@@ -319,7 +319,7 @@ def test_tool_registry_canonical_pin():
         "txn_list", "txn_count", "import_batch_list", "import_batch_lookup", "transfer_candidates",
         "transfer_list", "report_spending", "report_cashflow", "report_owner_ledger", "paths",
         "tag_list", "report_net_worth", "balance_lookup", "txn_lookup", "charge_list",
-        "charge_candidates"}
+        "charge_candidates", "check_extraction"}
     assert mcp_server.WRITE_TOOLS == ("import_file", "import_extraction", "categorize",
                                       "txn_set_category", "import_batch_record_filed",
                                       "txn_set_tags", "balance_record_filed",
@@ -354,6 +354,11 @@ def test_build_server_registers_exactly_the_declared_tools():
     assert set(tools["import_extraction"].inputSchema["properties"]) == {
         "document", "account", "rows", "dry_run", "currency", "period_start", "period_end",
         "opening_balance", "closing_balance", "period_total", "market_value"}
+    # Checking an extraction takes the account, rows and totals only: no document, path or
+    # dry-run parameter, since it reads no file and never writes.
+    assert set(tools["check_extraction"].inputSchema["properties"]) == {
+        "account", "rows", "currency", "period_start", "period_end", "opening_balance",
+        "closing_balance", "period_total", "market_value"}
     # A FilingCabinet reference is recorded and looked up by batch id and sha256 only (the
     # lookup may add an account name to choose among batches sharing a document): no file or
     # path parameter, so the tools never read, move or delete an inbox file.

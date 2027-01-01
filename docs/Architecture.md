@@ -53,7 +53,8 @@ personalfinance/        Python package (the engine)
                         | owner-history
                         | unset-owner-change
                         | category add|list|rename | categorize
-                        | backup | restore | import | txn list|count|set-owner|set-category
+                        | backup | restore | import | check-extraction
+                        | txn list|count|set-owner|set-category
                         | txn record-filed|detach-filed|record-order|detach-order|lookup
                         | txn list-doubled-income|drop-doubled-income|restore-reinvest-income
                         | transfer candidates|confirm|unlink|dismiss|undismiss|list
@@ -1285,6 +1286,39 @@ with these differences:
   key file is read; `--account` is the only guard, which the CLI prints and the MCP result
   lists in `warnings`. The owner reviews a dry run before any commit (`AGENTS.md`, Extraction
   procedure).
+
+### Checking a statement against an account
+
+A download can leave out rows that the statement for the same period prints. `pf check-extraction
+--account <name> --submission <file.json> [--json]` and the MCP tool `check_extraction`
+(`importer.check_extraction`) list the submitted rows the account lacks. The submission is the one
+`import-extraction` takes, validated and reconciled by the same code with the same refusals; a
+valuation-only account is refused. No document is needed. Both surfaces use a read-only connection,
+and nothing is written: no row, batch, balance, binding or key file.
+
+- **Matching.** A row is matched by a transaction of the account with the same date and amount,
+  whatever imported it and whatever its description, internal investment rows included; an itemized
+  transaction counts by its own amount. Matching is one-to-one.
+- **Near date.** After every exact match is taken, a missing row may name the date of an unmatched
+  transaction of the same amount at most 5 days away (`importer.NEAR_DATE_DAYS`). Per amount, rows in
+  date order each take the earliest unused date in reach, which names as many rows as possible but
+  not always the nearest date. The row still counts as missing.
+- **Result.** `counts` (`submitted`, `matched`, `missing`, `near`), `missing` (`ordinal`,
+  `posted_on`, `amount_minor`, `description`, `near_date` or null), `date_range`, `reconciliation`
+  and `warnings`: one when no totals are stated, and one when no row matches, since reversed signs
+  can still reconcile. Missing rows are a result, not an error: the CLI exits 0.
+
+Limits:
+
+- Dates are exact, so a row the download dates differently is listed as missing, and a near date is
+  only a hint. With several equal amounts it may name the wrong row.
+- An unrelated transaction of the same date and amount counts as a match, and among equal submitted
+  rows the earlier ones match first.
+- A recorded unsettled charge is not a transaction, so its row is missing until it is imported.
+- Transactions that the statement lacks are not reported.
+- Importing the checked submission into an account fed by a download stores the rows it already
+  holds twice, because `ext:` keys never match `ofx:` or `csv:` ones. A missing row added by
+  extraction is stored twice too, with no warning, if a later download includes it.
 
 ### Reverting a batch
 

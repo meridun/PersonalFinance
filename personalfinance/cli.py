@@ -2,7 +2,8 @@
 
 Commands: migrate, status, owner add|list|rename, account add|list|set-owner|set-group|
 rename|set-dates|owner-history|unset-owner-change|binding-history, category add|list|rename, tag
-add|list|rename, categorize, backup, restore, import, import-extraction, paths, txn
+add|list|rename, categorize, backup, restore, import, import-extraction, check-extraction,
+paths, txn
 list|show|set-owner|set-category|set-tags|set-note|split|unsplit|record-filed|detach-filed|
 record-order|detach-order|lookup|list-doubled-income|drop-doubled-income|restore-reinvest-income,
 transfer candidates|confirm|unlink|dismiss|undismiss|list, batch
@@ -33,7 +34,8 @@ inserted any, snapshots the database; a missing backup directory or a failed sna
 configured, `import` categorizes the new rows; a missing or invalid rules file is a
 ``warning:`` and the rows stay uncategorized. `categorize` re-applies the rules file.
 `import-extraction` does the same with the rows an agent extracted from a statement document
-(see :mod:`personalfinance.extraction`).
+(see :mod:`personalfinance.extraction`). `check-extraction` only reads: it lists the rows of such
+a submission that the account lacks, and exits 0 whether or not any are missing.
 """
 
 from __future__ import annotations
@@ -501,6 +503,35 @@ def _cmd_import_extraction(args: argparse.Namespace) -> int:
     return _finish_import(args, db_path, result)
 
 
+def _cmd_check_extraction(args: argparse.Namespace) -> int:
+    db_path = _db_path(args)
+    submission = extraction.load_submission_file(args.submission)
+    conn = db.open_existing(db_path, readonly=True)
+    try:
+        result = importer.check_extraction(conn, account=args.account, submission=submission)
+    finally:
+        conn.close()
+    for warning in result["warnings"]:
+        _warn(warning)
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    counts, currency = result["counts"], result["currency"]
+    print(f"checked {counts['submitted']} row(s) against {result['account']!r}: matched "
+          f"{counts['matched']}, missing {counts['missing']} ({counts['near']} with a near "
+          "date) - nothing written")
+    for m in result["missing"]:
+        hint = f" (same amount on {m['near_date']})" if m["near_date"] else ""
+        print(f"  missing: row {m['ordinal']}: {m['posted_on']} "
+              f"{money.format_minor(m['amount_minor'], currency)} "
+              f"{sanitize_text(m['description'])}{hint}")
+    if result["date_range"]:
+        span = result["date_range"]
+        print(f"  statement {span['start'] or '?'} to {span['end'] or '?'}")
+    print(f"  {_reconciliation_text(result['reconciliation'], currency)}")
+    return 0
+
+
 def _finish_import(args: argparse.Namespace, db_path: Path, result: dict) -> int:
     """Snapshot after a committed import with new rows, warnings to stderr, then the output."""
     result["snapshot"] = None
@@ -595,26 +626,30 @@ def _print_import(result: dict) -> None:
         else:
             print(f"  balance not recorded: {snap['as_of']} already has "
                   f"{money.format_minor(snap['existing_minor'], currency)} {currency} - kept")
-    rec = result.get("reconciliation")
-    if rec and rec["status"] == "reconciled":
-        parts = []
-        if rec["closing_minor"] is not None:
-            parts.append(f"closing {money.format_minor(rec['closing_minor'], currency)} - "
-                         f"opening {money.format_minor(rec['opening_minor'], currency)}")
-        if rec["total_minor"] is not None:
-            parts.append(f"period total {money.format_minor(rec['total_minor'], currency)}")
-        stored = ""
-        if rec.get("not_stored"):
-            stored = (f"; stored rows sum {money.format_minor(rec['stored_sum_minor'], currency)}"
-                      f" - {rec['not_stored']} row(s) not stored")
-        print(f"  reconciled: rows sum {money.format_minor(rec['row_sum_minor'], currency)} = "
-              + " = ".join(parts) + stored)
-    elif rec:
-        print("  NOT reconciled - no statement totals given")
+    if result.get("reconciliation"):
+        print(f"  {_reconciliation_text(result['reconciliation'], currency)}")
     if result["binding"] == "unbound":
         print(f"  {importer.unbound_notice(result['format'])}")
     if result.get("snapshot"):
         print(f"snapshot {result['snapshot']}")
+
+
+def _reconciliation_text(rec: dict, currency: str) -> str:
+    """One line for :func:`extraction.reconcile`'s result: the row sum and the stated totals."""
+    if rec["status"] != "reconciled":
+        return "NOT reconciled - no statement totals given"
+    parts = []
+    if rec["closing_minor"] is not None:
+        parts.append(f"closing {money.format_minor(rec['closing_minor'], currency)} - "
+                     f"opening {money.format_minor(rec['opening_minor'], currency)}")
+    if rec["total_minor"] is not None:
+        parts.append(f"period total {money.format_minor(rec['total_minor'], currency)}")
+    stored = ""
+    if rec.get("not_stored"):
+        stored = (f"; stored rows sum {money.format_minor(rec['stored_sum_minor'], currency)}"
+                  f" - {rec['not_stored']} row(s) not stored")
+    return (f"reconciled: rows sum {money.format_minor(rec['row_sum_minor'], currency)} = "
+            + " = ".join(parts) + stored)
 
 
 _INCOME_PAIR_STATES = {
@@ -2473,6 +2508,15 @@ def build_parser() -> argparse.ArgumentParser:
                    "refused unless the submission reconciles and holds every stored row")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=_cmd_import_extraction)
+
+    p = sub.add_parser("check-extraction", help="list the rows read from a statement that an "
+                       "account lacks, by exact date and amount (read-only, imports nothing)")
+    p.add_argument("--account", required=True, help="name of the account to check")
+    p.add_argument("--submission", required=True, metavar="PATH",
+                   help="the extracted rows and statement totals as one JSON object, as for "
+                   "import-extraction")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=_cmd_check_extraction)
 
     p = sub.add_parser("paths", help="where the database, inbox, documents, backups and "
                        "playbooks are "

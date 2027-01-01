@@ -43,6 +43,7 @@ the MCP server, the CLI, or a browser). Developing the code itself is covered by
 | `paths` | read | where the database, inbox, documents, backup and playbooks directories and the rules file are, and whether each exists; needs no database (`pf paths`) |
 | `import_file` | write | import one OFX/QFX or CSV file from the inbox directory into a named account (a `.csv` needs `profile`, the name of one of the owner's CSV mapping profiles; never a path); categorizes the new rows when a rules file is configured (`pf import`) |
 | `import_extraction` | write | import the rows you read from one statement document in the inbox directory, for an account with no OFX/QFX or CSV download, or an investment account's older statements (rows carry an `investment` action, `market_value` records the statement value); the document is only hashed, the rows and the statement's totals are arguments and must reconcile; never binds an account (`pf import-extraction`) |
+| `check_extraction` | read | which rows you read from a statement an account lacks: the rows and totals are those of `import_extraction`, with no document; a row matches one transaction of the same date and amount, whatever imported it; `missing` lists the others, each with a `near_date` (an unmatched transaction of the same amount at most 5 days away, only a hint) or null; a warning says when nothing matches; never imports anything (`pf check-extraction`) |
 | `categorize` | write | apply the owner's rules file to uncategorized and rule-assigned transactions, optionally by account and dates; manual categories are never changed; a dry run also lists each row whose category or rule tags would change (`rows`, at most 200, `rows_truncated`) (`pf categorize`) |
 | `txn_set_category` | write | set (manual) or clear (`category` null) the category of up to 500 transactions, all or nothing; a returned row carries `documents` and `orders` when the transaction has some (`pf txn set-category`) |
 | `import_batch_record_filed` | write | record that a batch's statement file is filed in FilingCabinet; the `sha256` must equal the batch's `source_sha256`; idempotent; never reads, moves or deletes a file (`pf batch record-filed`) |
@@ -115,6 +116,7 @@ A tool has the tier of the CLI verb it mirrors.
 | `pf restore` | none | owner-only |
 | `pf import` | `import_file` | gated write |
 | `pf import-extraction` | `import_extraction` | gated write |
+| `pf check-extraction` | `check_extraction` | read |
 | `pf paths` | `paths` | read |
 | `pf txn list` | `txn_list` | read |
 | `pf txn count` | `txn_count` | read |
@@ -488,6 +490,26 @@ owner removes the extra row with `pf txn drop-doubled-income` (dry run, snapshot
 above), and `pf txn restore-reinvest-income` puts it back. An import that adds rows takes a snapshot
 automatically when a backup directory is configured; pass any `warnings` from the result on to the
 owner.
+
+## Checking a download against its statement
+
+An institution's download can leave out rows that its statement for the same period prints. To find
+them, for an account fed by a download:
+
+1. Transcribe the statement by steps 2 to 4 of the [Extraction procedure](#extraction-procedure),
+   and step 8 for an investment or retirement account. The document need not be in the inbox. When
+   a statement prints two dates, use the posting date; for a buy or a sale, the trade date.
+2. Call `check_extraction(account, rows, ...)` with the statement's totals, and report every refusal
+   and warning verbatim.
+3. Show the owner the `missing` rows with no `near_date` first. Show those with one apart from them,
+   as possibly the same transaction under another date: dates are compared exactly, and a near
+   date is only a hint.
+4. Add no row on the strength of the result, and never import the checked submission into an
+   account fed by a download: the rows the account already holds would be stored twice. What to do
+   about a missing row is the owner's decision.
+
+The CLI equivalent: `pf check-extraction --account <name> --submission <file.json> [--json]`. It
+exits 0 even when rows are missing.
 
 ## Categorizing
 
