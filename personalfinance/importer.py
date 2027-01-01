@@ -90,7 +90,11 @@ were not stored and what the stored rows sum to, and a warning names the owner's
 ``add_missing`` (CLI only: ``pf import-extraction ... --add-missing``), which adds to the
 document's existing batch exactly the rows of a reconciled submission the batch lacks.
 
-Every result lists each row counted ``duplicate`` in ``duplicates`` (ordinal, date, amount,
+**Checking an extraction** (:func:`check_extraction`) only reads: it takes the same submission,
+needs no document, and lists the rows with no transaction of the same date and amount in the
+account, whatever imported it. It finds rows a download left out.
+
+Every import result lists each row counted ``duplicate`` in ``duplicates`` (ordinal, date, amount,
 description and the matched ``txn_id``), whatever the format.
 """
 
@@ -107,7 +111,7 @@ import stat
 import time
 from collections import Counter
 from collections.abc import Mapping
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from . import (
@@ -233,6 +237,16 @@ def _account(conn: sqlite3.Connection, name: str) -> sqlite3.Row:
     return row
 
 
+def _transaction_account(conn: sqlite3.Connection, name: str) -> sqlite3.Row:
+    """:func:`_account`, refusing a valuation-only account, which holds no transactions."""
+    acct = _account(conn, name)
+    if acct["valuation_only"]:
+        raise ValueError(
+            f"account {acct['name']!r} is valuation-only: it holds no transactions, only "
+            "hand-entered balances (pf balance add) - nothing imported")
+    return acct
+
+
 def _read_file(path: Path) -> bytes:
     """The file's bytes, refusing non-regular files and anything over the parser's cap."""
     try:
@@ -262,6 +276,8 @@ def _only_statement(document: ofx.OfxDocument) -> ofx.Statement:
         "exactly one statement per file"
     )
 
+
+NEAR_DATE_DAYS = 5  # how far check_extraction looks for a missing row under another date
 
 INVESTMENT_ACCOUNT_TYPES = ("investment", "retirement")
 # txn_investment.action values (checked here, not by a CHECK list: migrations/009_investment.sql)
@@ -795,11 +811,7 @@ def _identify(conn: sqlite3.Connection, file_path: str | Path,
         raise db.DbError("import needs a connection with no open transaction")
     path = Path(file_path)
     filename = ofx.sanitize_text(path.name)
-    acct = _account(conn, account)
-    if acct["valuation_only"]:  # before the file is read: nothing is read or written
-        raise ValueError(
-            f"account {acct['name']!r} is valuation-only: it holds no transactions, only "
-            "hand-entered balances (pf balance add) - nothing imported")
+    acct = _transaction_account(conn, account)  # before the file is read
     data = _read_file(path)
     return path, acct, data, hashlib.sha256(data).hexdigest(), filename
 
@@ -1348,6 +1360,106 @@ def _add_missing(conn: sqlite3.Connection, acct: sqlite3.Row, prior: sqlite3.Row
         conn.rollback()
         raise
     return result
+
+
+def check_extraction(conn: sqlite3.Connection, *, account: str, submission: Mapping) -> dict:
+    """Which rows of an extraction ``submission`` the account named ``account`` lacks. Only reads.
+
+    The submission is validated and reconciled exactly as :func:`import_extraction` does, with
+    the same refusals; an unknown or valuation-only account is refused too. A submitted row is
+    matched by a transaction of this account, from any source, with the same date and amount; a
+    transaction matches one row, earlier rows first. Then each missing row may name a
+    ``near_date`` (:func:`_near_dates`), a hint that never changes what matches.
+
+    Returns ``account``, ``currency``, ``date_range`` (the stated period {start, end} or None),
+    ``counts`` {submitted, matched, missing, near}, ``missing`` in submission order [{ordinal,
+    posted_on, amount_minor, description, near_date}], ``reconciliation``
+    (:func:`extraction.reconcile`'s result) and ``warnings``: no totals stated, and no row
+    matched.
+    """
+    db.require_migrated(conn)
+    acct = _transaction_account(conn, account)
+    currency = acct["currency"]
+    sub = extraction.validate(submission, currency,
+                              investment_account=acct["type"] in INVESTMENT_ACCOUNT_TYPES)
+    reconciliation = extraction.reconcile(sub, currency)
+    first = min(r["posted_on"] for r in sub.rows)
+    last = max(r["posted_on"] for r in sub.rows)
+    unused = Counter({(r["posted_on"], r["amount_minor"]): r["n"] for r in conn.execute(
+        "SELECT posted_on, amount_minor, COUNT(*) AS n FROM txn "
+        "WHERE account_id = ? AND posted_on BETWEEN ? AND ? GROUP BY posted_on, amount_minor",
+        (acct["account_id"], _days_from(first, -NEAR_DATE_DAYS),
+         _days_from(last, NEAR_DATE_DAYS)))})
+    missing = []
+    for r in sub.rows:
+        key = (r["posted_on"], r["amount_minor"])
+        if unused[key] > 0:
+            unused[key] -= 1
+        else:
+            missing.append({k: r[k] for k in ("ordinal", "posted_on", "amount_minor",
+                                              "description")})
+    near = _near_dates(missing, unused)  # only now: every exact match is taken
+    for m in missing:
+        m["near_date"] = near.get(m["ordinal"])
+    matched = len(sub.rows) - len(missing)
+    warnings = []
+    if reconciliation["status"] == "not_reconciled":
+        warnings.append(extraction.NOT_RECONCILED_WARNING)
+    if not matched:
+        warnings.append(_no_match_warning(len(sub.rows), acct["name"]))
+    return {
+        "account": acct["name"],
+        "currency": currency,
+        "date_range": ({"start": sub.period_start, "end": sub.period_end}
+                       if sub.period_start or sub.period_end else None),
+        "counts": {"submitted": len(sub.rows), "matched": matched, "missing": len(missing),
+                   "near": len(near)},
+        "missing": missing,
+        "reconciliation": reconciliation,
+        "warnings": warnings,
+    }
+
+
+def _near_dates(missing: list[dict], unused: Counter) -> dict[int, str]:
+    """``ordinal -> stored date`` for the missing rows that have an unused stored row (``unused``:
+    (date, amount) -> count) of the same amount at most :data:`NEAR_DATE_DAYS` days away.
+
+    Per amount, rows in date order each take the earliest unused date in reach. Every window has
+    the same width, so that names as many rows as possible, though not always the nearest date."""
+    stored: dict[int, list[str]] = {}
+    for (day, amount), count in sorted(unused.items()):
+        stored.setdefault(amount, []).extend([day] * count)
+    used: Counter = Counter()  # amount -> how many of its stored dates are taken or out of reach
+    near = {}
+    for m in sorted(missing, key=lambda m: (m["posted_on"], m["ordinal"])):
+        amount = m["amount_minor"]
+        days = stored.get(amount)
+        if not days:
+            continue
+        earliest = _days_from(m["posted_on"], -NEAR_DATE_DAYS)
+        while used[amount] < len(days) and days[used[amount]] < earliest:
+            used[amount] += 1
+        if (used[amount] < len(days)
+                and days[used[amount]] <= _days_from(m["posted_on"], NEAR_DATE_DAYS)):
+            near[m["ordinal"]] = days[used[amount]]
+            used[amount] += 1
+    return near
+
+
+def _days_from(day: str, days: int) -> str:
+    """The ISO date ``days`` after ``day`` (before, when negative), clamped to the dates Python
+    supports."""
+    try:
+        return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+    except OverflowError:
+        return (date.min if days < 0 else date.max).isoformat()
+
+
+def _no_match_warning(submitted: int, account: str) -> str:
+    """No submitted row matched: more likely a wrong submission or account than a gap."""
+    return (f"none of the {submitted} submitted row(s) matches a transaction of {account!r} by "
+            "date and amount - check that the account is the right one, that money out is "
+            "negative, that the dates are posting dates, and that the period was imported")
 
 
 def binding_history(conn: sqlite3.Connection, *, account: str) -> list[dict]:
